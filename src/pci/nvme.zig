@@ -59,10 +59,7 @@ const TRANSFER_MAX: u64 = PAGE_SIZE << MDTS;
 pub const VENDOR_ID: u16 = 0x1B36; // Red Hat (QEMU's NVMe)
 pub const DEVICE_ID: u16 = 0x0010;
 
-pub const Irq = struct {
-    callback: *const fn (level: bool, userdata: ?*anyopaque) void,
-    userdata: ?*anyopaque,
-};
+pub const Irq = @import("irq.zig").Intx;
 
 const Reg = struct {
     const CAP: u64 = 0x00;
@@ -328,7 +325,7 @@ fn registerBlock(self: *const Nvme, aligned: u64) u64 {
     };
 }
 
-pub fn readBar(self: *const Nvme, offset: u64, size: u8) u64 {
+pub fn readBar(self: *const Nvme, offset: u32, size: u8) u64 {
     assert(size == 1 or size == 2 or size == 4 or size == 8);
     if (offset >= Reg.DOORBELLS) return 0;
     const aligned = offset & ~@as(u64, 7);
@@ -338,7 +335,7 @@ pub fn readBar(self: *const Nvme, offset: u64, size: u8) u64 {
     return if (size == 8) value else value & ((@as(u64, 1) << @intCast(size * 8)) - 1);
 }
 
-pub fn writeBar(self: *Nvme, offset: u64, size: u8, value: u64) void {
+pub fn writeBar(self: *Nvme, offset: u32, size: u8, value: u64) void {
     assert(size == 1 or size == 2 or size == 4 or size == 8);
     if (offset >= Reg.DOORBELLS) {
         self.writeDoorbell(offset - Reg.DOORBELLS, @truncate(value));
@@ -442,7 +439,7 @@ fn updateIrq(self: *Nvme) void {
     }
     if (level == self.irq_level) return;
     self.irq_level = level;
-    if (self.irq) |irq| irq.callback(level, irq.userdata);
+    if (self.irq) |irq| irq.call(level);
 }
 
 // =============================================================================
@@ -943,7 +940,7 @@ const TestRig = struct {
         try file.setLength(global.io(), disk_blocks * LBA_SIZE);
         self.nvme = try Nvme.initWithFile(testing.allocator, file, disk_blocks * LBA_SIZE, false, "TEST0001");
         self.nvme.setGuestMemory(GuestMemory.bind(TestMemory, &self.context, TestMemory.get));
-        self.nvme.setIrqCallback(.{ .callback = irqCallback, .userdata = self });
+        self.nvme.setIrqCallback(.{ .function = irqCallback, .userdata = self });
         // Admin queues: 16 entries each, then enable.
         self.nvme.writeBar(Reg.AQA, 4, (15 << 16) | 15);
         self.nvme.writeBar(Reg.ASQ, 8, ASQ);

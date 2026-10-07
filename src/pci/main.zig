@@ -12,6 +12,8 @@ pub const EcamAddr = ecam.EcamAddr;
 
 pub const VirtioPciDevice = virtio_pci.VirtioPciDevice;
 pub const Xhci = @import("xhci.zig");
+pub const Function = @import("function.zig").Function;
+pub const Intx = @import("irq.zig").Intx;
 pub const Nvme = @import("nvme.zig");
 pub const VirtioPciTransport = virtio_pci.VirtioPciTransport;
 

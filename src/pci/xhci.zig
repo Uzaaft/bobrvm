@@ -41,7 +41,7 @@ const ports_max = 3;
 const traversal_max = 256;
 const segments_max = 4;
 const log = std.log.scoped(.xhci);
-pub const Irq = struct { callback: *const fn (bool, ?*anyopaque) void, userdata: ?*anyopaque };
+pub const Irq = @import("irq.zig").Intx;
 const Error = GuestMemory.Error || error{InvalidRing};
 const Endpoint = struct {
     dequeue: u64 = 0,
@@ -273,7 +273,7 @@ fn updateIrq(self: *Xhci) void {
     const level = self.command & 4 != 0 and self.iman & 3 == 3;
     if (level == self.irq_level) return;
     self.irq_level = level;
-    if (self.irq) |irq| irq.callback(level, irq.userdata);
+    if (self.irq) |irq| irq.call(level);
 }
 
 fn fault(self: *Xhci) void {
@@ -616,7 +616,7 @@ const TestRig = struct {
         self.irq_level = false;
         const memory = GuestMemory.bind(TestRig, self, get);
         self.controller = try Xhci.init(std.testing.allocator, memory, null);
-        self.controller.irq = .{ .callback = interrupt, .userdata = self };
+        self.controller.irq = .{ .function = interrupt, .userdata = self };
         self.put(0x1000, .{ .parameter = 0x1100, .status = 16, .control = 0 });
         self.controller.erstba = 0x1000;
         self.controller.erstsz = 1;

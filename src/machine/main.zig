@@ -2426,42 +2426,22 @@ pub const Machine = struct {
             return;
         }
 
-        if (self.xhci) |usb| {
-            if (usb.barOffset(addr)) |offset| {
-                if (is_write) {
-                    const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
-                    usb.writeBar(offset, size, value);
-                } else if (srt != 31) {
-                    try vcpu.setReg(@enumFromInt(srt), usb.readBar(offset, size));
-                }
+        // All PCI functions share register dispatch; values remain 64-bit.
+        if (is_write) {
+            const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+            if (self.pciBarWriteAt(addr, size, value)) {
                 try vcpu.advancePC(info);
                 return;
             }
-        }
-
-        // PCI MMIO region (BAR space) - NVMe controllers (64-bit registers)
-        for (self.nvme) |maybe_nvme| {
-            const device = maybe_nvme orelse continue;
-            const offset = device.barOffset(addr) orelse continue;
-            if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
-                device.writeBar(offset, size, value);
-            } else if (srt != 31) {
-                try vcpu.setReg(@enumFromInt(srt), device.readBar(offset, size));
-            }
+        } else if (self.pciBarReadAt(addr, size)) |value| {
+            if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
             try vcpu.advancePC(info);
             return;
         }
-
-        // PCI MMIO region (BAR space) - virtio-pci devices
-        if (addr >= MemoryLayout.PCI_MMIO_BASE and addr < MemoryLayout.PCI_MMIO_BASE + MemoryLayout.PCI_MMIO_SIZE) {
-            if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
-                _ = self.pciBarWriteAt(addr, size, @truncate(value));
-            } else if (srt != 31) {
-                const value = self.pciBarReadAt(addr, size) orelse 0xFFFFFFFF;
-                try vcpu.setReg(@enumFromInt(srt), value);
-            }
+        if (addr >= MemoryLayout.PCI_MMIO_BASE and
+            addr < MemoryLayout.PCI_MMIO_BASE + MemoryLayout.PCI_MMIO_SIZE)
+        {
+            if (!is_write and srt != 31) try vcpu.setReg(@enumFromInt(srt), 0xffffffff);
             try vcpu.advancePC(info);
             return;
         }
@@ -3925,7 +3905,7 @@ pub const Machine = struct {
         const optical = if (self.config.disk2_optical) self.config.disk2_path else null;
         const device = try pci.Xhci.init(self.alloc, GuestMemory.bind(Machine, self, getGuestMemory), optical);
         errdefer device.deinit();
-        device.irq = .{ .callback = usbIrq, .userdata = self };
+        device.irq = .{ .function = usbIrq, .userdata = self };
         try self.ecam_host.?.addDevice(PCI_SLOT_USB, 0, .{ .config = device.config, .present = true });
         self.xhci = device;
     }
@@ -3944,7 +3924,7 @@ pub const Machine = struct {
         errdefer device.deinit();
         device.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
         device.setIrqCallback(.{
-            .callback = if (slot == 0) nvme0Irq else nvme1Irq,
+            .function = if (slot == 0) nvme0Irq else nvme1Irq,
             .userdata = self,
         });
         const ecam_device = pci.PciDevice{ .config = device.config, .present = true };
@@ -3961,12 +3941,6 @@ pub const Machine = struct {
     fn nvme1Irq(level: bool, userdata: ?*anyopaque) void {
         const self: *Machine = @ptrCast(@alignCast(userdata));
         self.setPciIntx(1, level);
-    }
-
-    fn nvmeAt(self: *Machine, address: pci.EcamAddr) ?*pci.Nvme {
-        if (address.bus != 0 or address.function != 0) return null;
-        if (address.device >= self.nvme.len) return null;
-        return self.nvme[address.device];
     }
 
     fn initPciBlock(self: *Machine, blk: *virtio.Block) !void {
@@ -4219,92 +4193,76 @@ pub const Machine = struct {
         return offset == status_offset and (value & 0xFF) == 0;
     }
 
-    fn pciBarOffset(device: *pci.VirtioPciDevice, addr: u64) ?u32 {
-        assert(addr >= MemoryLayout.PCI_MMIO_BASE);
-        assert(addr < MemoryLayout.PCI_MMIO_BASE + MemoryLayout.PCI_MMIO_SIZE);
+    const PciFunction = pci.Function(VirtioFunction);
 
-        const bar_addr: u64 = device.getBar0Addr();
-        if (bar_addr == 0) return null;
-        if (addr < bar_addr or addr >= bar_addr + pci.virtio_pci.BAR0_SIZE) return null;
-        return @truncate(addr - bar_addr);
-    }
+    /// Couples a virtio PCI transport to its backend's reset/config/IRQ behavior.
+    const VirtioFunction = struct {
+        machine: *Machine,
+        device: *pci.VirtioPciDevice,
+        slot: u5,
 
-    fn pciBarReadAt(self: *Machine, addr: u64, size: u8) ?u32 {
-        assert(size == 1 or size == 2 or size == 4 or size == 8);
-        assert(addr >= MemoryLayout.PCI_MMIO_BASE);
+        pub fn readConfig(self: @This(), offset: u12, size: u8) u64 {
+            return self.device.readConfig(offset, size);
+        }
 
-        if (self.pci_block) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                return self.pciBlockBarRead(device, self.block.?, offset, size);
+        pub fn writeConfig(self: @This(), offset: u12, size: u8, value: u64) void {
+            self.device.writeConfig(offset, size, value);
+        }
+
+        pub fn configBytes(self: @This()) *const [pci.ecam.CONFIG_SPACE_SIZE]u8 {
+            return &self.device.config;
+        }
+
+        pub fn barOffset(self: @This(), address: u64) ?u32 {
+            const base: u64 = self.device.getBar0Addr();
+            if (base == 0 or address < base or
+                address - base >= pci.virtio_pci.BAR0_SIZE) return null;
+            return @intCast(address - base);
+        }
+
+        pub fn readBar(self: @This(), offset: u32, size: u8) u64 {
+            const m = self.machine;
+            return switch (self.slot) {
+                0 => m.pciBlockBarRead(self.device, m.block.?, offset, size),
+                1 => m.pciBlockBarRead(self.device, m.block2.?, offset, size),
+                2 => m.pciGpuBarRead(self.device, offset, size),
+                PCI_SLOT_KEYBOARD => pciInputBarRead(self.device, m.keyboard.?, offset, size),
+                PCI_SLOT_MOUSE => pciInputBarRead(self.device, m.mouse.?, offset, size),
+                PCI_SLOT_NET => pciNetBarRead(self.device, m.net.?, offset, size),
+                else => unreachable,
+            };
+        }
+
+        pub fn writeBar(self: @This(), offset: u32, size: u8, value: u64) void {
+            const m = self.machine;
+            const low: u32 = @truncate(value);
+            switch (self.slot) {
+                0 => pciBlockBarWrite(self.device, m.block.?, offset, size, low),
+                1 => pciBlockBarWrite(self.device, m.block2.?, offset, size, low),
+                2 => m.pciGpuBarWrite(self.device, offset, size, low),
+                PCI_SLOT_KEYBOARD => pciInputBarWrite(self.device, m.keyboard.?, offset, size, low),
+                PCI_SLOT_MOUSE => pciInputBarWrite(self.device, m.mouse.?, offset, size, low),
+                PCI_SLOT_NET => pciNetBarWrite(self.device, m.net.?, offset, size, low),
+                else => unreachable,
             }
         }
-        if (self.pci_block2) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                return self.pciBlockBarRead(device, self.block2.?, offset, size);
-            }
-        }
-        if (self.pci_gpu) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                return self.pciGpuBarRead(device, offset, size);
-            }
-        }
-        if (self.pci_keyboard) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                return pciInputBarRead(device, self.keyboard.?, offset, size);
-            }
-        }
-        if (self.pci_mouse) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                return pciInputBarRead(device, self.mouse.?, offset, size);
-            }
-        }
-        if (self.pci_net) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                return pciNetBarRead(device, self.net.?, offset, size);
-            }
+    };
+
+    fn pciBarReadAt(self: *Machine, addr: u64, size: u8) ?u64 {
+        for (0..PCI_SLOT_USB + 1) |slot| {
+            const device = self.pciFunctionAt(@intCast(slot)) orelse continue;
+            const offset = device.barOffset(addr) orelse continue;
+            return device.readBar(offset, size);
         }
         return null;
     }
 
-    fn pciBarWriteAt(self: *Machine, addr: u64, size: u8, value: u32) bool {
-        assert(size == 1 or size == 2 or size == 4 or size == 8);
-        assert(addr >= MemoryLayout.PCI_MMIO_BASE);
-
-        if (self.pci_block) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                pciBlockBarWrite(device, self.block.?, offset, size, value);
-                return true;
-            }
-        }
-        if (self.pci_block2) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                pciBlockBarWrite(device, self.block2.?, offset, size, value);
-                return true;
-            }
-        }
-        if (self.pci_gpu) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                self.pciGpuBarWrite(device, offset, size, value);
-                return true;
-            }
-        }
-        if (self.pci_keyboard) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                pciInputBarWrite(device, self.keyboard.?, offset, size, value);
-                return true;
-            }
-        }
-        if (self.pci_mouse) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                pciInputBarWrite(device, self.mouse.?, offset, size, value);
-                return true;
-            }
-        }
-        if (self.pci_net) |device| {
-            if (pciBarOffset(device, addr)) |offset| {
-                pciNetBarWrite(device, self.net.?, offset, size, value);
-                return true;
-            }
+    fn pciBarWriteAt(self: *Machine, addr: u64, size: u8, value: u64) bool {
+        for (0..PCI_SLOT_USB + 1) |slot| {
+            const device = self.pciFunctionAt(@intCast(slot)) orelse continue;
+            const offset = device.barOffset(addr) orelse continue;
+            device.writeBar(offset, size, value);
+            return true;
         }
         return false;
     }
@@ -4328,14 +4286,9 @@ pub const Machine = struct {
             return result;
         }
 
-        if (ecam_addr.bus == 0 and ecam_addr.device == PCI_SLOT_USB and ecam_addr.function == 0) {
-            if (self.xhci) |usb| return usb.readConfig(ecam_addr.reg, size);
-        }
-        if (self.nvmeAt(ecam_addr)) |device| {
-            return device.readConfig(ecam_addr.reg, size);
-        }
-        if (self.pciDeviceAt(ecam_addr)) |entry| {
-            return entry.device.readConfig(ecam_addr.reg, size);
+        if (ecam_addr.bus == 0 and ecam_addr.function == 0) {
+            if (self.pciFunctionAt(ecam_addr.device)) |device|
+                return device.readConfig(ecam_addr.reg, size);
         }
 
         if (self.ecam_host) |ecam| {
@@ -4364,24 +4317,13 @@ pub const Machine = struct {
             return;
         }
 
-        if (ecam_addr.bus == 0 and ecam_addr.device == PCI_SLOT_USB and ecam_addr.function == 0) {
-            if (self.xhci) |usb| {
-                usb.writeConfig(ecam_addr.reg, size, value);
-                if (self.ecam_host) |ecam| ecam.updateConfig(PCI_SLOT_USB, 0, &usb.config);
+        if (ecam_addr.bus == 0 and ecam_addr.function == 0) {
+            if (self.pciFunctionAt(ecam_addr.device)) |device| {
+                device.writeConfig(ecam_addr.reg, size, value);
+                if (self.ecam_host) |ecam|
+                    ecam.updateConfig(ecam_addr.device, 0, device.configBytes());
                 return;
             }
-        }
-        if (self.nvmeAt(ecam_addr)) |device| {
-            device.writeConfig(ecam_addr.reg, size, value);
-            if (self.ecam_host) |ecam| ecam.updateConfig(ecam_addr.device, 0, &device.config);
-            return;
-        }
-        if (self.pciDeviceAt(ecam_addr)) |entry| {
-            entry.device.writeConfig(ecam_addr.reg, size, value);
-            if (self.ecam_host) |ecam| {
-                ecam.updateConfig(entry.slot, 0, &entry.device.config);
-            }
-            return;
         }
 
         if (self.ecam_host) |ecam| {
@@ -4389,24 +4331,23 @@ pub const Machine = struct {
         }
     }
 
-    const PciDeviceAt = struct {
-        device: *pci.VirtioPciDevice,
-        slot: u5,
-    };
-
-    fn pciDeviceAt(self: *Machine, address: pci.EcamAddr) ?PciDeviceAt {
-        if (address.bus != 0) return null;
-        if (address.function != 0) return null;
-
-        return switch (address.device) {
-            0 => if (self.pci_block) |device| .{ .device = device, .slot = 0 } else null,
-            1 => if (self.pci_block2) |device| .{ .device = device, .slot = 1 } else null,
-            2 => if (self.pci_gpu) |device| .{ .device = device, .slot = 2 } else null,
-            PCI_SLOT_KEYBOARD => if (self.pci_keyboard) |device| .{ .device = device, .slot = PCI_SLOT_KEYBOARD } else null,
-            PCI_SLOT_MOUSE => if (self.pci_mouse) |device| .{ .device = device, .slot = PCI_SLOT_MOUSE } else null,
-            PCI_SLOT_NET => if (self.pci_net) |device| .{ .device = device, .slot = PCI_SLOT_NET } else null,
+    fn pciFunctionAt(self: *Machine, slot: u5) ?PciFunction {
+        if (slot < self.nvme.len) {
+            if (self.nvme[slot]) |device| return .{ .nvme = device };
+        }
+        if (slot == PCI_SLOT_USB) {
+            if (self.xhci) |device| return .{ .xhci = device };
+        }
+        const device = switch (slot) {
+            0 => self.pci_block,
+            1 => self.pci_block2,
+            2 => self.pci_gpu,
+            PCI_SLOT_KEYBOARD => self.pci_keyboard,
+            PCI_SLOT_MOUSE => self.pci_mouse,
+            PCI_SLOT_NET => self.pci_net,
             else => null,
-        };
+        } orelse return null;
+        return .{ .virtio = .{ .machine = self, .device = device, .slot = slot } };
     }
 
     fn pciBarMmioRead(ctx: *anyopaque, offset: u64, size: u8) u64 {
@@ -4416,7 +4357,7 @@ pub const Machine = struct {
 
     fn pciBarMmioWrite(ctx: *anyopaque, offset: u64, size: u8, value: u64) void {
         const self: *Machine = @ptrCast(@alignCast(ctx));
-        _ = self.pciBarWriteAt(MemoryLayout.PCI_MMIO_BASE + offset, size, @truncate(value));
+        _ = self.pciBarWriteAt(MemoryLayout.PCI_MMIO_BASE + offset, size, value);
     }
 
     /// Set up initial state for a single vCPU.
@@ -5094,4 +5035,42 @@ test "machine guest memory remains bound to its owner before startup" {
     try testing.expect(a.get(MemoryLayout.RAM_BASE - 1, 1) == null);
     try testing.expect(a.get(MemoryLayout.RAM_BASE + 15, 2) == null);
     try testing.expect(a.get(std.math.maxInt(u64), 1) == null);
+}
+
+test "PCI dispatch routes config and preserves native 64-bit BAR values" {
+    const testing = std.testing;
+    const machine = try Machine.init(testing.allocator, .{});
+    defer machine.deinit();
+    const nvme = try testing.allocator.create(pci.Nvme);
+    nvme.* = .{
+        .alloc = testing.allocator,
+        .file = null,
+        .capacity_blocks = 1,
+        .read_only = false,
+        .config = @splat(0),
+        .serial = @splat(0),
+    };
+    machine.nvme[0] = nvme;
+    machine.xhci = try pci.Xhci.init(testing.allocator, GuestMemory.bind(Machine, machine, Machine.getGuestMemory), null);
+    machine.block2 = try virtio.Block.init(testing.allocator);
+    machine.pci_block2 = try pci.VirtioPciDevice.init(testing.allocator, 2, 0, 1, 64);
+    const bases = [_]u32{ 0x10000000, 0x10010000, 0x10020000 };
+    const slots = [_]u5{ 0, 1, Machine.PCI_SLOT_USB };
+    for (slots, bases) |slot, base| {
+        const config_offset = (@as(u64, slot) << 15) + 0x10;
+        Machine.ecamMmioWrite(machine, config_offset, 4, base);
+        try testing.expectEqual(@as(u64, base), Machine.ecamMmioRead(machine, config_offset, 4) & ~@as(u64, 15));
+    }
+    const address: u64 = 0x12345678000;
+    try testing.expect(machine.pciBarWriteAt(bases[0] + 0x28, 8, address));
+    try testing.expectEqual(address, machine.pciBarReadAt(bases[0] + 0x28, 8).?);
+    try testing.expect(machine.pciBarWriteAt(bases[2] + 0x70, 8, address));
+    try testing.expectEqual(address, machine.pciBarReadAt(bases[2] + 0x70, 8).?);
+    machine.block2.?.request_last_avail = 17;
+    const status = @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status);
+    try testing.expect(machine.pciBarWriteAt(bases[1] + status, 1, 0));
+    try testing.expectEqual(@as(u16, 0), machine.block2.?.request_last_avail);
+    try testing.expect(machine.pciBarReadAt(0x20000000, 4) == null);
+    try testing.expect(!machine.pciBarWriteAt(0x20000000, 4, 1));
+    try testing.expectEqual(@as(u64, 0xffffffff), Machine.ecamMmioRead(machine, (@as(u64, 7) << 15), 4));
 }
