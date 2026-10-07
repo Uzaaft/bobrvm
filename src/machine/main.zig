@@ -51,12 +51,6 @@ const WFI_WAIT_ERROR_BACKSTOP_NS: u64 = 100 * std.time.ns_per_ms;
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 const enable_debug_logs = builtin.mode == .Debug;
 
-/// Thread-local machine pointer for guest memory access.
-/// Set before vCPU threads start, used by getGuestMemoryWrapper.
-// Single VM per process (a Hypervisor.framework restriction), shared by
-// all vCPU threads for guest memory access.
-var current_machine: ?*Machine = null;
-
 const StartupProfile = struct {
     hypervisor_ns: u64 = 0,
     firmware_ns: u64 = 0,
@@ -315,13 +309,8 @@ const VirtioMmioDevice = union(enum) {
     snd: *virtio.Snd,
     p9: *virtio.P9,
 
-    fn setGuestMemory(
-        self: VirtioMmioDevice,
-        comptime accessor: *const fn (u64, usize) ?[]u8,
-    ) void {
-        const memory = GuestMemory.bindGlobal(accessor);
+    fn setGuestMemory(self: VirtioMmioDevice, memory: GuestMemory) void {
         switch (self) {
-            .balloon => |device| device.setGuestMemory(accessor),
             inline else => |device| device.setGuestMemory(memory),
         }
     }
@@ -1989,9 +1978,6 @@ pub const Machine = struct {
         try self.checkStartupCancelled();
         if (profile) |value| finishStartupStep(&value.devices_ns, &step_started_ns);
 
-        // Set current machine for guest memory access
-        current_machine = self;
-
         // Create vCPU on THIS thread (required by Apple Hypervisor)
         const vcpu = try vm.createVcpu();
         if (profile) |value| finishStartupStep(&value.vcpu_create_ns, &step_started_ns);
@@ -2025,7 +2011,6 @@ pub const Machine = struct {
 
         if (mode == .setup_only) {
             self.running.store(false, .release);
-            current_machine = null;
             return;
         }
 
@@ -2037,7 +2022,6 @@ pub const Machine = struct {
         self.running.store(false, .release);
         self.joinSecondaryVcpus();
         self.persistVars();
-        current_machine = null;
         log.info("machine stopped", .{});
     }
 
@@ -2382,7 +2366,7 @@ pub const Machine = struct {
             const offset = addr - MemoryLayout.FW_CFG_BASE;
             if (is_write) {
                 const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
-                self.fw_cfg.write(offset, size, value, GuestMemory.bindGlobal(getGuestMemoryWrapper));
+                self.fw_cfg.write(offset, size, value, GuestMemory.bind(Machine, self, getGuestMemory));
             } else {
                 const value = self.fw_cfg.read(offset, size);
                 if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
@@ -3647,7 +3631,7 @@ pub const Machine = struct {
     ) void {
         assert(slot < self.mmio_devices.len);
         assert(self.mmio_devices[slot] == null);
-        device.setGuestMemory(getGuestMemoryWrapper);
+        device.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
         device.setIrqCallback(
             callback_binding.Handler1(Machine, bool, void, irq_handler).bind(self),
         );
@@ -3836,7 +3820,7 @@ pub const Machine = struct {
 
     /// Copy the PCI transport's queue setup into the input device's mmio
     /// transport and let it process the kick.
-    fn syncPciInputQueue(pci_input: ?*pci.VirtioPciDevice, input: ?*virtio.Input, queue_idx: u32) void {
+    fn syncPciInputQueue(self: *Machine, pci_input: ?*pci.VirtioPciDevice, input: ?*virtio.Input, queue_idx: u32) void {
         const device = pci_input orelse return;
         const dev = input orelse return;
         if (traceInput()) log.debug("input {s} notify queue {}", .{ dev.name, queue_idx });
@@ -3852,7 +3836,7 @@ pub const Machine = struct {
         // notify gate and service both rings directly.
         dev.pollEvents();
         if (traceInput()) {
-            const memory = GuestMemory.bindGlobal(getGuestMemoryWrapper);
+            const memory = GuestMemory.bind(Machine, self, getGuestMemory);
             const avail = virtio.ring.availIdxMemory(target.*, memory);
             log.debug("input {s} queue {} after kick: ready={} num={} driver=0x{x} avail_idx={?} status_last_avail={} event_last_avail={}", .{
                 dev.name, queue_idx, target.ready, target.num, target.driver_addr, avail, dev.status_last_avail, dev.event_last_avail,
@@ -3862,12 +3846,12 @@ pub const Machine = struct {
 
     fn pciKeyboardNotify(queue_idx: u32, userdata: ?*anyopaque) void {
         const self: *Machine = @ptrCast(@alignCast(userdata));
-        syncPciInputQueue(self.pci_keyboard, self.keyboard, queue_idx);
+        self.syncPciInputQueue(self.pci_keyboard, self.keyboard, queue_idx);
     }
 
     fn pciMouseNotify(queue_idx: u32, userdata: ?*anyopaque) void {
         const self: *Machine = @ptrCast(@alignCast(userdata));
-        syncPciInputQueue(self.pci_mouse, self.mouse, queue_idx);
+        self.syncPciInputQueue(self.pci_mouse, self.mouse, queue_idx);
     }
 
     fn setPciInputIrq(self: *Machine, pci_input: ?*pci.VirtioPciDevice, input: ?*virtio.Input, slot: u5, level: bool) void {
@@ -3939,7 +3923,7 @@ pub const Machine = struct {
 
     fn initUsb(self: *Machine) !void {
         const optical = if (self.config.disk2_optical) self.config.disk2_path else null;
-        const device = try pci.Xhci.init(self.alloc, GuestMemory.bindGlobal(getGuestMemoryWrapper), optical);
+        const device = try pci.Xhci.init(self.alloc, GuestMemory.bind(Machine, self, getGuestMemory), optical);
         errdefer device.deinit();
         device.irq = .{ .callback = usbIrq, .userdata = self };
         try self.ecam_host.?.addDevice(PCI_SLOT_USB, 0, .{ .config = device.config, .present = true });
@@ -3958,7 +3942,7 @@ pub const Machine = struct {
         const serial = if (slot == 0) "BOBRVM000001" else "BOBRVM000002";
         const device = try pci.Nvme.init(self.alloc, path, read_only, serial);
         errdefer device.deinit();
-        device.setGuestMemory(GuestMemory.bindGlobal(getGuestMemoryWrapper));
+        device.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
         device.setIrqCallback(.{
             .callback = if (slot == 0) nvme0Irq else nvme1Irq,
             .userdata = self,
@@ -4518,14 +4502,13 @@ pub const Machine = struct {
         try vcpu.setSysReg(.cpacr_el1, 3 << 20);
     }
 
-    fn getGuestMemoryWrapper(addr: u64, len: usize) ?[]u8 {
-        const machine = current_machine orelse return null;
-        const ram = machine.ram orelse return null;
+    fn getGuestMemory(self: *Machine, addr: u64, len: usize) ?[]u8 {
+        const ram = self.ram orelse return null;
 
         // Check if address is within RAM region
         if (addr < MemoryLayout.RAM_BASE) return null;
         const ram_offset = addr - MemoryLayout.RAM_BASE;
-        if (ram_offset + len > ram.len) {
+        if (ram_offset > ram.len or len > ram.len - ram_offset) {
             log.warn("get_mem: OOB addr=0x{x} len={} ram_len=0x{x}", .{ addr, len, ram.len });
             return null;
         }
@@ -5095,4 +5078,20 @@ test "PCI disk and network acknowledgements preserve shared interrupts" {
     try testing.expectEqual(mask, machine.gic_device.?.distRead(pending, 4) & mask);
     machine.setPciIntx(Machine.PCI_SLOT_NET, false);
     try testing.expectEqual(@as(u64, 0), machine.gic_device.?.distRead(pending, 4) & mask);
+}
+
+test "machine guest memory remains bound to its owner before startup" {
+    const testing = std.testing;
+    var first_bytes: [16]u8 align(4096) = @splat(1);
+    var second_bytes: [16]u8 align(4096) = @splat(2);
+    var first: Machine = .{ .alloc = testing.allocator, .config = .{}, .ram = &first_bytes };
+    var second: Machine = .{ .alloc = testing.allocator, .config = .{}, .ram = &second_bytes };
+    const a = GuestMemory.bind(Machine, &first, Machine.getGuestMemory);
+    const b = GuestMemory.bind(Machine, &second, Machine.getGuestMemory);
+    try a.write(MemoryLayout.RAM_BASE, &.{9});
+    try testing.expectEqual(@as(u8, 2), b.get(MemoryLayout.RAM_BASE, 1).?[0]);
+    try testing.expectEqual(@as(u8, 9), a.get(MemoryLayout.RAM_BASE, 1).?[0]);
+    try testing.expect(a.get(MemoryLayout.RAM_BASE - 1, 1) == null);
+    try testing.expect(a.get(MemoryLayout.RAM_BASE + 15, 2) == null);
+    try testing.expect(a.get(std.math.maxInt(u64), 1) == null);
 }

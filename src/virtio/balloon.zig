@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const GuestMemory = @import("../guest_memory.zig").GuestMemory;
 const assert = @import("../quirks.zig").inlineAssert;
 const mmio = @import("mmio.zig");
 const ring = @import("ring.zig");
@@ -36,7 +37,7 @@ pub const Balloon = struct {
     config: Config,
 
     /// Guest memory accessor.
-    guest_memory: ?ring.GetMemFn,
+    guest_memory: ?GuestMemory,
 
     /// Device configuration space (virtio 1.2 section 5.5.4). Both fields
     /// little-endian; on arm64 macOS native layout already matches.
@@ -76,7 +77,7 @@ pub const Balloon = struct {
     }
 
     /// Set guest memory accessor.
-    pub fn setGuestMemory(self: *Balloon, accessor: ring.GetMemFn) void {
+    pub fn setGuestMemory(self: *Balloon, accessor: GuestMemory) void {
         self.guest_memory = accessor;
     }
 
@@ -135,20 +136,20 @@ pub const Balloon = struct {
         if (!qc.ready or qc.num == 0) return;
         const get_mem = self.guest_memory orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        const avail_idx = ring.availIdxMemory(qc, get_mem) orelse return;
         var processed: u32 = 0;
 
         while (self.last_avail[queue_idx] != avail_idx) : (processed += 1) {
-            const head = ring.availEntry(qc, self.last_avail[queue_idx], get_mem) orelse break;
-            const chain = ring.Chain.collect(qc, head, get_mem);
+            const head = ring.availEntryMemory(qc, self.last_avail[queue_idx], get_mem) orelse break;
+            const chain = ring.Chain.collectMemory(qc, head, get_mem);
             for (chain.slice()) |desc| {
                 // PFN arrays are device-readable buffers.
                 if (desc.isWrite()) continue;
-                const buf = get_mem(desc.addr, desc.len) orelse continue;
+                const buf = get_mem.get(desc.addr, desc.len) orelse continue;
                 self.processPfns(buf, inflate, get_mem);
             }
             // Balloon used entries carry no written length.
-            ring.pushUsed(qc, head, 0, get_mem);
+            ring.pushUsedMemory(qc, head, 0, get_mem);
             self.last_avail[queue_idx] +%= 1;
         }
 
@@ -158,14 +159,14 @@ pub const Balloon = struct {
     }
 
     /// Walk a buffer of little-endian u32 PFNs, applying inflate/deflate.
-    fn processPfns(self: *Balloon, buf: []const u8, inflate: bool, get_mem: ring.GetMemFn) void {
+    fn processPfns(self: *Balloon, buf: []const u8, inflate: bool, get_mem: GuestMemory) void {
         const count = buf.len / 4;
         var i: usize = 0;
         while (i < count) : (i += 1) {
             const pfn = std.mem.readInt(u32, buf[i * 4 ..][0..4], .little);
             if (inflate) {
                 const guest_phys = @as(u64, pfn) << PFN_SHIFT;
-                if (get_mem(guest_phys, BALLOON_PAGE_SIZE)) |page| {
+                if (get_mem.get(guest_phys, BALLOON_PAGE_SIZE)) |page| {
                     // Release the physical page back to the OS. Best-effort:
                     // a failure (e.g. an unaligned host mapping in a test)
                     // must not disturb the accounting path.
@@ -253,7 +254,7 @@ test "Balloon inflate advances actual, used ring, and keeps pages readable" {
     @memset(FakeRam.region, 0); // zero the virtqueue structures
     // Pattern the pages we'll inflate (guest pages 2 and 3).
     @memset(FakeRam.region[0x2000..0x4000], 0xAB);
-    balloon.setGuestMemory(FakeRam.get);
+    balloon.setGuestMemory(GuestMemory.bindGlobal(FakeRam.get));
 
     // Virtqueue layout in page 0: desc table @0x100, avail @0x200,
     // used @0x300, PFN buffer @0x400.
@@ -311,7 +312,7 @@ test "Balloon deflate decrements actual" {
     );
     defer std.posix.munmap(FakeRam.region);
     @memset(FakeRam.region, 0);
-    balloon.setGuestMemory(FakeRam.get);
+    balloon.setGuestMemory(GuestMemory.bindGlobal(FakeRam.get));
 
     // Start with three pages already in the balloon.
     balloon.config.actual = 3;
