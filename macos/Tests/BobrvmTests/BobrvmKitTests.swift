@@ -4,6 +4,52 @@ import XCTest
 @testable import Bobrvm
 
 final class BobrvmKitTests: XCTestCase {
+    func testGuestHardwareDefaultsSelectDevicesAndPreserveResources() throws {
+        let original = VMConfig(
+            memoryBytes: 8 * 1024 * 1024 * 1024, vcpuCount: 12,
+            firmwarePath: "/tmp/firmware.fd", diskPath: "/tmp/disk.raw",
+            isoPath: "/tmp/install.iso"
+        )
+        let windows = GuestHardwareDefaults.resolve(for: .windows).applying(to: original)
+        XCTAssertTrue(windows.nvmeStorage)
+        XCTAssertTrue(windows.ramfbEnabled)
+        XCTAssertTrue(windows.usbEnabled)
+        XCTAssertTrue(windows.opticalMedia)
+        XCTAssertEqual(windows.memoryBytes, original.memoryBytes)
+        XCTAssertEqual(windows.vcpuCount, original.vcpuCount)
+        XCTAssertEqual(windows.diskPath, original.diskPath)
+        XCTAssertEqual(windows.isoPath, original.isoPath)
+        try windows.withCConfig { pointer in
+            XCTAssertTrue(pointer.pointee.storage_nvme)
+            XCTAssertTrue(pointer.pointee.enable_ramfb)
+            XCTAssertTrue(pointer.pointee.enable_usb)
+            XCTAssertTrue(pointer.pointee.disk2_optical)
+        }
+        for guest in [GuestSystem.linux, .macOS] {
+            let config = GuestHardwareDefaults.resolve(for: guest).applying(to: windows)
+            XCTAssertFalse(config.nvmeStorage)
+            XCTAssertFalse(config.ramfbEnabled)
+            XCTAssertFalse(config.usbEnabled)
+            XCTAssertFalse(config.opticalMedia)
+        }
+    }
+
+    @MainActor
+    func testStoredWindowsKeepsResolvedHardwareDefaults() throws {
+        let app = try App()
+        let config = GuestHardwareDefaults.resolve(for: .windows).applying(to: VMConfig())
+        let instance = VMInstance(name: "Windows", config: config, app: app, guestSystem: .windows)
+        let stored = try JSONDecoder().decode(
+            VMStorage.StoredVM.self,
+            from: JSONEncoder().encode(VMStorage.StoredVM(from: instance))
+        )
+        let restored = stored.vmConfig
+        XCTAssertEqual(restored.nvmeStorage, config.nvmeStorage)
+        XCTAssertEqual(restored.ramfbEnabled, config.ramfbEnabled)
+        XCTAssertEqual(restored.usbEnabled, config.usbEnabled)
+        XCTAssertEqual(restored.opticalMedia, config.opticalMedia)
+    }
+
     @MainActor
     func testGuestIPv4PublishesOnlyAddressChangesAndResets() throws {
         let app = try App()

@@ -488,3 +488,42 @@ struct NetworkHelperControls: View {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
+
+/// Guest defaults select hardware; device implementations do not depend on the guest OS.
+struct GuestHardwareDefaults {
+    enum Storage { case virtio, nvme }
+    enum Display { case virtio, ramfb }
+    enum Input { case virtio, usb }
+    enum InstallationMedia { case block, usbOptical }
+
+    let storage: Storage
+    let display: Display
+    let input: Input
+    let installationMedia: InstallationMedia
+
+    static func resolve(for guest: GuestSystem) -> Self {
+        switch guest {
+        case .windows:
+            return Self(
+                storage: .nvme, display: .ramfb, input: .usb,
+                installationMedia: .usbOptical
+            )
+        case .linux, .macOS:
+            return Self(
+                storage: .virtio, display: .virtio, input: .virtio,
+                installationMedia: .block
+            )
+        }
+    }
+
+    /// Applies the app's defaults without changing boot paths or user resource settings.
+    /// Apple Virtualization selects its own devices and does not consume these flags.
+    func applying(to config: VMConfig) -> VMConfig {
+        var result = config
+        result.nvmeStorage = storage == .nvme
+        result.ramfbEnabled = display == .ramfb
+        result.usbEnabled = input == .usb
+        result.opticalMedia = installationMedia == .usbOptical
+        return result
+    }
+}

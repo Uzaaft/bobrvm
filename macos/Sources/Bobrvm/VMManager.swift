@@ -66,6 +66,7 @@ public final class VMManager: ObservableObject {
             throw BobrvmError.invalidArgument
         }
 
+        let config = GuestHardwareDefaults.resolve(for: guestSystem).applying(to: config)
         let selectedBackend = backend ?? VMBackend.defaultValue(for: guestSystem)
         let runtimeConfig = try ssh.applying(to: config)
         try selectedBackend.validate(guestSystem: guestSystem, config: runtimeConfig)
@@ -209,15 +210,10 @@ public final class VMManager: ObservableObject {
             diskPath: instance.config.diskPath,
             diskReadOnly: diskReadOnly ?? instance.config.diskReadOnly,
             isoPath: isoPath,
-            isoReadOnly: true,
-            // Windows has no virtio-gpu/virtio-blk drivers on Arm: give it a
-            // plain UEFI framebuffer and NVMe storage instead.
-            ramfbEnabled: instance.guestSystem == .windows,
-            nvmeStorage: instance.guestSystem == .windows,
-            usbEnabled: instance.guestSystem == .windows,
-            opticalMedia: instance.guestSystem == .windows
+            isoReadOnly: true
         )
 
+        newConfig = GuestHardwareDefaults.resolve(for: instance.guestSystem).applying(to: newConfig)
         if let boot { newConfig = try boot.applying(to: newConfig) }
 
         try replaceVM(
@@ -794,7 +790,7 @@ enum VMStorage {
                             .path
                     }()
 
-            return VMConfig(
+            let config = VMConfig(
                 memoryBytes: memoryBytes,
                 vcpuCount: vcpuCount,
                 displayWidth: displayWidth ?? 1280,
@@ -817,12 +813,9 @@ enum VMStorage {
                 diskPath: diskPath,
                 diskReadOnly: diskReadOnly,
                 isoPath: isoPath,
-                isoReadOnly: true,
-                ramfbEnabled: guestSystem == .windows,
-                nvmeStorage: guestSystem == .windows,
-                usbEnabled: guestSystem == .windows,
-                opticalMedia: guestSystem == .windows
+                isoReadOnly: true
             )
+            return GuestHardwareDefaults.resolve(for: effectiveGuestSystem).applying(to: config)
         }
 
         @MainActor
