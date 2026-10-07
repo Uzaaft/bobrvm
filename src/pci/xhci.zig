@@ -7,7 +7,8 @@ const std = @import("std");
 const global = @import("../global.zig");
 const GuestMemory = @import("../guest_memory.zig").GuestMemory;
 const policy = @import("config.zig");
-pub const Device = @import("../usb/device.zig");
+const usb = @import("../usb/device.zig");
+pub const Device = usb.Device;
 
 alloc: std.mem.Allocator,
 memory: GuestMemory,
@@ -15,9 +16,7 @@ config: [policy.space_size]u8 = @splat(0),
 bar0_addr: u32 = 0,
 irq: ?Irq = null,
 irq_level: bool = false,
-devices: [ports_max]Device = .{
-    .{ .kind = .keyboard }, .{ .kind = .tablet }, .{ .kind = .optical },
-},
+devices: [ports_max]?Device = @splat(null),
 command: u32 = 0,
 status: u32 = 1,
 crcr: u64 = 0,
@@ -37,7 +36,7 @@ slots: [slots_max + 1]Slot = @splat(.{}),
 
 pub const bar_size: u32 = 0x4000;
 const slots_max = 8;
-const ports_max = 3;
+pub const ports_max = 3;
 const traversal_max = 256;
 const segments_max = 4;
 const log = std.log.scoped(.xhci);
@@ -48,7 +47,7 @@ const Endpoint = struct {
     cycle: u1 = 1,
     state: u3 = 0,
     pending: bool = false,
-    setup: Device.Setup = .{ .request_type = 0, .request = 0, .value = 0, .index = 0, .length = 0 },
+    setup: usb.Setup = .{ .request_type = 0, .request = 0, .value = 0, .index = 0, .length = 0 },
     response: [256]u8 = @splat(0),
     response_length: usize = 0,
     response_offset: usize = 0,
@@ -81,15 +80,14 @@ const Trb = struct {
     }
 };
 
+/// Takes ownership of attached devices only on success; ports are chosen by the machine.
 pub fn init(
     alloc: std.mem.Allocator,
     memory: GuestMemory,
-    iso: ?[]const u8,
-) (std.mem.Allocator.Error || Device.Optical.InitError)!*Xhci {
+    devices: [ports_max]?Device,
+) std.mem.Allocator.Error!*Xhci {
     const self = try alloc.create(Xhci);
-    errdefer alloc.destroy(self);
-    self.* = .{ .alloc = alloc, .memory = memory };
-    if (iso) |path| self.devices[2].optical = try Device.Optical.init(path);
+    self.* = .{ .alloc = alloc, .memory = memory, .devices = devices };
     self.config[0..4].* = .{ 0x36, 0x1b, 0x0d, 0x00 }; // QEMU generic xHCI identity
     self.config[8..12].* = .{ 1, 0x30, 3, 0x0c };
     self.config[0x3d] = 1; // INTA, shared through the PCI host bridge
@@ -98,7 +96,7 @@ pub fn init(
 }
 
 pub fn deinit(self: *Xhci) void {
-    self.devices[2].optical.deinit();
+    for (&self.devices) |*entry| if (entry.*) |*device| device.deinit();
     self.alloc.destroy(self);
 }
 
@@ -119,9 +117,9 @@ pub fn reset(self: *Xhci) void {
     self.event_outstanding = 0;
     self.slots = @splat(.{});
     for (&self.devices, 0..) |*device, index| {
-        device.reset();
-        const connected = index != 2 or device.optical.file != null;
-        const speed: u32 = if (index == 2) 3 else 1;
+        if (device.*) |*present| present.reset();
+        const connected = device.* != null;
+        const speed: u32 = if (device.*) |*present| present.speed() else 0;
         self.portsc[index] = (speed << 10) | (1 << 9) |
             (if (connected) @as(u32, 1 | (1 << 17)) else 0);
     }
@@ -257,7 +255,7 @@ fn writePort(self: *Xhci, port: usize, value: u32) void {
         self.portsc[port] = (self.portsc[port] & ~@as(u32, 0x1e0)) | (value & 0x1e0);
     }
     if (value & ((1 << 4) | (1 << 31)) != 0 and self.portsc[port] & 1 != 0) {
-        self.devices[port].reset();
+        if (self.devices[port]) |*device| device.reset();
         self.portsc[port] &= ~@as(u32, 0x1e0);
         self.portsc[port] |= 2 | (1 << 21);
         self.status |= 1 << 4;
@@ -375,7 +373,9 @@ fn commandTrb(self: *Xhci, trb: Trb, slot_id: *u8) Error!u8 {
     if (kind == 12 or kind == 13) return self.configureDevice(slot_id.*, trb);
     if (kind == 17) {
         slot.endpoints[2..].* = @splat(.{});
-        if (slot.port > 0) self.devices[slot.port - 1].reset();
+        if (slot.port > 0) {
+            if (self.devices[slot.port - 1]) |*device| device.reset();
+        }
         return 1;
     }
     const ep_id: u5 = @truncate(trb.control >> 16);
@@ -483,7 +483,7 @@ fn runEndpoint(self: *Xhci, slot_id: u8, ep_id: u8) Error!void {
         return;
     }
     ep.state = 1;
-    const device = &self.devices[slot.port - 1];
+    const device = if (self.devices[slot.port - 1]) |*present| present else return;
     for (0..traversal_max) |_| {
         const address = ep.dequeue;
         const trb = try Trb.read(self.memory, address);
@@ -534,14 +534,14 @@ fn transfer(
     ep: *Endpoint,
     ep_id: u8,
     trb: Trb,
-) (Error || Device.Error)!?u32 {
+) (Error || usb.Error)!?u32 {
     const length = trb.status & 0x1ffff;
     switch (trb.kind()) {
         2 => { // Setup Stage: exactly eight bytes, immediate data
             if (ep_id != 1 or length != 8 or trb.control & 64 == 0) return error.Stall;
             var bytes: [8]u8 = undefined;
             std.mem.writeInt(u64, &bytes, trb.parameter, .little);
-            ep.setup = Device.Setup.parse(&bytes);
+            ep.setup = usb.Setup.parse(&bytes);
             ep.response_offset = 0;
             ep.td_actual = 0;
             ep.response_length = try device.control(ep.setup, &ep.response);
@@ -615,7 +615,9 @@ const TestRig = struct {
         @memset(self.bytes, 0);
         self.irq_level = false;
         const memory = GuestMemory.bind(TestRig, self, get);
-        self.controller = try Xhci.init(std.testing.allocator, memory, null);
+        self.controller = try Xhci.init(std.testing.allocator, memory, .{
+            .{ .keyboard = .{ .implementation = .{} } }, null, null,
+        });
         self.controller.irq = .{ .function = interrupt, .userdata = self };
         self.put(0x1000, .{ .parameter = 0x1100, .status = 16, .control = 0 });
         self.controller.erstba = 0x1000;
@@ -701,4 +703,17 @@ test "USB xHCI event ring full preserves unconsumed entries and IRQ reset deasse
     hc.reset();
     try std.testing.expect(!rig.irq_level);
     try std.testing.expectEqual(0, hc.erstsz);
+}
+
+test "USB root ports describe caller-selected attachments" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const device = rig.controller;
+    device.devices = .{ null, .{ .tablet = .{ .implementation = .{} } }, .{ .keyboard = .{ .implementation = .{} } } };
+    device.reset();
+    try std.testing.expectEqual(@as(u32, 0), device.portsc[0] & 1);
+    try std.testing.expectEqual(@as(u32, 1), device.portsc[1] & 1);
+    try std.testing.expectEqual(@as(u32, 1), device.portsc[2] & 1);
+    try std.testing.expectEqual(@as(u32, 1), (device.portsc[2] >> 10) & 15);
 }

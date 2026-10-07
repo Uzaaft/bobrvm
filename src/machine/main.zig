@@ -873,7 +873,7 @@ pub const Machine = struct {
     pub fn injectKeyAction(self: *Machine, keycode: u16, action: KeyAction) void {
         if (self.xhci) |usb| {
             self.machine_lock.lockUncancelable(global.io());
-            if (action != .repeat) usb.devices[0].key(keycode, action == .press);
+            if (action != .repeat) usb.devices[0].?.keyboard.implementation.key(keycode, action == .press);
             self.machine_lock.unlock(global.io());
             self.kickCpu(0);
             return;
@@ -887,7 +887,7 @@ pub const Machine = struct {
     pub fn injectMouseButton(self: *Machine, button: u16, pressed: bool) void {
         if (self.xhci) |usb| {
             self.machine_lock.lockUncancelable(global.io());
-            usb.devices[1].button(button, pressed);
+            usb.devices[1].?.tablet.implementation.button(button, pressed);
             self.machine_lock.unlock(global.io());
             self.kickCpu(0);
             return;
@@ -901,7 +901,7 @@ pub const Machine = struct {
     pub fn injectMousePosition(self: *Machine, x: i32, y: i32) void {
         if (self.xhci) |usb| {
             self.machine_lock.lockUncancelable(global.io());
-            usb.devices[1].pointer(x, y);
+            usb.devices[1].?.tablet.implementation.pointer(x, y);
             self.machine_lock.unlock(global.io());
             self.kickCpu(0);
             return;
@@ -915,7 +915,7 @@ pub const Machine = struct {
     pub fn injectScroll(self: *Machine, dx: i32, dy: i32) void {
         if (self.xhci) |usb| {
             self.machine_lock.lockUncancelable(global.io());
-            usb.devices[1].scroll(dy);
+            usb.devices[1].?.tablet.implementation.scroll(dy);
             self.machine_lock.unlock(global.io());
             self.kickCpu(0);
             return;
@@ -3902,8 +3902,21 @@ pub const Machine = struct {
     }
 
     fn initUsb(self: *Machine) !void {
-        const optical = if (self.config.disk2_optical) self.config.disk2_path else null;
-        const device = try pci.Xhci.init(self.alloc, GuestMemory.bind(Machine, self, getGuestMemory), optical);
+        const usb = @import("../usb/device.zig");
+        var devices: [pci.Xhci.ports_max]?usb.Device = .{
+            .{ .keyboard = .{ .implementation = .{} } },
+            .{ .tablet = .{ .implementation = .{} } },
+            null,
+        };
+        if (self.config.disk2_optical) {
+            if (self.config.disk2_path) |path| devices[2] = .{ .optical = .{
+                .implementation = .{ .media = try usb.Optical.Media.init(path) },
+            } };
+        }
+        const device = pci.Xhci.init(self.alloc, GuestMemory.bind(Machine, self, getGuestMemory), devices) catch |err| {
+            for (&devices) |*entry| if (entry.*) |*attached| attached.deinit();
+            return err;
+        };
         errdefer device.deinit();
         device.irq = .{ .function = usbIrq, .userdata = self };
         try self.ecam_host.?.addDevice(PCI_SLOT_USB, 0, .{ .config = device.config, .present = true });
@@ -5051,7 +5064,7 @@ test "PCI dispatch routes config and preserves native 64-bit BAR values" {
         .serial = @splat(0),
     };
     machine.nvme[0] = nvme;
-    machine.xhci = try pci.Xhci.init(testing.allocator, GuestMemory.bind(Machine, machine, Machine.getGuestMemory), null);
+    machine.xhci = try pci.Xhci.init(testing.allocator, GuestMemory.bind(Machine, machine, Machine.getGuestMemory), @splat(null));
     machine.block2 = try virtio.Block.init(testing.allocator);
     machine.pci_block2 = try pci.VirtioPciDevice.init(testing.allocator, 2, 0, 1, 64);
     const bases = [_]u32{ 0x10000000, 0x10010000, 0x10020000 };
