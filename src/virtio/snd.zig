@@ -220,11 +220,12 @@ pub const Snd = struct {
     pub fn init(alloc: Allocator) Error!*Snd {
         // VIRTIO_F_VERSION_1 (bit 32) is required for modern virtio-mmio.
         const virtio_version_1: u64 = 1 << 32;
+        const features = virtio_version_1 | ring.Features.RING_COMMON;
         // Virtio device ID 25 is sound.
         const transport = try mmio.Transport.init(
             alloc,
             25,
-            virtio_version_1,
+            features,
             NUM_QUEUES,
         );
         errdefer transport.deinit(alloc);
@@ -347,30 +348,38 @@ pub const Snd = struct {
 
     fn processControlQueue(self: *Snd) void {
         const qc = self.transport.queues[CONTROLQ];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.ctrl_last_avail;
         var processed: u32 = 0;
 
-        while (self.ctrl_last_avail != avail_idx) : (processed += 1) {
-            const head = ring.availEntry(qc, self.ctrl_last_avail, get_mem) orelse break;
-            const written = self.processControlCommand(qc, head, get_mem);
-            ring.pushUsed(qc, head, written, get_mem);
-            self.ctrl_last_avail +%= 1;
+        outer: while (true) {
+            while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                const written = self.processControlCommand(descs[0..count], memory);
+                view.pushUsed(head, written);
+                last_avail +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
-        if (processed > 0) {
+        self.ctrl_last_avail = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
 
     /// Execute one control command chain; returns bytes written to the
     /// response (device-writable) descriptor.
-    fn processControlCommand(self: *Snd, qc: mmio.QueueConfig, head: u16, get_mem: anytype) u32 {
-        const chain = ring.Chain.collect(qc, head, get_mem);
-        const req = chain.request(get_mem) orelse return 0;
-        const resp = chain.response(get_mem) orelse return 0;
+    fn processControlCommand(self: *Snd, descs: []const ring.Desc, memory: GuestMemory) u32 {
+        const req = ring.firstReadable(descs, memory) orelse return 0;
+        const resp = ring.firstWritable(descs, memory) orelse return 0;
         if (req.len < @sizeOf(Hdr) or resp.len < @sizeOf(Hdr)) return 0;
 
         const code = std.mem.readInt(u32, req[0..4], .little);
@@ -472,20 +481,29 @@ pub const Snd = struct {
 
     fn processTxQueue(self: *Snd) void {
         const qc = self.transport.queues[TXQ];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.tx_last_avail;
         var processed: u32 = 0;
 
-        while (self.tx_last_avail != avail_idx) : (processed += 1) {
-            const head = ring.availEntry(qc, self.tx_last_avail, get_mem) orelse break;
-            const written = self.processTxBuffer(qc, head, get_mem);
-            ring.pushUsed(qc, head, written, get_mem);
-            self.tx_last_avail +%= 1;
+        outer: while (true) {
+            while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                const written = self.processTxBuffer(descs[0..count], memory);
+                view.pushUsed(head, written);
+                last_avail +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
-        if (processed > 0) {
+        self.tx_last_avail = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
@@ -493,20 +511,18 @@ pub const Snd = struct {
     /// Consume one tx period buffer: skip the virtio_snd_pcm_xfer header in the
     /// readable descriptors, forward the PCM bytes to the sink, and write the
     /// virtio_snd_pcm_status into the writable descriptor.
-    fn processTxBuffer(self: *Snd, qc: mmio.QueueConfig, head: u16, get_mem: anytype) u32 {
-        const chain = ring.Chain.collect(qc, head, get_mem);
-
+    fn processTxBuffer(self: *Snd, descs: []const ring.Desc, memory: GuestMemory) u32 {
         var status_mem: ?[]u8 = null;
         var header: [@sizeOf(PcmXfer)]u8 = undefined;
         var header_len: usize = 0;
         var status = S_OK;
 
-        for (chain.slice()) |d| {
+        for (descs) |d| {
             if (d.isWrite()) {
-                if (status_mem == null) status_mem = ring.get(get_mem, d.addr, d.len);
+                if (status_mem == null) status_mem = memory.get(d.addr, d.len);
                 continue;
             }
-            var slice = ring.get(get_mem, d.addr, d.len) orelse continue;
+            var slice = memory.get(d.addr, d.len) orelse continue;
             if (header_len < header.len) {
                 const take = @min(slice.len, header.len - header_len);
                 @memcpy(header[header_len..][0..take], slice[0..take]);

@@ -76,19 +76,38 @@ pub const Uart = struct {
     rx_fifo: [RX_FIFO_SIZE]u8 = undefined,
     rx_head: usize = 0,
     rx_len: usize = 0,
+    rx_has_data: std.atomic.Value(bool) = .init(false),
     rx_mutex: std.Io.Mutex = .init,
+
+    // TX coalesce buffer (vCPU-thread-owned). Batches byte-at-a-time UARTDR
+    // writes into line/chunk callbacks instead of 1 syscall or UI dispatch per byte.
+    tx_buf: [TX_BUF_SIZE]u8 = undefined,
+    tx_len: usize = 0,
 
     /// Last IRQ level we reported, to avoid redundant callbacks.
     irq_level: bool = false,
 
     pub const RX_FIFO_SIZE: usize = 4096;
+    pub const TX_BUF_SIZE: usize = 4096;
 
     pub fn init() Uart {
         return .{};
     }
 
     pub fn setOutputCallback(self: *Uart, output: Output) void {
+        self.flushTx();
         self.output = output;
+    }
+
+    /// Flush any buffered TX bytes to the host output callback.
+    /// Call on vCPU WFI/idle/shutdown so prompts without trailing '\n' appear promptly.
+    pub fn flushTx(self: *Uart) void {
+        if (self.tx_len == 0) return;
+        const len = self.tx_len;
+        self.tx_len = 0;
+        if (self.output) |output| {
+            output.call(self.tx_buf[0..len]);
+        }
     }
 
     pub fn setIrqCallback(self: *Uart, irq: Irq) void {
@@ -104,24 +123,28 @@ pub const Uart = struct {
             self.rx_fifo[tail] = byte;
             self.rx_len += 1;
         }
+        if (self.rx_len > 0) self.rx_has_data.store(true, .release);
         self.rx_mutex.unlock(global.io());
         self.updateIrq();
     }
 
     fn rxPop(self: *Uart) ?u8 {
+        if (!self.rx_has_data.load(.acquire)) return null;
         self.rx_mutex.lockUncancelable(global.io());
         defer self.rx_mutex.unlock(global.io());
-        if (self.rx_len == 0) return null;
+        if (self.rx_len == 0) {
+            self.rx_has_data.store(false, .release);
+            return null;
+        }
         const byte = self.rx_fifo[self.rx_head];
         self.rx_head = (self.rx_head + 1) % RX_FIFO_SIZE;
         self.rx_len -= 1;
+        if (self.rx_len == 0) self.rx_has_data.store(false, .release);
         return byte;
     }
 
-    fn rxEmpty(self: *Uart) bool {
-        self.rx_mutex.lockUncancelable(global.io());
-        defer self.rx_mutex.unlock(global.io());
-        return self.rx_len == 0;
+    fn rxEmpty(self: *const Uart) bool {
+        return !self.rx_has_data.load(.acquire);
     }
 
     /// Raw interrupt status: RX (and timeout) assert while data is queued.
@@ -144,12 +167,14 @@ pub const Uart = struct {
     pub fn read(self: *Uart, offset: u12) u32 {
         return switch (offset) {
             Reg.UARTDR => blk: {
+                self.flushTx();
                 const byte = self.rxPop() orelse 0;
                 self.updateIrq();
                 break :blk byte;
             },
             Reg.UARTRSR => 0, // No errors
             Reg.UARTFR => blk: {
+                self.flushTx();
                 var fr: u32 = FR.TXFE; // TX always ready
                 if (self.rxEmpty()) fr |= FR.RXFE;
                 break :blk fr;
@@ -178,10 +203,12 @@ pub const Uart = struct {
     pub fn write(self: *Uart, offset: u12, value: u32) void {
         switch (offset) {
             Reg.UARTDR => {
-                // TX data - output the character
+                // TX data - buffer and flush on newline or buffer full.
                 const char: u8 = @truncate(value);
-                if (self.output) |output| {
-                    output.call(&[_]u8{char});
+                self.tx_buf[self.tx_len] = char;
+                self.tx_len += 1;
+                if (char == '\n' or self.tx_len == TX_BUF_SIZE) {
+                    self.flushTx();
                 }
             },
             Reg.UARTRSR => {}, // Clear errors (ignore)
@@ -246,4 +273,78 @@ test "Uart IRQ line follows mask" {
     // Drain FIFO: IRQ deasserts
     _ = uart.read(Reg.UARTDR);
     try std.testing.expect(!Ctx.level);
+}
+
+test "Uart TX buffers bytes and flushes on newline, full buffer, and flushTx" {
+    const Capture = struct {
+        callbacks: usize = 0,
+        len: usize = 0,
+        data: [8192]u8 = undefined,
+
+        fn onOut(bytes: []const u8, userdata: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.callbacks += 1;
+            @memcpy(self.data[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+        }
+    };
+
+    var cap = Capture{};
+    var uart = Uart.init();
+    uart.setOutputCallback(Output.initRaw(Capture.onOut, &cap));
+
+    // Line-buffered: "hello\n" triggers exactly 1 callback, not 6.
+    for ("hello\n") |ch| uart.write(Reg.UARTDR, ch);
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    try std.testing.expectEqualStrings("hello\n", cap.data[0..cap.len]);
+
+    // Prompt without newline stays buffered until flushTx().
+    for ("login: ") |ch| uart.write(Reg.UARTDR, ch);
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    uart.flushTx();
+    try std.testing.expectEqual(@as(usize, 2), cap.callbacks);
+    try std.testing.expectEqualStrings("hello\nlogin: ", cap.data[0..cap.len]);
+
+    // Filling TX_BUF_SIZE flushes automatically.
+    cap.len = 0;
+    cap.callbacks = 0;
+    for (0..Uart.TX_BUF_SIZE) |_| uart.write(Reg.UARTDR, 'X');
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    try std.testing.expectEqual(@as(usize, Uart.TX_BUF_SIZE), cap.len);
+}
+
+test "Uart flushes buffered non-newline prompts on UARTFR and UARTDR reads" {
+    const Capture = struct {
+        callbacks: usize = 0,
+        len: usize = 0,
+        data: [256]u8 = undefined,
+
+        fn onOut(bytes: []const u8, userdata: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.callbacks += 1;
+            @memcpy(self.data[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+        }
+    };
+
+    var cap = Capture{};
+    var uart = Uart.init();
+    uart.setOutputCallback(Output.initRaw(Capture.onOut, &cap));
+
+    // Write a prompt without '\n' and poll UARTFR: must flush before reporting TXFE.
+    for ("Shell> ") |ch| uart.write(Reg.UARTDR, ch);
+    try std.testing.expectEqual(@as(usize, 0), cap.callbacks);
+    const fr = uart.read(Reg.UARTFR);
+    try std.testing.expect(fr & FR.TXFE != 0);
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    try std.testing.expectEqualStrings("Shell> ", cap.data[0..cap.len]);
+
+    // Reading UARTDR also flushes any pending TX prompt.
+    cap.callbacks = 0;
+    cap.len = 0;
+    for ("login: ") |ch| uart.write(Reg.UARTDR, ch);
+    try std.testing.expectEqual(@as(usize, 0), cap.callbacks);
+    _ = uart.read(Reg.UARTDR);
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    try std.testing.expectEqualStrings("login: ", cap.data[0..cap.len]);
 }

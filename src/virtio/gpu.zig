@@ -736,7 +736,7 @@ pub const Gpu = struct {
 
         // VIRTIO_F_VERSION_1 (bit 32) is required for modern virtio-mmio
         const virtio_version_1: u64 = 1 << 32;
-        var features = virtio_version_1 | Features.EDID;
+        var features = virtio_version_1 | Features.EDID | ring.Features.RING_COMMON;
         if (virgl_active) features |= Features.VIRGL;
         // Venus contexts are selected via the context_init capset id, which
         // needs VIRTIO_GPU_F_CONTEXT_INIT; venus also *requires* blob resources
@@ -1206,49 +1206,63 @@ pub const Gpu = struct {
 
     fn processControlQueue(self: *Gpu) void {
         const qc = self.transport.queues[0];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        var chain: ring.Chain = .{};
+        var last_avail = self.ctrl_last_avail;
         var processed: u32 = 0;
 
-        while (self.ctrl_last_avail != avail_idx) : (processed += 1) {
-            const head = ring.availEntry(qc, self.ctrl_last_avail, get_mem) orelse break;
-            const written = self.processCommand(qc, head, get_mem);
-            ring.pushUsed(qc, head, written, get_mem);
-            self.ctrl_last_avail +%= 1;
+        outer: while (true) {
+            while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                chain.count = view.collectChain(head, &chain.descs);
+                const written = self.processCommand(&chain, memory);
+                view.pushUsed(head, written);
+                last_avail +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
-        if (processed > 0) {
+        self.ctrl_last_avail = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
 
     fn processCursorQueue(self: *Gpu) void {
         const qc = self.transport.queues[1];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.cursor_last_avail;
         var processed: u32 = 0;
 
         // Cursor commands have no response; just consume them.
-        while (self.cursor_last_avail != avail_idx) : (processed += 1) {
-            const head = ring.availEntry(qc, self.cursor_last_avail, get_mem) orelse break;
-            self.processCursorCommand(qc, head, get_mem);
-            ring.pushUsed(qc, head, 0, get_mem);
-            self.cursor_last_avail +%= 1;
+        outer: while (true) {
+            while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                if (ring.firstReadable(descs[0..count], memory)) |req| {
+                    self.handleCursorCommand(req);
+                }
+                view.pushUsed(head, 0);
+                last_avail +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
-        if (processed > 0) {
+        self.cursor_last_avail = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
-    }
-
-    fn processCursorCommand(self: *Gpu, qc: mmio.QueueConfig, head: u16, get_mem: anytype) void {
-        const chain = ring.Chain.collect(qc, head, get_mem);
-        const req = chain.request(get_mem) orelse return;
-        self.handleCursorCommand(req);
     }
 
     /// Apply one cursor command and notify presentation consumers only after
@@ -1292,8 +1306,7 @@ pub const Gpu = struct {
     }
 
     /// Execute one command chain; returns bytes written to the response.
-    fn processCommand(self: *Gpu, qc: mmio.QueueConfig, head: u16, get_mem: anytype) u32 {
-        const chain = ring.Chain.collect(qc, head, get_mem);
+    fn processCommand(self: *Gpu, chain: *const ring.Chain, get_mem: GuestMemory) u32 {
         const req = chain.request(get_mem) orelse return 0;
         const resp = chain.response(get_mem) orelse return 0;
         if (req.len < @sizeOf(CtrlHeader) or resp.len < @sizeOf(CtrlHeader)) return 0;
@@ -1335,7 +1348,7 @@ pub const Gpu = struct {
                 resp_type = self.cmdTransferToHost2D(req, get_mem);
             },
             .resource_attach_backing => {
-                resp_type = self.cmdResourceAttachBacking(req, &chain, get_mem);
+                resp_type = self.cmdResourceAttachBacking(req, chain, get_mem);
             },
             .resource_detach_backing => {
                 resp_type = self.cmdResourceDetachBacking(req);
@@ -1384,10 +1397,10 @@ pub const Gpu = struct {
                 resp_type = if (self.virgl_enabled) .resp_ok_nodata else .resp_err_unspec;
             },
             .submit_3d => {
-                resp_type = self.cmdSubmit3D(header, req, &chain, get_mem);
+                resp_type = self.cmdSubmit3D(header, req, chain, get_mem);
             },
             .resource_create_blob => {
-                resp_type = self.cmdResourceCreateBlob(header, req, &chain, get_mem);
+                resp_type = self.cmdResourceCreateBlob(header, req, chain, get_mem);
             },
             .resource_map_blob => {
                 resp_type = self.cmdResourceMapBlob(req, resp, &resp_len);
