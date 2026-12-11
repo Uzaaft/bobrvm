@@ -134,8 +134,12 @@ pub const Host = struct {
 
     fn logCallback(level: u32, msg: [*:0]const u8, user_data: ?*anyopaque) callconv(.c) void {
         _ = user_data;
-        _ = level;
-        log.info("[virgl] {s}", .{msg});
+        switch (level) {
+            0 => log.debug("[virgl] {s}", .{msg}),
+            1 => log.info("[virgl] {s}", .{msg}),
+            2 => log.warn("[virgl] {s}", .{msg}),
+            else => log.err("[virgl] {s}", .{msg}),
+        }
     }
 
     pub fn init() error{VirglInitFailed}!Host {
