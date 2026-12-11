@@ -46,8 +46,16 @@ fn fastPath() void {
     copyFromBacking(0, host[0..total]);
 }
 
+fn monotonicNs(io: std.Io) u64 {
+    return @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+}
+
 pub fn main() !void {
     const a = std.heap.page_allocator;
+    var io_impl = std.Io.Threaded.init(a, .{ .environ = .empty });
+    defer io_impl.deinit();
+    const io = io_impl.io();
+
     guest = try a.alloc(u8, total);
     host = try a.alloc(u8, total);
     const n_pages = (total + PAGE - 1) / PAGE;
@@ -55,25 +63,36 @@ pub fn main() !void {
     for (entries, 0..) |*e, i| e.* = .{ .addr = @intCast(i * PAGE), .length = PAGE };
     for (guest, 0..) |*b, i| b.* = @truncate(i);
 
-    var timer = try std.time.Timer.start();
     const iters = 300;
 
-    timer.reset();
+    const start_row = monotonicNs(io);
     for (0..iters) |_| {
         rowByRow();
         sink +%= host[total - 1];
     }
-    const t_row = timer.read();
+    const t_row = monotonicNs(io) - start_row;
 
-    timer.reset();
+    const start_fast = monotonicNs(io);
     for (0..iters) |_| {
         fastPath();
         sink +%= host[total - 1];
     }
-    const t_fast = timer.read();
+    const t_fast = monotonicNs(io) - start_fast;
 
-    std.debug.print("1920x1080 XRGB, {} 4KB entries, {} iters (sink={}):\n", .{ n_pages, iters, sink });
-    std.debug.print("  row-by-row: {d:.3} ms/frame\n", .{@as(f64, @floatFromInt(t_row)) / iters / 1e6});
-    std.debug.print("  fast-path:  {d:.3} ms/frame\n", .{@as(f64, @floatFromInt(t_fast)) / iters / 1e6});
-    std.debug.print("  speedup:    {d:.2}x\n", .{@as(f64, @floatFromInt(t_row)) / @as(f64, @floatFromInt(t_fast))});
+    std.debug.print(
+        "1920x1080 XRGB, {} 4KB entries, {} iters (sink={}):\n",
+        .{ n_pages, iters, sink },
+    );
+    std.debug.print(
+        "  row-by-row: {d:.3} ms/frame\n",
+        .{@as(f64, @floatFromInt(t_row)) / iters / 1e6},
+    );
+    std.debug.print(
+        "  fast-path:  {d:.3} ms/frame\n",
+        .{@as(f64, @floatFromInt(t_fast)) / iters / 1e6},
+    );
+    std.debug.print(
+        "  speedup:    {d:.2}x\n",
+        .{@as(f64, @floatFromInt(t_row)) / @as(f64, @floatFromInt(t_fast))},
+    );
 }
