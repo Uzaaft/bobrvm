@@ -19,7 +19,7 @@ struct TerminalFrame {
     var rowRuns: [[Run]]
     var cursor: Cursor?
 
-    struct Attributes: OptionSet {
+    struct Attributes: OptionSet, Hashable {
         let rawValue: UInt8
 
         static let bold = Attributes(rawValue: 1 << 0)
@@ -36,14 +36,15 @@ struct TerminalFrame {
         var foreground: TerminalColor
         var background: TerminalColor?
         var attributes: Attributes
+        var isASCII: Bool = true
     }
 
-    struct Cursor {
+    struct Cursor: Equatable {
         var column: Int
         var row: Int
         var style: Style
 
-        enum Style {
+        enum Style: Equatable {
             case bar
             case block
             case blockHollow
@@ -63,7 +64,13 @@ struct TerminalFrame {
     }
 }
 
-struct TerminalColor: Equatable {
+struct TerminalFrameUpdate {
+    let frame: TerminalFrame
+    let dirtyRows: IndexSet
+    let fullRedraw: Bool
+}
+
+struct TerminalColor: Equatable, Hashable {
     var r: UInt8
     var g: UInt8
     var b: UInt8
@@ -87,7 +94,7 @@ struct TerminalColor: Equatable {
 ///
 /// libghostty-vt's C API is documented as unstable, so every call into it lives
 /// in this file: guest bytes go in through `write(_:)` and the renderer reads
-/// back plain Swift values through `frame()`.
+/// back plain Swift values through `frame()` / `updateFrame()`.
 ///
 /// The terminal is output-only. No `write_pty` callback is installed, so device
 /// queries the guest emits are parsed and discarded rather than answered; the
@@ -104,6 +111,10 @@ final class TerminalEmulator {
     private var rowIterator: GhosttyRenderStateRowIterator
     private var rowCells: GhosttyRenderStateRowCells
     private var utf8Scratch: [UInt8]
+    private var asciiScratch: [UInt8]
+    private var cellFastValues: [UnsafeMutableRawPointer?]
+    private var cachedFrame: TerminalFrame
+    private var cacheValid = false
 
     /// Ghostty's default palette, so the console looks like a terminal rather
     /// than inheriting whatever libghostty-vt happens to default to.
@@ -119,10 +130,28 @@ final class TerminalEmulator {
     /// fit is dropped rather than growing the scratch buffer mid-frame.
     private static let utf8ScratchBytes = 128
 
+    /// Reusable key list for batch-reading core cell fields from GhosttyCell.
+    private static let cellFastKeys: [GhosttyCellData] = [
+        GHOSTTY_CELL_DATA_WIDE,
+        GHOSTTY_CELL_DATA_CONTENT_TAG,
+        GHOSTTY_CELL_DATA_CODEPOINT,
+        GHOSTTY_CELL_DATA_HAS_STYLING,
+    ]
+
     init(cols: Int, rows: Int) {
         self.cols = max(1, cols)
         self.rows = max(1, rows)
         self.utf8Scratch = [UInt8](repeating: 0, count: Self.utf8ScratchBytes)
+        self.asciiScratch = []
+        self.asciiScratch.reserveCapacity(self.cols)
+        self.cellFastValues = [UnsafeMutableRawPointer?](
+            repeating: nil,
+            count: Self.cellFastKeys.count
+        )
+        self.cachedFrame = TerminalFrame.empty(
+            background: Self.defaultBackground,
+            foreground: Self.defaultForeground
+        )
 
         var terminal: GhosttyTerminal?
         let terminalResult = ghostty_terminal_new(
@@ -211,6 +240,7 @@ final class TerminalEmulator {
         )
         self.cols = cols
         self.rows = rows
+        self.cacheValid = false
     }
 
     /// Scroll the viewport by whole rows. Negative scrolls toward scrollback.
@@ -223,6 +253,7 @@ final class TerminalEmulator {
                 value: .init(delta: delta)
             )
         )
+        self.cacheValid = false
     }
 
     func scrollToBottom() {
@@ -230,29 +261,34 @@ final class TerminalEmulator {
             terminal,
             GhosttyTerminalScrollViewport(tag: GHOSTTY_SCROLL_VIEWPORT_BOTTOM, value: .init(delta: 0))
         )
+        self.cacheValid = false
     }
 
     /// Full reset (RIS). Clears the screen, the scrollback, and any mode the
     /// guest left set, which is what "clear console" should mean.
     func reset() {
         ghostty_terminal_reset(terminal)
+        self.cacheValid = false
     }
 
     /// Snapshot the viewport for rendering.
     func frame() -> TerminalFrame {
-        var frame = TerminalFrame.empty(
-            background: Self.defaultBackground,
-            foreground: Self.defaultForeground
-        )
+        updateFrame().frame
+    }
 
+    /// Incrementally update the cached viewport snapshot using libghostty-vt's
+    /// frame and per-row dirty tracking, returning the frame and dirty rows.
+    func updateFrame() -> TerminalFrameUpdate {
         guard ghostty_render_state_update(renderState, terminal) == GHOSTTY_SUCCESS else {
-            return frame
+            return TerminalFrameUpdate(frame: cachedFrame, dirtyRows: IndexSet(), fullRedraw: false)
         }
 
+        var dirty = GHOSTTY_RENDER_STATE_DIRTY_FULL
         var cols: UInt16 = 0
         var rows: UInt16 = 0
         var background = GhosttyColorRgb()
         var foreground = GhosttyColorRgb()
+        _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_DIRTY, &dirty)
         _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_COLS, &cols)
         _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_ROWS, &rows)
         _ = ghostty_render_state_get(
@@ -266,11 +302,41 @@ final class TerminalEmulator {
             &foreground
         )
 
-        frame.cols = Int(cols)
-        frame.rows = Int(rows)
-        frame.background = TerminalColor(background)
-        frame.foreground = TerminalColor(foreground)
-        frame.cursor = cursor()
+        let newCols = Int(cols)
+        let newRows = Int(rows)
+        let newBackground = TerminalColor(background)
+        let newForeground = TerminalColor(foreground)
+        let previousCursor = cachedFrame.cursor
+        let newCursor = cursor()
+
+        let fullRedraw =
+            !cacheValid
+            || dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL
+            || newCols != cachedFrame.cols
+            || newRows != cachedFrame.rows
+            || newBackground != cachedFrame.background
+            || newForeground != cachedFrame.foreground
+            || cachedFrame.rowRuns.count != newRows
+
+        if !fullRedraw && dirty == GHOSTTY_RENDER_STATE_DIRTY_FALSE {
+            var dirtyRows = IndexSet()
+            if previousCursor != newCursor {
+                if let prev = previousCursor, prev.row < newRows {
+                    dirtyRows.insert(prev.row)
+                }
+                if let next = newCursor, next.row < newRows {
+                    dirtyRows.insert(next.row)
+                }
+                cachedFrame.cursor = newCursor
+            }
+            return TerminalFrameUpdate(frame: cachedFrame, dirtyRows: dirtyRows, fullRedraw: false)
+        }
+
+        cachedFrame.cols = newCols
+        cachedFrame.rows = newRows
+        cachedFrame.background = newBackground
+        cachedFrame.foreground = newForeground
+        cachedFrame.cursor = newCursor
 
         var iterator: GhosttyRenderStateRowIterator? = rowIterator
         guard
@@ -281,21 +347,80 @@ final class TerminalEmulator {
             ) == GHOSTTY_SUCCESS,
             let iterator
         else {
-            return frame
+            return TerminalFrameUpdate(frame: cachedFrame, dirtyRows: IndexSet(), fullRedraw: true)
         }
         rowIterator = iterator
 
-        frame.rowRuns.reserveCapacity(frame.rows)
-        while ghostty_render_state_row_iterator_next(iterator) {
-            frame.rowRuns.append(
-                runs(
-                    iterator: iterator,
-                    foreground: frame.foreground,
-                    background: frame.background
-                ))
+        var dirtyRows = IndexSet()
+        if fullRedraw {
+            cachedFrame.rowRuns.removeAll(keepingCapacity: true)
+            cachedFrame.rowRuns.reserveCapacity(newRows)
+            var rowIndex = 0
+            while ghostty_render_state_row_iterator_next(iterator) {
+                cachedFrame.rowRuns.append(
+                    runs(
+                        iterator: iterator,
+                        foreground: newForeground,
+                        background: newBackground
+                    ))
+                var cleanRow = false
+                _ = ghostty_render_state_row_set(
+                    iterator,
+                    GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                    &cleanRow
+                )
+                dirtyRows.insert(rowIndex)
+                rowIndex += 1
+            }
+        } else {
+            var rowIndex = 0
+            while ghostty_render_state_row_iterator_next(iterator) {
+                var rowDirty = false
+                _ = ghostty_render_state_row_get(
+                    iterator,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                    &rowDirty
+                )
+                if rowDirty {
+                    cachedFrame.rowRuns[rowIndex] = runs(
+                        iterator: iterator,
+                        foreground: newForeground,
+                        background: newBackground
+                    )
+                    var cleanRow = false
+                    _ = ghostty_render_state_row_set(
+                        iterator,
+                        GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                        &cleanRow
+                    )
+                    dirtyRows.insert(rowIndex)
+                }
+                rowIndex += 1
+            }
         }
 
-        return frame
+        if previousCursor != newCursor {
+            if let prev = previousCursor, prev.row < cachedFrame.rowRuns.count {
+                dirtyRows.insert(prev.row)
+            }
+            if let next = newCursor, next.row < cachedFrame.rowRuns.count {
+                dirtyRows.insert(next.row)
+            }
+        }
+
+        var cleanDirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE
+        _ = ghostty_render_state_set(
+            renderState,
+            GHOSTTY_RENDER_STATE_OPTION_DIRTY,
+            &cleanDirty
+        )
+        cacheValid = true
+
+        return TerminalFrameUpdate(
+            frame: cachedFrame,
+            dirtyRows: dirtyRows,
+            fullRedraw: fullRedraw
+        )
     }
 
     private func cursor() -> TerminalFrame.Cursor? {
@@ -339,6 +464,16 @@ final class TerminalEmulator {
         foreground defaultForeground: TerminalColor,
         background defaultBackground: TerminalColor
     ) -> [TerminalFrame.Run] {
+        var rawRow: GhosttyRow = 0
+        var rowStyled = true
+        if ghostty_render_state_row_get(
+            iterator,
+            GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+            &rawRow
+        ) == GHOSTTY_SUCCESS {
+            _ = ghostty_row_get(rawRow, GHOSTTY_ROW_DATA_STYLED, &rowStyled)
+        }
+
         var cells: GhosttyRenderStateRowCells? = rowCells
         guard
             ghostty_render_state_row_get(
@@ -353,199 +488,235 @@ final class TerminalEmulator {
         rowCells = cells
 
         var runs: [TerminalFrame.Run] = []
-        var current: TerminalFrame.Run?
-        var currentIsASCII = true
+        var hasActiveASCII = false
+        var asciiColumn = 0
+        var asciiColumns = 0
+        var asciiForeground = defaultForeground
+        var asciiBackground: TerminalColor?
+        var asciiAttributes: TerminalFrame.Attributes = []
+        asciiScratch.removeAll(keepingCapacity: true)
+
+        var pendingNonASCII: TerminalFrame.Run?
         var column = 0
 
+        func flushASCII() {
+            guard hasActiveASCII else { return }
+            hasActiveASCII = false
+            var end = asciiScratch.count
+            var cols = asciiColumns
+            if asciiBackground == nil
+                && asciiAttributes.isDisjoint(with: [.underline, .strikethrough])
+            {
+                while end > 0, cols > 0, asciiScratch[end - 1] == 0x20 {
+                    end -= 1
+                    cols -= 1
+                }
+            }
+            if end > 0 {
+                let text = String(decoding: asciiScratch[0..<end], as: UTF8.self)
+                runs.append(
+                    TerminalFrame.Run(
+                        column: asciiColumn,
+                        columns: cols,
+                        text: text,
+                        foreground: asciiForeground,
+                        background: asciiBackground,
+                        attributes: asciiAttributes,
+                        isASCII: true
+                    ))
+            }
+            asciiScratch.removeAll(keepingCapacity: true)
+        }
+
+        func flushNonASCII() {
+            if let run = pendingNonASCII {
+                runs.append(run)
+                pendingNonASCII = nil
+            }
+        }
+
         while ghostty_render_state_row_cells_next(cells) {
-            let cell = read(
-                cells: cells,
-                defaultForeground: defaultForeground,
-                defaultBackground: defaultBackground
-            )
+            var raw: GhosttyCell = 0
+            var wide = GHOSTTY_CELL_WIDE_NARROW
+            var contentTag = GHOSTTY_CELL_CONTENT_CODEPOINT
+            var codepoint: UInt32 = 0
+            var hasStyling = false
+
+            if ghostty_render_state_row_cells_get(
+                cells,
+                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                &raw
+            ) == GHOSTTY_SUCCESS {
+                withUnsafeMutablePointer(to: &wide) { widePtr in
+                    withUnsafeMutablePointer(to: &contentTag) { tagPtr in
+                        withUnsafeMutablePointer(to: &codepoint) { cpPtr in
+                            withUnsafeMutablePointer(to: &hasStyling) { stylePtr in
+                                cellFastValues[0] = UnsafeMutableRawPointer(widePtr)
+                                cellFastValues[1] = UnsafeMutableRawPointer(tagPtr)
+                                cellFastValues[2] = UnsafeMutableRawPointer(cpPtr)
+                                cellFastValues[3] = UnsafeMutableRawPointer(stylePtr)
+                                cellFastValues.withUnsafeMutableBufferPointer { valueBuf in
+                                    _ = ghostty_cell_get_multi(
+                                        raw,
+                                        Self.cellFastKeys.count,
+                                        Self.cellFastKeys,
+                                        valueBuf.baseAddress,
+                                        nil
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
 
             // The tail half of a wide character carries no glyph of its own:
             // the preceding cell's glyph already spans it, so widen that run
             // rather than emitting a cell that would shift the row right.
-            if cell.isSpacerTail {
-                current?.columns += 1
+            if wide == GHOSTTY_CELL_WIDE_SPACER_TAIL {
+                if pendingNonASCII != nil {
+                    pendingNonASCII?.columns += 1
+                } else if hasActiveASCII {
+                    asciiColumns += 1
+                }
                 column += 1
                 continue
             }
 
-            // Empty cells contribute a space so that columns after them stay
-            // aligned; runs are trimmed on close so a row of trailing blanks
-            // costs nothing to draw.
-            let text = cell.text.isEmpty ? " " : cell.text
+            var attributes: TerminalFrame.Attributes = []
+            var foreground = defaultForeground
+            var background: TerminalColor?
+            var invisible = false
 
-            // A run is drawn as one line of text, advancing by the font's own
-            // metrics. That only tracks the cell grid while every glyph comes
-            // from the monospaced face, so anything outside ASCII is kept in a
-            // run of its own: it may overhang its cell, but it cannot drag the
-            // rest of the row along with it.
-            let isASCII = cell.text.utf8.allSatisfy { $0 < 0x80 }
+            let needsStyleLookup = rowStyled && hasStyling
+            let needsBgLookup =
+                needsStyleLookup
+                || contentTag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE
+                || contentTag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB
 
-            if var run = current,
-                currentIsASCII,
-                isASCII,
-                run.column + run.columns == column,
-                run.foreground == cell.foreground,
-                run.background == cell.background,
-                run.attributes == cell.attributes
+            if needsStyleLookup || needsBgLookup {
+                var inverse = false
+                if needsStyleLookup {
+                    var style = GhosttyStyle()
+                    style.size = MemoryLayout<GhosttyStyle>.size
+                    if ghostty_render_state_row_cells_get(
+                        cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                        &style
+                    ) == GHOSTTY_SUCCESS {
+                        if style.bold { attributes.insert(.bold) }
+                        if style.italic { attributes.insert(.italic) }
+                        if style.faint { attributes.insert(.faint) }
+                        if style.strikethrough { attributes.insert(.strikethrough) }
+                        if style.underline != GHOSTTY_SGR_UNDERLINE_NONE.rawValue {
+                            attributes.insert(.underline)
+                        }
+                        inverse = style.inverse
+                        invisible = style.invisible
+                    }
+
+                    var cellForeground = GhosttyColorRgb()
+                    if ghostty_render_state_row_cells_get(
+                        cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                        &cellForeground
+                    ) == GHOSTTY_SUCCESS {
+                        foreground = TerminalColor(cellForeground)
+                    }
+                }
+
+                if needsBgLookup {
+                    var cellBackground = GhosttyColorRgb()
+                    if ghostty_render_state_row_cells_get(
+                        cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                        &cellBackground
+                    ) == GHOSTTY_SUCCESS {
+                        background = TerminalColor(cellBackground)
+                    }
+                }
+
+                // Inverse has to be resolved here rather than at draw time:
+                // swapping turns implicit defaults into explicit colors.
+                if inverse {
+                    let swapped = foreground
+                    foreground = background ?? defaultBackground
+                    background = swapped
+                }
+            }
+
+            let asciiByte: UInt8?
+            var nonASCIIText: String?
+
+            if invisible
+                || contentTag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE
+                || contentTag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB
+                || (contentTag == GHOSTTY_CELL_CONTENT_CODEPOINT && codepoint == 0)
             {
-                run.text += text
-                run.columns += 1
-                current = run
-                column += 1
-                continue
+                asciiByte = 0x20
+            } else if contentTag == GHOSTTY_CELL_CONTENT_CODEPOINT && codepoint < 0x80 {
+                asciiByte = UInt8(codepoint)
+            } else if contentTag == GHOSTTY_CELL_CONTENT_CODEPOINT,
+                let scalar = UnicodeScalar(codepoint)
+            {
+                asciiByte = nil
+                nonASCIIText = String(scalar)
+            } else {
+                // Multi-codepoint grapheme cluster: fetch UTF-8 directly.
+                if let grapheme = utf8(cells: cells), !grapheme.isEmpty {
+                    if grapheme.utf8.count == 1, let first = grapheme.utf8.first, first < 0x80 {
+                        asciiByte = first
+                    } else {
+                        asciiByte = nil
+                        nonASCIIText = grapheme
+                    }
+                } else {
+                    asciiByte = 0x20
+                }
             }
 
-            if let run = current, let closed = Self.close(run) {
-                runs.append(closed)
+            if let byte = asciiByte {
+                flushNonASCII()
+                if hasActiveASCII,
+                    asciiColumn + asciiColumns == column,
+                    asciiForeground == foreground,
+                    asciiBackground == background,
+                    asciiAttributes == attributes
+                {
+                    asciiScratch.append(byte)
+                    asciiColumns += 1
+                } else {
+                    flushASCII()
+                    hasActiveASCII = true
+                    asciiColumn = column
+                    asciiColumns = 1
+                    asciiForeground = foreground
+                    asciiBackground = background
+                    asciiAttributes = attributes
+                    asciiScratch.append(byte)
+                }
+            } else if let text = nonASCIIText {
+                // Keep non-ASCII glyphs in runs of their own so fallback
+                // font advances cannot shift subsequent columns off the grid.
+                flushASCII()
+                flushNonASCII()
+                pendingNonASCII = TerminalFrame.Run(
+                    column: column,
+                    columns: 1,
+                    text: text,
+                    foreground: foreground,
+                    background: background,
+                    attributes: attributes,
+                    isASCII: false
+                )
             }
-            current = TerminalFrame.Run(
-                column: column,
-                columns: 1,
-                text: text,
-                foreground: cell.foreground,
-                background: cell.background,
-                attributes: cell.attributes
-            )
-            currentIsASCII = isASCII
+
             column += 1
         }
 
-        if let run = current, let closed = Self.close(run) {
-            runs.append(closed)
-        }
+        flushASCII()
+        flushNonASCII()
         return runs
-    }
-
-    /// Drop the padding an unstyled run accumulated over empty cells. A run
-    /// that has a background or a rule still needs its full width, so it is
-    /// left alone.
-    private static func close(_ run: TerminalFrame.Run) -> TerminalFrame.Run? {
-        guard run.background == nil,
-            run.attributes.isDisjoint(with: [.underline, .strikethrough])
-        else {
-            return run
-        }
-
-        // Each trailing space stands for exactly one empty cell, so the width
-        // has to shrink with the text or the run would claim the whole row.
-        var run = run
-        while run.text.last == " ", run.columns > 0 {
-            run.text.removeLast()
-            run.columns -= 1
-        }
-        return run.text.isEmpty ? nil : run
-    }
-
-    private struct Cell {
-        var text: String
-        var foreground: TerminalColor
-        var background: TerminalColor?
-        var attributes: TerminalFrame.Attributes
-        var isSpacerTail: Bool
-    }
-
-    private func read(
-        cells: GhosttyRenderStateRowCells,
-        defaultForeground: TerminalColor,
-        defaultBackground: TerminalColor
-    ) -> Cell {
-        var wide = GHOSTTY_CELL_WIDE_NARROW
-        var raw: GhosttyCell = 0
-        if ghostty_render_state_row_cells_get(
-            cells,
-            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
-            &raw
-        ) == GHOSTTY_SUCCESS {
-            _ = ghostty_cell_get(raw, GHOSTTY_CELL_DATA_WIDE, &wide)
-        }
-        if wide == GHOSTTY_CELL_WIDE_SPACER_TAIL {
-            return Cell(
-                text: "",
-                foreground: defaultForeground,
-                background: nil,
-                attributes: [],
-                isSpacerTail: true
-            )
-        }
-
-        var attributes: TerminalFrame.Attributes = []
-        var inverse = false
-        var invisible = false
-        var hasStyling = false
-        _ = ghostty_render_state_row_cells_get(
-            cells,
-            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_HAS_STYLING,
-            &hasStyling
-        )
-        if hasStyling {
-            var style = GhosttyStyle()
-            style.size = MemoryLayout<GhosttyStyle>.size
-            if ghostty_render_state_row_cells_get(
-                cells,
-                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
-                &style
-            ) == GHOSTTY_SUCCESS {
-                if style.bold { attributes.insert(.bold) }
-                if style.italic { attributes.insert(.italic) }
-                if style.faint { attributes.insert(.faint) }
-                if style.strikethrough { attributes.insert(.strikethrough) }
-                if style.underline != GHOSTTY_SGR_UNDERLINE_NONE.rawValue {
-                    attributes.insert(.underline)
-                }
-                inverse = style.inverse
-                invisible = style.invisible
-            }
-        }
-
-        // The render state flattens palette indices and content-tag colors, so
-        // a missing color here means "use the terminal default".
-        var cellForeground = GhosttyColorRgb()
-        var cellBackground = GhosttyColorRgb()
-        var foreground: TerminalColor? =
-            ghostty_render_state_row_cells_get(
-                cells,
-                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
-                &cellForeground
-            ) == GHOSTTY_SUCCESS ? TerminalColor(cellForeground) : nil
-        var background: TerminalColor? =
-            ghostty_render_state_row_cells_get(
-                cells,
-                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
-                &cellBackground
-            ) == GHOSTTY_SUCCESS ? TerminalColor(cellBackground) : nil
-
-        // Inverse has to be resolved here rather than at draw time: swapping
-        // the pair turns both implicit defaults into explicit colors, and the
-        // new background can no longer be left for the renderer to skip.
-        if inverse {
-            let swapped = foreground ?? defaultForeground
-            foreground = background ?? defaultBackground
-            background = swapped
-        }
-
-        var text = ""
-        if !invisible {
-            var graphemeLen: UInt32 = 0
-            _ = ghostty_render_state_row_cells_get(
-                cells,
-                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN,
-                &graphemeLen
-            )
-            if graphemeLen > 0 { text = utf8(cells: cells) ?? "" }
-        }
-
-        return Cell(
-            text: text,
-            foreground: foreground ?? defaultForeground,
-            background: background,
-            attributes: attributes,
-            isSpacerTail: false
-        )
     }
 
     private func utf8(cells: GhosttyRenderStateRowCells) -> String? {

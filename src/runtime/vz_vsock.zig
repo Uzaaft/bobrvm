@@ -1,13 +1,13 @@
 //! Forward a private host Unix socket through Virtualization.framework vsock.
 //!
 //! The accept thread only owns host file descriptors. VZ calls are dispatched
-//! to the main queue used by the VM, and completed streams are copied by
-//! bounded worker threads without passing through Ethernet, TCP, or MiniNat.
+//! to the main queue used by the VM, and completed streams are multiplexed by
+//! a single kqueue-based non-blocking relay thread without passing through
+//! Ethernet, TCP, or MiniNat.
 
 pub const Bridge = @This();
 
 const std = @import("std");
-const socket_copy = @import("../net/socket_copy.zig");
 const objc = @import("objc");
 
 const global = @import("../global.zig");
@@ -24,6 +24,9 @@ const docker_port: u32 = 62_375;
 const ready_port: u32 = 62_376;
 const connection_count_max: usize = 64;
 const worker_stack_bytes: usize = 256 * 1024;
+const stream_buffer_bytes: usize = 64 * 1024;
+const relay_wake_ident: usize = 1;
+const relay_events_batch: usize = 64;
 
 const DispatchQueue = *anyopaque;
 const DispatchWork = *const fn (?*anyopaque) callconv(.c) void;
@@ -41,24 +44,71 @@ path: []u8,
 listener: std.posix.socket_t,
 state: *State,
 accept_thread: ?std.Thread = null,
+relay_thread: ?std.Thread = null,
 ready_pipe: net_compat.WakePipe,
 ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 ready_listener: ?Object = null,
 ready_delegate: ?Object = null,
 ready_connection: ?Object = null,
 
+const StreamBuffer = struct {
+    data: [stream_buffer_bytes]u8 = undefined,
+    head: usize = 0,
+    len: usize = 0,
+
+    comptime {
+        std.debug.assert(std.math.isPowerOfTwo(stream_buffer_bytes));
+    }
+
+    fn isEmpty(self: *const StreamBuffer) bool {
+        return self.len == 0;
+    }
+
+    fn isFull(self: *const StreamBuffer) bool {
+        return self.len == stream_buffer_bytes;
+    }
+
+    fn writableSlice(self: *StreamBuffer) []u8 {
+        const free = stream_buffer_bytes - self.len;
+        if (free == 0) return self.data[0..0];
+        const tail = (self.head + self.len) & (stream_buffer_bytes - 1);
+        const contiguous = @min(free, stream_buffer_bytes - tail);
+        return self.data[tail..][0..contiguous];
+    }
+
+    fn commitWrite(self: *StreamBuffer, count: usize) void {
+        std.debug.assert(count <= stream_buffer_bytes - self.len);
+        self.len += count;
+    }
+
+    fn readableSlice(self: *const StreamBuffer) []const u8 {
+        if (self.len == 0) return self.data[0..0];
+        const contiguous = @min(self.len, stream_buffer_bytes - self.head);
+        return self.data[self.head..][0..contiguous];
+    }
+
+    fn commitRead(self: *StreamBuffer, count: usize) void {
+        std.debug.assert(count <= self.len);
+        self.head = (self.head + count) & (stream_buffer_bytes - 1);
+        self.len -= count;
+        if (self.len == 0) self.head = 0;
+    }
+};
+
 const State = struct {
     alloc: Allocator,
     references: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     connection_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    kq: c_int = -1,
     socket_device: ?Object = null,
     // VM-queue owned. A restore can resume before the guest proxy has started.
     guest_notified: bool = false,
     pending: [connection_count_max]?*Request = @splat(null),
     performance_policy: ?*vz_process_policy.Controller = null,
-    proxies_mutex: std.Io.Mutex = .init,
-    proxies: [connection_count_max]?*Proxy = @splat(null),
+    incoming_mutex: std.Io.Mutex = .init,
+    incoming: [connection_count_max]?*Proxy = @splat(null),
+    incoming_count: usize = 0,
 
     fn retain(self: *State) void {
         const previous = self.references.fetchAdd(1, .monotonic);
@@ -69,10 +119,24 @@ const State = struct {
         const previous = self.references.fetchSub(1, .acq_rel);
         std.debug.assert(previous > 0);
         if (previous != 1) return;
+        if (self.kq >= 0) _ = close(self.kq);
         if (self.socket_device) |device| device.release();
         const alloc = self.alloc;
         self.* = undefined;
         alloc.destroy(self);
+    }
+
+    fn wakeRelay(self: *const State) void {
+        if (self.kq < 0) return;
+        const trigger = std.c.Kevent{
+            .ident = relay_wake_ident,
+            .filter = std.c.EVFILT.USER,
+            .flags = 0,
+            .fflags = std.c.NOTE.TRIGGER,
+            .data = 0,
+            .udata = 0,
+        };
+        _ = std.c.kevent(self.kq, @ptrCast(&trigger), 1, undefined, 0, null);
     }
 };
 
@@ -83,10 +147,21 @@ const Request = struct {
 };
 
 const Proxy = struct {
-    state: *State,
     client_fd: std.posix.socket_t,
-    connection: Object,
     vsock_fd: std.posix.socket_t,
+    /// Owned VZVirtioSocketConnection; closing it closes `vsock_fd`.
+    /// Null only in unit tests that relay plain socket pairs directly.
+    connection: ?Object,
+    c2v: StreamBuffer = .{},
+    v2c: StreamBuffer = .{},
+    client_eof: bool = false,
+    vsock_eof: bool = false,
+    client_wr_shutdown: bool = false,
+    vsock_wr_shutdown: bool = false,
+    client_read_armed: bool = false,
+    client_write_armed: bool = false,
+    vsock_read_armed: bool = false,
+    vsock_write_armed: bool = false,
 };
 
 const ConnectBlock = objc.Block(struct {
@@ -105,7 +180,9 @@ pub fn create(
     errdefer alloc.free(owned_path);
     const state = try alloc.create(State);
     errdefer alloc.destroy(state);
-    state.* = .{ .alloc = alloc, .performance_policy = performance_policy };
+    const kq = try initKqueue();
+    errdefer _ = close(kq);
+    state.* = .{ .alloc = alloc, .kq = kq, .performance_policy = performance_policy };
     const listener = try createListener(owned_path);
     errdefer {
         net_compat.socketClose(listener);
@@ -121,13 +198,44 @@ pub fn create(
         .state = state,
     };
     self.state.running.store(true, .release);
-    errdefer self.state.running.store(false, .release);
+    errdefer {
+        self.state.running.store(false, .release);
+        self.state.wakeRelay();
+    }
+    self.relay_thread = try std.Thread.spawn(
+        .{ .stack_size = worker_stack_bytes },
+        relayLoop,
+        .{self.state},
+    );
+    errdefer if (self.relay_thread) |thread| {
+        self.state.running.store(false, .release);
+        self.state.wakeRelay();
+        thread.join();
+    };
     self.accept_thread = try std.Thread.spawn(
         .{ .stack_size = worker_stack_bytes },
         acceptLoop,
         .{self},
     );
     return self;
+}
+
+fn initKqueue() !c_int {
+    const kq = std.c.kqueue();
+    if (kq < 0) return error.KqueueFailed;
+    errdefer _ = close(kq);
+    const wake_event = std.c.Kevent{
+        .ident = relay_wake_ident,
+        .filter = std.c.EVFILT.USER,
+        .flags = std.c.EV.ADD | std.c.EV.CLEAR,
+        .fflags = 0,
+        .data = 0,
+        .udata = 0,
+    };
+    if (std.c.kevent(kq, @ptrCast(&wake_event), 1, undefined, 0, null) < 0) {
+        return error.KqueueFailed;
+    }
+    return kq;
 }
 
 pub fn setSocketDevice(self: *Bridge, device: Object) error{ReadyListenerFailed}!void {
@@ -212,6 +320,7 @@ pub fn connectionCount(self: *const Bridge) u32 {
 pub fn destroy(self: *Bridge) void {
     self.state.running.store(false, .release);
     self.ready_pipe.signal();
+    self.state.wakeRelay();
     for (&self.state.pending) |*slot| {
         if (slot.*) |request| failRequest(request);
         slot.* = null;
@@ -228,8 +337,8 @@ pub fn destroy(self: *Bridge) void {
     }
     wakeAccept(self.path);
     if (self.accept_thread) |thread| thread.join();
+    if (self.relay_thread) |thread| thread.join();
     self.ready_pipe.deinit();
-    self.closeActive();
     net_compat.socketClose(self.listener);
     unlinkSocket(self.path);
     const alloc = self.alloc;
@@ -237,16 +346,6 @@ pub fn destroy(self: *Bridge) void {
     self.state.release();
     self.* = undefined;
     alloc.destroy(self);
-}
-
-fn closeActive(self: *Bridge) void {
-    self.state.proxies_mutex.lockUncancelable(global.io());
-    defer self.state.proxies_mutex.unlock(global.io());
-    for (self.state.proxies) |proxy_optional| {
-        const proxy = proxy_optional orelse continue;
-        proxy.connection.msgSend(void, "close", .{});
-        _ = std.c.shutdown(proxy.client_fd, 2);
-    }
 }
 
 fn createListener(path: []const u8) !std.posix.socket_t {
@@ -301,7 +400,7 @@ fn acceptLoop(self: *Bridge) void {
             _ = close(client_fd);
             return;
         }
-        if (!setBlocking(client_fd)) {
+        if (!configureSocket(client_fd)) {
             _ = close(client_fd);
             continue;
         }
@@ -350,12 +449,15 @@ fn wakeAccept(path: []const u8) void {
     net_compat.connect(socket, @ptrCast(&address), @intCast(address_len)) catch {};
 }
 
-fn setBlocking(fd: std.posix.socket_t) bool {
+fn configureSocket(fd: std.posix.socket_t) bool {
     const current = std.c.fcntl(fd, std.c.F.GETFL);
     if (current < 0) return false;
     var flags: std.c.O = @bitCast(@as(u32, @intCast(current)));
-    flags.NONBLOCK = false;
-    return std.c.fcntl(fd, std.c.F.SETFL, @as(u32, @bitCast(flags))) >= 0;
+    flags.NONBLOCK = true;
+    if (std.c.fcntl(fd, std.c.F.SETFL, @as(u32, @bitCast(flags))) < 0) return false;
+    const one: c_int = 1;
+    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.NOSIGPIPE, &one, @sizeOf(c_int));
+    return true;
 }
 
 fn connectRequest(context: ?*anyopaque) callconv(.c) void {
@@ -395,7 +497,7 @@ fn connectCompletion(
         connection.release();
         return failRequest(request);
     }
-    startProxy(request, connection, vsock_fd) catch {
+    startProxy(state, request.client_fd, connection, vsock_fd) catch {
         connection.msgSend(void, "close", .{});
         connection.release();
         return failRequest(request);
@@ -403,65 +505,354 @@ fn connectCompletion(
     finishRequest(request, false);
 }
 
-fn startProxy(request: *Request, connection: Object, vsock_fd: c_int) !void {
-    const state = request.state;
+fn startProxy(
+    state: *State,
+    client_fd: std.posix.socket_t,
+    connection: ?Object,
+    vsock_fd: std.posix.socket_t,
+) !void {
+    if (!configureSocket(vsock_fd)) return error.SocketSetupFailed;
     const proxy = try state.alloc.create(Proxy);
     errdefer state.alloc.destroy(proxy);
-    proxy.* = .{
-        .state = state,
-        .client_fd = request.client_fd,
-        .connection = connection,
-        .vsock_fd = vsock_fd,
-    };
-    const slot = try registerProxy(state, proxy);
-    errdefer unregisterProxy(state, proxy, slot);
-    state.retain();
-    errdefer state.release();
-    const thread = try std.Thread.spawn(
-        .{ .stack_size = worker_stack_bytes },
-        proxyLoop,
-        .{ proxy, slot },
-    );
-    thread.detach();
-}
+    proxy.client_fd = client_fd;
+    proxy.vsock_fd = vsock_fd;
+    proxy.connection = connection;
+    proxy.c2v.head = 0;
+    proxy.c2v.len = 0;
+    proxy.v2c.head = 0;
+    proxy.v2c.len = 0;
+    proxy.client_eof = false;
+    proxy.vsock_eof = false;
+    proxy.client_wr_shutdown = false;
+    proxy.vsock_wr_shutdown = false;
+    proxy.client_read_armed = false;
+    proxy.client_write_armed = false;
+    proxy.vsock_read_armed = false;
+    proxy.vsock_write_armed = false;
 
-fn registerProxy(state: *State, proxy: *Proxy) !usize {
-    state.proxies_mutex.lockUncancelable(global.io());
-    defer state.proxies_mutex.unlock(global.io());
-    for (&state.proxies, 0..) |*slot, index| {
-        if (slot.* != null) continue;
-        slot.* = proxy;
-        return index;
+    const io = global.io();
+    state.incoming_mutex.lockUncancelable(io);
+    if (!state.running.load(.acquire) or state.incoming_count >= state.incoming.len) {
+        state.incoming_mutex.unlock(io);
+        return error.ConnectionLimit;
     }
-    return error.ConnectionLimit;
+    state.incoming[state.incoming_count] = proxy;
+    state.incoming_count += 1;
+    state.incoming_mutex.unlock(io);
+    state.wakeRelay();
 }
 
-fn unregisterProxy(state: *State, proxy: *Proxy, slot: usize) void {
-    state.proxies_mutex.lockUncancelable(global.io());
-    std.debug.assert(state.proxies[slot] == proxy);
-    state.proxies[slot] = null;
-    state.proxies_mutex.unlock(global.io());
+fn encodeUdata(slot: usize, is_vsock: bool) usize {
+    return ((slot + 1) << 1) | @intFromBool(is_vsock);
 }
 
-fn proxyLoop(proxy: *Proxy, slot: usize) void {
-    const state = proxy.state;
-    const alloc = state.alloc;
-    defer state.release();
-    defer _ = state.connection_count.fetchSub(1, .acq_rel);
-    defer alloc.destroy(proxy);
-    defer unregisterProxy(state, proxy, slot);
-    defer proxy.connection.release();
-    defer proxy.connection.msgSend(void, "close", .{});
-    defer _ = close(proxy.client_fd);
-    const upload = std.Thread.spawn(.{}, socket_copy.copyDirection, .{socket_copy.Direction{
-        .source_fd = proxy.client_fd,
-        .destination_fd = proxy.vsock_fd,
-    }}) catch {
-        socket_copy.shutdownBoth(proxy.client_fd, proxy.vsock_fd);
-        return;
+fn relayLoop(state: *State) void {
+    var active: [connection_count_max]?*Proxy = @splat(null);
+    defer {
+        drainIncomingAndClose(state);
+        for (&active) |*slot| {
+            if (slot.* != null) closeProxy(state, slot);
+        }
+    }
+
+    var events: [relay_events_batch]std.c.Kevent = undefined;
+    while (state.running.load(.acquire)) {
+        drainIncoming(state, &active);
+        const count = std.c.kevent(state.kq, undefined, 0, &events, events.len, null);
+        if (count < 0) {
+            if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+            log.warn("vsock relay kevent failed", .{});
+            return;
+        }
+        if (!state.running.load(.acquire)) return;
+
+        for (events[0..@intCast(count)]) |ev| {
+            if (ev.filter == std.c.EVFILT.USER) {
+                // Incoming proxies are drained at the top of the outer loop once
+                // all events in this kevent batch have been processed so a newly
+                // accepted proxy cannot reuse a slot referenced later in the batch.
+                continue;
+            }
+            if (ev.udata < 2) continue;
+            const slot = (ev.udata >> 1) - 1;
+            if (slot >= active.len) continue;
+            const proxy = active[slot] orelse continue;
+
+            if (ev.flags & std.c.EV.ERROR != 0) {
+                closeProxy(state, &active[slot]);
+                continue;
+            }
+            if (!pumpProxy(proxy)) {
+                closeProxy(state, &active[slot]);
+                continue;
+            }
+            if (!syncFilters(state.kq, proxy, slot)) {
+                closeProxy(state, &active[slot]);
+            }
+        }
+    }
+}
+
+fn drainIncoming(state: *State, active: *[connection_count_max]?*Proxy) void {
+    var batch: [connection_count_max]?*Proxy = undefined;
+    const io = global.io();
+    state.incoming_mutex.lockUncancelable(io);
+    const count = state.incoming_count;
+    for (0..count) |index| {
+        batch[index] = state.incoming[index];
+        state.incoming[index] = null;
+    }
+    state.incoming_count = 0;
+    state.incoming_mutex.unlock(io);
+
+    for (batch[0..count]) |maybe_proxy| {
+        const proxy = maybe_proxy orelse continue;
+        const free_slot = findFreeSlot(active) orelse {
+            var orphan: ?*Proxy = proxy;
+            closeProxy(state, &orphan);
+            continue;
+        };
+        active[free_slot] = proxy;
+        if (!pumpProxy(proxy) or !syncFilters(state.kq, proxy, free_slot)) {
+            closeProxy(state, &active[free_slot]);
+        }
+    }
+}
+
+fn drainIncomingAndClose(state: *State) void {
+    var batch: [connection_count_max]?*Proxy = undefined;
+    const io = global.io();
+    state.incoming_mutex.lockUncancelable(io);
+    const count = state.incoming_count;
+    for (0..count) |index| {
+        batch[index] = state.incoming[index];
+        state.incoming[index] = null;
+    }
+    state.incoming_count = 0;
+    state.incoming_mutex.unlock(io);
+
+    for (batch[0..count]) |maybe_proxy| {
+        var orphan: ?*Proxy = maybe_proxy orelse continue;
+        closeProxy(state, &orphan);
+    }
+}
+
+fn findFreeSlot(active: *const [connection_count_max]?*Proxy) ?usize {
+    for (active, 0..) |slot, index| {
+        if (slot == null) return index;
+    }
+    return null;
+}
+
+/// Drive both relay directions non-blockingly. Returns false when the proxy
+/// has completed clean bidirectional half-close or encountered a fatal error.
+fn pumpProxy(proxy: *Proxy) bool {
+    // Bound iterations per wakeup so one fast stream cannot starve peers.
+    const max_rounds: usize = 8;
+    for (0..max_rounds) |_| {
+        var progressed = false;
+        const c2v_state = pumpDirection(
+            proxy.client_fd,
+            proxy.vsock_fd,
+            &proxy.c2v,
+            &proxy.client_eof,
+            &proxy.vsock_wr_shutdown,
+            &progressed,
+        );
+        if (!c2v_state) return false;
+
+        const v2c_state = pumpDirection(
+            proxy.vsock_fd,
+            proxy.client_fd,
+            &proxy.v2c,
+            &proxy.vsock_eof,
+            &proxy.client_wr_shutdown,
+            &progressed,
+        );
+        if (!v2c_state) return false;
+
+        if (proxy.client_wr_shutdown and proxy.vsock_wr_shutdown) return false;
+        if (!progressed) break;
+    }
+    return !(proxy.client_wr_shutdown and proxy.vsock_wr_shutdown);
+}
+
+fn pumpDirection(
+    source_fd: std.posix.socket_t,
+    dest_fd: std.posix.socket_t,
+    buffer: *StreamBuffer,
+    source_eof: *bool,
+    dest_wr_shutdown: *bool,
+    progressed: *bool,
+) bool {
+    if (!source_eof.* and !buffer.isFull()) {
+        const dst = buffer.writableSlice();
+        const read_count = std.c.read(source_fd, dst.ptr, dst.len);
+        if (read_count > 0) {
+            buffer.commitWrite(@intCast(read_count));
+            progressed.* = true;
+        } else if (read_count == 0) {
+            source_eof.* = true;
+            progressed.* = true;
+        } else {
+            const err = std.c.errno(@as(c_int, -1));
+            if (err != .AGAIN and err != .INTR) return false;
+        }
+    }
+
+    if (!buffer.isEmpty() and !dest_wr_shutdown.*) {
+        const src = buffer.readableSlice();
+        const sent = std.c.send(dest_fd, src.ptr, src.len, std.posix.MSG.NOSIGNAL);
+        if (sent > 0) {
+            buffer.commitRead(@intCast(sent));
+            progressed.* = true;
+        } else if (sent == 0) {
+            return false;
+        } else {
+            const err = std.c.errno(@as(c_int, -1));
+            if (err != .AGAIN and err != .INTR) return false;
+        }
+    }
+
+    if (source_eof.* and buffer.isEmpty() and !dest_wr_shutdown.*) {
+        _ = std.c.shutdown(dest_fd, std.posix.SHUT.WR);
+        dest_wr_shutdown.* = true;
+        progressed.* = true;
+    }
+    return true;
+}
+
+fn syncFilters(kq: c_int, proxy: *Proxy, slot: usize) bool {
+    var changes: [4]std.c.Kevent = undefined;
+    var count: usize = 0;
+
+    const want_client_read = !proxy.client_eof and !proxy.c2v.isFull();
+    const want_client_write = !proxy.v2c.isEmpty() and !proxy.client_wr_shutdown;
+    const want_vsock_read = !proxy.vsock_eof and !proxy.v2c.isFull();
+    const want_vsock_write = !proxy.c2v.isEmpty() and !proxy.vsock_wr_shutdown;
+
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.client_fd,
+        std.c.EVFILT.READ,
+        encodeUdata(slot, false),
+        &proxy.client_read_armed,
+        want_client_read,
+    );
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.client_fd,
+        std.c.EVFILT.WRITE,
+        encodeUdata(slot, false),
+        &proxy.client_write_armed,
+        want_client_write,
+    );
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.vsock_fd,
+        std.c.EVFILT.READ,
+        encodeUdata(slot, true),
+        &proxy.vsock_read_armed,
+        want_vsock_read,
+    );
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.vsock_fd,
+        std.c.EVFILT.WRITE,
+        encodeUdata(slot, true),
+        &proxy.vsock_write_armed,
+        want_vsock_write,
+    );
+
+    if (count == 0) return true;
+    return std.c.kevent(kq, &changes, @intCast(count), undefined, 0, null) >= 0;
+}
+
+fn appendFilterDelta(
+    changes: *[4]std.c.Kevent,
+    count: *usize,
+    fd: std.posix.socket_t,
+    filter: i16,
+    udata: usize,
+    armed: *bool,
+    want: bool,
+) void {
+    if (armed.* == want) return;
+    changes[count.*] = .{
+        .ident = @intCast(fd),
+        .filter = filter,
+        .flags = if (want) std.c.EV.ADD else std.c.EV.DELETE,
+        .fflags = 0,
+        .data = 0,
+        .udata = udata,
     };
-    socket_copy.copyDirection(.{ .source_fd = proxy.vsock_fd, .destination_fd = proxy.client_fd });
-    upload.join();
+    count.* += 1;
+    armed.* = want;
+}
+
+fn disarmAllFilters(kq: c_int, proxy: *Proxy) void {
+    var changes: [4]std.c.Kevent = undefined;
+    var count: usize = 0;
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.client_fd,
+        std.c.EVFILT.READ,
+        0,
+        &proxy.client_read_armed,
+        false,
+    );
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.client_fd,
+        std.c.EVFILT.WRITE,
+        0,
+        &proxy.client_write_armed,
+        false,
+    );
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.vsock_fd,
+        std.c.EVFILT.READ,
+        0,
+        &proxy.vsock_read_armed,
+        false,
+    );
+    appendFilterDelta(
+        &changes,
+        &count,
+        proxy.vsock_fd,
+        std.c.EVFILT.WRITE,
+        0,
+        &proxy.vsock_write_armed,
+        false,
+    );
+    if (count > 0) {
+        _ = std.c.kevent(kq, &changes, @intCast(count), undefined, 0, null);
+    }
+}
+
+fn closeProxy(state: *State, slot: *?*Proxy) void {
+    const proxy = slot.* orelse return;
+    slot.* = null;
+    // Disarm kqueue filters before closing descriptors so vsock_fd is removed
+    // cleanly before VZVirtioSocketConnection closes it.
+    disarmAllFilters(state.kq, proxy);
+    _ = close(proxy.client_fd);
+    if (proxy.connection) |connection| {
+        connection.msgSend(void, "close", .{});
+        connection.release();
+    } else {
+        _ = close(proxy.vsock_fd);
+    }
+    _ = state.connection_count.fetchSub(1, .acq_rel);
+    state.alloc.destroy(proxy);
 }
 
 fn failRequest(request: *Request) void {
@@ -576,4 +967,83 @@ test "VZ vsock bridge stops with early clients filling its backlog" {
     // No guest notification was delivered. Teardown must not make a blocking
     // connection to a full backlog whose accept thread is still gated.
     bridge.destroy();
+}
+
+test "VZ vsock kqueue relay preserves half-close and large streams on one thread" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const state = try alloc.create(State);
+    const kq = try initKqueue();
+    state.* = .{ .alloc = alloc, .kq = kq };
+    state.running.store(true, .release);
+    const relay = try std.Thread.spawn(.{ .stack_size = worker_stack_bytes }, relayLoop, .{state});
+    defer {
+        state.running.store(false, .release);
+        state.wakeRelay();
+        relay.join();
+        state.release();
+    }
+
+    var client_pair: [2]std.posix.socket_t = undefined;
+    var server_pair: [2]std.posix.socket_t = undefined;
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &client_pair),
+    );
+    defer _ = close(client_pair[0]);
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &server_pair),
+    );
+    defer _ = close(server_pair[0]);
+
+    try std.testing.expect(configureSocket(client_pair[1]));
+    _ = state.connection_count.fetchAdd(1, .acq_rel);
+    try startProxy(state, client_pair[1], null, server_pair[1]);
+
+    // Send >64 KiB (exceeds ring buffer) then half-close client -> server.
+    var payload: [96 * 1024]u8 = undefined;
+    for (&payload, 0..) |*b, idx| b.* = @truncate(idx *% 31 +% 7);
+
+    const writer = try std.Thread.spawn(.{}, struct {
+        fn run(fd: std.posix.socket_t, bytes: []const u8) void {
+            var offset: usize = 0;
+            while (offset < bytes.len) {
+                const n = std.c.send(fd, bytes[offset..].ptr, bytes.len - offset, 0);
+                if (n <= 0) break;
+                offset += @intCast(n);
+            }
+            _ = std.c.shutdown(fd, std.posix.SHUT.WR);
+        }
+    }.run, .{ client_pair[0], &payload });
+
+    var received: [payload.len]u8 = undefined;
+    var got: usize = 0;
+    while (got < received.len) {
+        const n = std.c.read(server_pair[0], received[got..].ptr, received.len - got);
+        try std.testing.expect(n > 0);
+        got += @intCast(n);
+    }
+    var eof_byte: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, 0), std.c.read(server_pair[0], &eof_byte, 1));
+    writer.join();
+    try std.testing.expectEqualSlices(u8, &payload, &received);
+
+    // Server replies AFTER client half-closed its write side.
+    const reply = "response after half-close";
+    try std.testing.expectEqual(
+        @as(isize, reply.len),
+        std.c.send(server_pair[0], reply.ptr, reply.len, 0),
+    );
+    _ = std.c.shutdown(server_pair[0], std.posix.SHUT.WR);
+
+    var reply_buf: [64]u8 = undefined;
+    var reply_got: usize = 0;
+    while (reply_got < reply.len) {
+        const n = std.c.read(client_pair[0], reply_buf[reply_got..].ptr, reply.len - reply_got);
+        try std.testing.expect(n > 0);
+        reply_got += @intCast(n);
+    }
+    try std.testing.expectEqualSlices(u8, reply, reply_buf[0..reply_got]);
+    try std.testing.expectEqual(@as(isize, 0), std.c.read(client_pair[0], &eof_byte, 1));
 }

@@ -477,6 +477,102 @@ pub const App = struct {
     }
 };
 
+/// Bounded ring buffer coalescing guest console output bytes (e.g. 1-byte
+/// PL011 UART writes) before crossing the C ABI boundary. Never blocks the
+/// vCPU thread: if full, the oldest unread bytes are dropped.
+pub const ConsoleOutputBuffer = struct {
+    pub const capacity: usize = 64 * 1024;
+    const drain_chunk_bytes: usize = 8 * 1024;
+
+    storage: [capacity]u8 = undefined,
+    head: usize = 0,
+    count: usize = 0,
+    mutex: std.Io.Mutex = .init,
+    flush_scheduled: bool = false,
+
+    comptime {
+        assert(std.math.isPowerOfTwo(capacity));
+    }
+
+    pub fn reset(self: *ConsoleOutputBuffer) void {
+        self.head = 0;
+        self.count = 0;
+        self.mutex = .init;
+        self.flush_scheduled = false;
+    }
+
+    pub const PushAction = enum {
+        none,
+        schedule_wakeup,
+        flush_now,
+    };
+
+    /// Append guest console bytes without blocking. Returns whether the caller
+    /// should trigger a coalesced wakeup or flush immediately.
+    pub fn push(
+        self: *ConsoleOutputBuffer,
+        data: []const u8,
+        has_wakeup: bool,
+    ) PushAction {
+        if (data.len == 0) return .none;
+        const io = global.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        const slice = if (data.len >= capacity)
+            data[data.len - capacity ..]
+        else
+            data;
+        if (slice.len == capacity) {
+            @memcpy(self.storage[0..capacity], slice);
+            self.head = 0;
+            self.count = capacity;
+        } else {
+            const free_space = capacity - self.count;
+            if (slice.len > free_space) {
+                const drop = slice.len - free_space;
+                self.head = (self.head + drop) & (capacity - 1);
+                self.count -= drop;
+            }
+            const tail = (self.head + self.count) & (capacity - 1);
+            const first_len = @min(slice.len, capacity - tail);
+            @memcpy(self.storage[tail..][0..first_len], slice[0..first_len]);
+            @memcpy(self.storage[0 .. slice.len - first_len], slice[first_len..]);
+            self.count += slice.len;
+        }
+
+        if (has_wakeup) {
+            if (!self.flush_scheduled) {
+                self.flush_scheduled = true;
+                return .schedule_wakeup;
+            }
+            return .none;
+        }
+
+        // Without a host wakeup callback, no timer or tick loop exists to drain
+        // buffered bytes later, so flush immediately to avoid stranding prompts.
+        return .flush_now;
+    }
+
+    /// Pop up to `dst.len` bytes from the ring buffer. Callers own clearing or
+    /// rescheduling `flush_scheduled` under `mutex` once draining completes.
+    pub fn popChunk(self: *ConsoleOutputBuffer, dst: []u8) []const u8 {
+        const io = global.io();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+
+        if (self.count == 0) return dst[0..0];
+        const n = @min(dst.len, self.count);
+        const first_len = @min(n, capacity - self.head);
+        @memcpy(dst[0..first_len], self.storage[self.head..][0..first_len]);
+        @memcpy(dst[first_len..n], self.storage[0 .. n - first_len]);
+        self.head = (self.head + n) & (capacity - 1);
+        self.count -= n;
+        if (self.count == 0) self.head = 0;
+        return dst[0..n];
+    }
+};
+
 /// Virtual machine instance.
 pub const VM = struct {
     alloc: Allocator,
@@ -487,7 +583,10 @@ pub const VM = struct {
     state: State,
     surfaces_head: ?*Surface,
     surface_count: usize,
+    surfaces_mutex: std.Io.Mutex = .init,
     console_session: console.Session,
+    console_flush_mutex: std.Io.Mutex = .init,
+    console_out: ConsoleOutputBuffer = undefined,
 
     /// The actual machine (hypervisor + devices).
     hw_machine: ?*machine.Machine = null,
@@ -531,8 +630,12 @@ pub const VM = struct {
             .state = .stopped,
             .surfaces_head = null,
             .surface_count = 0,
+            .surfaces_mutex = .init,
             .console_session = .init(),
+            .console_flush_mutex = .init,
+            .console_out = undefined,
         };
+        vm.console_out.reset();
         vm.console_session.setOutput(callback_binding.Handler1(
             VM,
             []const u8,
@@ -554,11 +657,12 @@ pub const VM = struct {
 
         // Destroy surfaces first: their renderer threads read the GPU
         // scanout owned by the machine.
-        while (self.surfaces_head) |surface| surface.destroy();
+        while (self.popFirstSurface()) |surface| surface.destroy();
         assert(self.surface_count == 0);
 
         // Then stop and destroy the machine (joins the vCPU thread)
         self.stop();
+        self.flushConsoleOutput();
 
         const allocation_bytes = @sizeOf(VM) + self.config.string_storage.len;
 
@@ -573,8 +677,62 @@ pub const VM = struct {
     }
 
     pub fn tick(self: *VM) void {
-        _ = self;
-        // TODO: Process VM events from hypervisor
+        self.flushConsoleOutput();
+    }
+
+    /// Drain buffered console output bytes and forward them in chunks across
+    /// the C ABI. Serialized by `console_flush_mutex` to guarantee strict FIFO
+    /// byte ordering while never holding `console_out.mutex` across callbacks.
+    pub fn flushConsoleOutput(self: *VM) void {
+        const io = global.io();
+        self.console_flush_mutex.lockUncancelable(io);
+        defer self.console_flush_mutex.unlock(io);
+
+        var scratch: [ConsoleOutputBuffer.drain_chunk_bytes]u8 = undefined;
+        var chunks: usize = 0;
+        const max_chunks = ConsoleOutputBuffer.capacity / scratch.len + 1;
+        while (chunks < max_chunks) : (chunks += 1) {
+            const chunk = self.console_out.popChunk(&scratch);
+            if (chunk.len == 0) break;
+            self.app.sendConsoleOutput(self, chunk);
+        }
+
+        // If continuous guest output left bytes buffered past `max_chunks`,
+        // schedule a follow-up wakeup so draining never stalls permanently.
+        var need_follow_up = false;
+        self.console_out.mutex.lockUncancelable(io);
+        if (self.console_out.count > 0) {
+            if (self.app.runtime.wakeup != null) {
+                self.console_out.flush_scheduled = true;
+                need_follow_up = true;
+            }
+        } else {
+            self.console_out.flush_scheduled = false;
+        }
+        self.console_out.mutex.unlock(io);
+        if (need_follow_up) self.app.wakeup();
+    }
+
+    fn popFirstSurface(self: *VM) ?*Surface {
+        const io = global.io();
+        self.surfaces_mutex.lockUncancelable(io);
+        defer self.surfaces_mutex.unlock(io);
+        return self.surfaces_head;
+    }
+
+    fn snapshotSurfaces(self: *VM, buffer: *[16]*Surface) []*Surface {
+        const io = global.io();
+        self.surfaces_mutex.lockUncancelable(io);
+        defer self.surfaces_mutex.unlock(io);
+        var count: usize = 0;
+        var current = self.surfaces_head;
+        while (current) |surface| {
+            if (count == buffer.len) break;
+            buffer[count] = surface;
+            count += 1;
+            current = surface.vm_next;
+        }
+        return buffer[0..count];
     }
 
     pub fn start(self: *VM) !void {
@@ -644,6 +802,7 @@ pub const VM = struct {
 
             const hw = self.hw_machine.?;
             hw.setConsoleOutput(consoleOutputCallback, self);
+            hw.setFrameCallback(frameReadyCallback, self);
             self.console_session.attach(.{
                 .write = callback_binding.Handler1(
                     machine.Machine,
@@ -687,6 +846,12 @@ pub const VM = struct {
 
         self.state = .running;
 
+        // Restart any surfaces that remained attached across a VM stop/start.
+        var attached: [16]*Surface = undefined;
+        for (self.snapshotSurfaces(&attached)) |surface| {
+            surface.draw();
+        }
+
         // Post-condition: now running
         assert(self.state == .running);
         log.info("VM started", .{});
@@ -717,20 +882,18 @@ pub const VM = struct {
         if (self.stopping.swap(true, .acq_rel)) return;
         log.info("stopping VM", .{});
 
-        // Renderer threads read the machine's virtio-gpu scanout. Join them
-        // before destroying the machine so no surface can retain a pointer to
-        // GPU memory during teardown. The surfaces themselves remain alive and
-        // restart their renderers on the next draw after a VM restart.
-        var surface = self.surfaces_head;
-        while (surface) |current| {
-            const next = current.vm_next;
-            current.stopRenderer();
-            surface = next;
+        // Snapshot surfaces without holding surfaces_mutex while joining
+        // RenderThread so vCPU frame callbacks holding gpu.scanout_mutex can
+        // never invert lock order with RenderThread.
+        var attached: [16]*Surface = undefined;
+        for (self.snapshotSurfaces(&attached)) |surface| {
+            surface.stopRenderer();
         }
 
         if (self.hw_machine) |hw| {
             hw.stop();
         }
+        self.flushConsoleOutput();
         self.state = .stopping;
     }
 
@@ -745,6 +908,16 @@ pub const VM = struct {
         if (self.vcpu_thread) |thread| {
             thread.join();
             self.vcpu_thread = null;
+        }
+        if (self.app.runtime.wakeup != null) {
+            const io = global.io();
+            self.console_out.mutex.lockUncancelable(io);
+            const need_wake = self.console_out.count > 0 and !self.console_out.flush_scheduled;
+            if (need_wake) self.console_out.flush_scheduled = true;
+            self.console_out.mutex.unlock(io);
+            if (need_wake) self.app.wakeup();
+        } else {
+            self.flushConsoleOutput();
         }
         if (self.hw_machine) |hw| {
             self.console_session.detach();
@@ -910,6 +1083,7 @@ pub const VM = struct {
             // Real pause: vCPUs park, all guest state stays intact.
             // (This used to stop() the machine — "resume" was a cold boot.)
             if (self.hw_machine) |hw| hw.pause();
+            self.flushConsoleOutput();
             self.state = .paused;
         }
     }
@@ -935,7 +1109,33 @@ pub const VM = struct {
     }
 
     fn forwardConsoleOutput(self: *VM, data: []const u8) void {
-        self.app.sendConsoleOutput(self, data);
+        if (self.app.runtime.console_output == null) return;
+        const has_wakeup = self.app.runtime.wakeup != null;
+        switch (self.console_out.push(data, has_wakeup)) {
+            .none => {},
+            .schedule_wakeup => self.app.wakeup(),
+            .flush_now => self.flushConsoleOutput(),
+        }
+    }
+
+    /// Invoked on the vCPU or ramfb thread whenever virtio-gpu produces a new
+    /// frame or cursor update. Directly wakes attached renderer threads on the
+    /// Zig side without round-tripping through CVDisplayLink or the main queue.
+    fn frameReadyCallback(userdata: ?*anyopaque) void {
+        const self: *VM = @ptrCast(@alignCast(userdata orelse return));
+        if (self.stopping.load(.acquire)) return;
+
+        const io = global.io();
+        self.surfaces_mutex.lockUncancelable(io);
+        defer self.surfaces_mutex.unlock(io);
+
+        var current = self.surfaces_head;
+        while (current) |surface| {
+            if (surface.render.running.load(.acquire)) {
+                surface.render.requestFrame();
+            }
+            current = surface.vm_next;
+        }
     }
 
     pub fn createSurface(
@@ -945,6 +1145,10 @@ pub const VM = struct {
         mtl_queue: *anyopaque,
     ) !*Surface {
         const surface = try Surface.create(self, mtl_device, mtl_layer, mtl_queue);
+
+        const io = global.io();
+        self.surfaces_mutex.lockUncancelable(io);
+        defer self.surfaces_mutex.unlock(io);
 
         surface.vm_next = self.surfaces_head;
         if (self.surfaces_head) |head| head.vm_prev = surface;
@@ -960,6 +1164,10 @@ pub const VM = struct {
 
     /// Remove surface from VM's list (called by Surface.destroy).
     fn removeSurface(self: *VM, surface: *Surface) void {
+        const io = global.io();
+        self.surfaces_mutex.lockUncancelable(io);
+        defer self.surfaces_mutex.unlock(io);
+
         assert(surface.vm == self);
         assert(self.surface_count > 0);
         if (surface.vm_prev) |previous| {
@@ -989,6 +1197,8 @@ pub const Surface = struct {
     render: renderer.Renderer,
     render_started: bool,
     presentation_generation_seen: u64,
+    last_mouse_x: i32,
+    last_mouse_y: i32,
 
     pub const CreateError = Allocator.Error || std.Thread.SpawnError;
 
@@ -1013,6 +1223,8 @@ pub const Surface = struct {
             .render = renderer.Renderer.init(mtl_device, mtl_layer, mtl_queue),
             .render_started = false,
             .presentation_generation_seen = std.math.maxInt(u64),
+            .last_mouse_x = -1,
+            .last_mouse_y = -1,
         };
 
         // Feed the renderer from the VM's virtio-gpu scanout.
@@ -1057,11 +1269,12 @@ pub const Surface = struct {
     }
 
     pub fn destroy(self: *Surface) void {
-        // Stop renderer thread first
-        self.render.deinit();
-
-        // Remove from VM's surface list
+        // Unlink from the VM's surface list first so no concurrent frameReadyCallback
+        // can observe this surface while its renderer thread is stopping.
         self.vm.removeSurface(self);
+
+        // Stop renderer thread after unlinking (no surfaces_mutex held).
+        self.render.deinit();
         self.alloc.destroy(self);
     }
 
@@ -1069,6 +1282,8 @@ pub const Surface = struct {
         self.render.stop();
         self.render_started = false;
         self.presentation_generation_seen = std.math.maxInt(u64);
+        self.last_mouse_x = -1;
+        self.last_mouse_y = -1;
     }
 
     pub fn setSize(self: *Surface, width: u32, height: u32) void {
@@ -1078,6 +1293,8 @@ pub const Surface = struct {
 
         self.width = width;
         self.height = height;
+        self.last_mouse_x = -1;
+        self.last_mouse_y = -1;
 
         // Notify renderer of size change
         self.render.resize(width, height);
@@ -1120,14 +1337,22 @@ pub const Surface = struct {
         if (self.width == 0 or self.height == 0) return;
         if (self.vm.stopping.load(.acquire)) return;
         const hw = self.vm.hw_machine orelse return;
-        const gpu = hw.gpu orelse return;
-        const generation = gpu.presentationGeneration();
-        if (generation == self.presentation_generation_seen) return;
 
-        // Start renderer on first draw if not started
-        if (!self.render_started) {
+        // Start RenderThread before checking hw.gpu: Machine creates hw.gpu
+        // asynchronously on vcpu_thread, and frameReadyCallback only wakes
+        // already-running renderers. scanoutLock returns null cleanly until
+        // hw.gpu exists, so the renderer presents the clear background first.
+        const just_started = !self.render_started;
+        if (just_started) {
             self.startRenderer() catch return;
         }
+
+        const gpu = hw.gpu orelse {
+            if (just_started) self.render.requestFrame();
+            return;
+        };
+        const generation = gpu.presentationGeneration();
+        if (generation == self.presentation_generation_seen and !just_started) return;
 
         // Request frame from renderer thread
         self.presentation_generation_seen = generation;
@@ -1162,12 +1387,16 @@ pub const Surface = struct {
 
         const abs_x = pointerAxis(x, self.content_scale.x, self.width);
         const abs_y = pointerAxis(y, self.content_scale.y, self.height);
+        if (abs_x == self.last_mouse_x and abs_y == self.last_mouse_y) return;
+        self.last_mouse_x = abs_x;
+        self.last_mouse_y = abs_y;
         hw.injectMousePosition(abs_x, abs_y);
     }
 
     pub fn handleMouseScroll(self: *Surface, dx: f64, dy: f64) void {
         const delta_x = scrollDelta(dx) orelse return;
         const delta_y = scrollDelta(dy) orelse return;
+        if (delta_x == 0 and delta_y == 0) return;
         const hw = self.vm.hw_machine orelse return;
         hw.injectScroll(delta_x, delta_y);
     }
@@ -1530,4 +1759,178 @@ test "USB configuration validates firmware and survives ownership transfer" {
     defer owned.deinit(testing.allocator);
     try testing.expect(owned.enable_usb);
     try testing.expect(owned.disk2_optical);
+}
+
+test "console output coalesces per-byte writes into one wakeup and chunked drain" {
+    const Sink = struct {
+        var wakeups: usize = 0;
+        var callbacks: usize = 0;
+        var bytes: [256]u8 = undefined;
+        var len: usize = 0;
+
+        fn onWakeup(_: ?*anyopaque) callconv(.c) void {
+            wakeups += 1;
+        }
+
+        fn onOutput(
+            _: ?*anyopaque,
+            _: *anyopaque,
+            data: [*]const u8,
+            count: usize,
+        ) callconv(.c) void {
+            callbacks += 1;
+            const copy_len = @min(count, bytes.len - len);
+            @memcpy(bytes[len..][0..copy_len], data[0..copy_len]);
+            len += copy_len;
+        }
+    };
+    Sink.wakeups = 0;
+    Sink.callbacks = 0;
+    Sink.len = 0;
+
+    var runtime = RuntimeConfig{
+        .wakeup = Sink.onWakeup,
+        .console_output = Sink.onOutput,
+    };
+    const app = try App.create(&runtime);
+    defer app.destroy();
+    const cfg = VMConfig{ .memory_bytes = 1024, .vcpu_count = 1 };
+    const vm = try app.createVM(&cfg);
+    defer vm.destroy();
+
+    const msg = "earlycon pl011 byte-by-byte boot log\n";
+    for (msg) |byte| {
+        VM.consoleOutputCallback(&[_]u8{byte}, vm);
+    }
+    try std.testing.expectEqual(@as(usize, 1), Sink.wakeups);
+    try std.testing.expectEqual(@as(usize, 0), Sink.callbacks);
+
+    app.tick();
+    try std.testing.expectEqual(@as(usize, 1), Sink.callbacks);
+    try std.testing.expectEqualStrings(msg, Sink.bytes[0..Sink.len]);
+
+    // After draining, the next write schedules a fresh wakeup.
+    VM.consoleOutputCallback("ok", vm);
+    try std.testing.expectEqual(@as(usize, 2), Sink.wakeups);
+    app.tick();
+    try std.testing.expectEqual(@as(usize, 2), Sink.callbacks);
+    try std.testing.expectEqualStrings(msg ++ "ok", Sink.bytes[0..Sink.len]);
+}
+
+test "console output ring buffer drops oldest bytes without blocking on overflow" {
+    var ring: ConsoleOutputBuffer = undefined;
+    ring.reset();
+    var block: [1024]u8 = undefined;
+    for (0..80) |index| {
+        @memset(&block, @truncate(index));
+        _ = ring.push(&block, true);
+    }
+    try std.testing.expectEqual(ConsoleOutputBuffer.capacity, ring.count);
+
+    var out: [1024]u8 = undefined;
+    const first = ring.popChunk(&out);
+    try std.testing.expectEqual(@as(usize, 1024), first.len);
+    // 80 KiB pushed into 64 KiB ring -> oldest 16 KiB (blocks 0..15) dropped.
+    try std.testing.expectEqual(@as(u8, 16), first[0]);
+}
+
+test "console output flushes non-newline prompt immediately when wakeup is null" {
+    const Sink = struct {
+        var callbacks: usize = 0;
+        var bytes: [256]u8 = undefined;
+        var len: usize = 0;
+
+        fn onOutput(
+            _: ?*anyopaque,
+            _: *anyopaque,
+            data: [*]const u8,
+            count: usize,
+        ) callconv(.c) void {
+            callbacks += 1;
+            const copy_len = @min(count, bytes.len - len);
+            @memcpy(bytes[len..][0..copy_len], data[0..copy_len]);
+            len += copy_len;
+        }
+    };
+    Sink.callbacks = 0;
+    Sink.len = 0;
+
+    var runtime = RuntimeConfig{
+        .wakeup = null,
+        .console_output = Sink.onOutput,
+    };
+    const app = try App.create(&runtime);
+    defer app.destroy();
+    const cfg = VMConfig{ .memory_bytes = 1024, .vcpu_count = 1 };
+    const vm = try app.createVM(&cfg);
+    defer vm.destroy();
+
+    VM.consoleOutputCallback("boot\n", vm);
+    try std.testing.expectEqualStrings("boot\n", Sink.bytes[0..Sink.len]);
+
+    // A non-newline prompt immediately following a newline must not be stranded.
+    VM.consoleOutputCallback("login: ", vm);
+    try std.testing.expectEqualStrings("boot\nlogin: ", Sink.bytes[0..Sink.len]);
+    try std.testing.expectEqual(@as(usize, 2), Sink.callbacks);
+}
+
+test "console output drain reschedules wakeup when guest produces >72 KiB continuously" {
+    const Sink = struct {
+        var wakeups: usize = 0;
+        var total_bytes: usize = 0;
+        var extra_writes_remaining: usize = 0;
+
+        fn onWakeup(_: ?*anyopaque) callconv(.c) void {
+            wakeups += 1;
+        }
+
+        fn onOutput(
+            _: ?*anyopaque,
+            vm_ptr: *anyopaque,
+            _: [*]const u8,
+            count: usize,
+        ) callconv(.c) void {
+            total_bytes += count;
+            if (extra_writes_remaining > 0) {
+                extra_writes_remaining -= 1;
+                const vm: *VM = @ptrCast(@alignCast(vm_ptr));
+                var more: [8192]u8 = @splat('B');
+                VM.consoleOutputCallback(&more, vm);
+            }
+        }
+    };
+    Sink.wakeups = 0;
+    Sink.total_bytes = 0;
+    // Push 10 extra 8 KiB chunks while draining (total 80 KiB + initial 8 KiB = 88 KiB > 72 KiB).
+    Sink.extra_writes_remaining = 10;
+
+    var runtime = RuntimeConfig{
+        .wakeup = Sink.onWakeup,
+        .console_output = Sink.onOutput,
+    };
+    const app = try App.create(&runtime);
+    defer app.destroy();
+    const cfg = VMConfig{ .memory_bytes = 1024, .vcpu_count = 1 };
+    const vm = try app.createVM(&cfg);
+    defer vm.destroy();
+
+    var initial: [8192]u8 = @splat('A');
+    VM.consoleOutputCallback(&initial, vm);
+    try std.testing.expectEqual(@as(usize, 1), Sink.wakeups);
+
+    // First tick drains max_chunks (9 * 8 KiB = 72 KiB) and must schedule a follow-up wakeup.
+    app.tick();
+    try std.testing.expectEqual(@as(usize, 72 * 1024), Sink.total_bytes);
+    try std.testing.expectEqual(@as(usize, 2), Sink.wakeups);
+
+    // Second tick drains the remaining 16 KiB and clears flush_scheduled.
+    app.tick();
+    try std.testing.expectEqual(@as(usize, 88 * 1024), Sink.total_bytes);
+    try std.testing.expectEqual(@as(usize, 2), Sink.wakeups);
+
+    // Subsequent writes still wake up normally (no deadlock).
+    VM.consoleOutputCallback("tail", vm);
+    try std.testing.expectEqual(@as(usize, 3), Sink.wakeups);
+    app.tick();
+    try std.testing.expectEqual(@as(usize, 88 * 1024 + 4), Sink.total_bytes);
 }

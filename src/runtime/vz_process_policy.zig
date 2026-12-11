@@ -20,8 +20,9 @@ const busy_percent: u64 = 2;
 const prio_darwin_process: c_int = 4;
 const prio_darwin_background: c_int = 0x1000;
 const rusage_info_v0: c_int = 0;
+const proc_uid_only: u32 = 4;
 
-extern "c" fn proc_listallpids(buffer: ?*anyopaque, buffer_size: c_int) c_int;
+extern "c" fn proc_listpids(type: u32, typeinfo: u32, buffer: ?*anyopaque, buffer_size: c_int) c_int;
 extern "c" fn proc_pidpath(pid: c_int, buffer: *anyopaque, buffer_size: u32) c_int;
 extern "c" fn proc_pid_rusage(pid: c_int, flavor: c_int, buffer: *RusageInfo) c_int;
 extern "c" fn setpriority(which: c_int, who: u32, priority: c_int) c_int;
@@ -31,7 +32,7 @@ alloc: Allocator,
 mutex: std.Io.Mutex = .init,
 existing_helpers: [helper_count_max]c_int = @splat(0),
 existing_helper_count: usize = 0,
-helper_pid: c_int = 0,
+helper_pid: std.atomic.Value(c_int) = std.atomic.Value(c_int).init(0),
 mode: Mode = .foreground,
 timebase: std.c.mach_timebase_info_data,
 last_sample_ns: u64 = 0,
@@ -84,6 +85,8 @@ pub fn destroy(self: *Controller) void {
 /// Associate the one VZ XPC helper created after this controller's snapshot.
 /// Ambiguous discovery disables policy changes rather than touching another VM.
 pub fn discover(self: *Controller) void {
+    if (self.helper_pid.load(.acquire) != 0) return;
+
     var helpers: [helper_count_max]c_int = @splat(0);
     const helper_count = listHelpers(&helpers);
     const helper_pid = selectNewHelper(
@@ -95,8 +98,8 @@ pub fn discover(self: *Controller) void {
 
     self.mutex.lockUncancelable(global.io());
     defer self.mutex.unlock(global.io());
-    if (self.helper_pid != 0) return;
-    self.helper_pid = helper_pid;
+    if (self.helper_pid.load(.acquire) != 0) return;
+    self.helper_pid.store(helper_pid, .release);
     self.last_sample_ns = now_ns;
     self.last_cpu_ns = cpu_ns;
     self.last_activity_ns = now_ns;
@@ -116,14 +119,16 @@ pub fn activity(self: *Controller) void {
 /// Sample at a bounded rate. Quiet guests move to efficiency cores; detached
 /// CPU work is promoted on the next sample even without a host connection.
 pub fn tick(self: *Controller, active_connections: u32) void {
+    if (self.helper_pid.load(.acquire) == 0) return;
     const now_ns = monotonicNs(self.timebase);
     self.mutex.lockUncancelable(global.io());
     defer self.mutex.unlock(global.io());
-    if (self.helper_pid == 0) return;
+    const helper_pid = self.helper_pid.load(.acquire);
+    if (helper_pid == 0) return;
     if (now_ns -| self.last_sample_ns < sample_interval_ns) return;
 
-    const cpu_ns = sampleCpuNs(self.helper_pid, self.timebase) orelse {
-        self.helper_pid = 0;
+    const cpu_ns = sampleCpuNs(helper_pid, self.timebase) orelse {
+        self.helper_pid.store(0, .release);
         self.mode = .foreground;
         return;
     };
@@ -143,11 +148,12 @@ pub fn tick(self: *Controller, active_connections: u32) void {
 }
 
 fn setModeLocked(self: *Controller, mode: Mode) void {
-    if (self.helper_pid == 0 or self.mode == mode) return;
+    const helper_pid = self.helper_pid.load(.acquire);
+    if (helper_pid == 0 or self.mode == mode) return;
     const priority: c_int = if (mode == .background) prio_darwin_background else 0;
-    if (setpriority(prio_darwin_process, @intCast(self.helper_pid), priority) != 0) {
+    if (setpriority(prio_darwin_process, @intCast(helper_pid), priority) != 0) {
         log.warn("could not set VZ helper pid {d} to {s}", .{
-            self.helper_pid,
+            helper_pid,
             @tagName(mode),
         });
         return;
@@ -157,9 +163,18 @@ fn setModeLocked(self: *Controller, mode: Mode) void {
 
 fn listHelpers(buffer: *[helper_count_max]c_int) usize {
     var pids: [process_count_max]c_int = undefined;
-    const process_count_raw = proc_listallpids(&pids, @sizeOf(@TypeOf(pids)));
-    if (process_count_raw <= 0) return 0;
-    const process_count: usize = @min(@as(usize, @intCast(process_count_raw)), pids.len);
+    // Filter to the current user's UID so root/system daemons are never queried.
+    const bytes_raw = proc_listpids(
+        proc_uid_only,
+        @intCast(std.c.getuid()),
+        &pids,
+        @sizeOf(@TypeOf(pids)),
+    );
+    if (bytes_raw <= 0) return 0;
+    const process_count: usize = @min(
+        @as(usize, @intCast(bytes_raw)) / @sizeOf(c_int),
+        pids.len,
+    );
     var helper_count: usize = 0;
     for (pids[0..process_count]) |pid| {
         if (pid <= 0 or !isHelper(pid)) continue;
@@ -217,4 +232,16 @@ test "VZ policy classifies sustained work without overflowing" {
     try std.testing.expect(isBusy(20, 1000));
     try std.testing.expect(!isBusy(19, 1000));
     try std.testing.expect(isBusy(std.math.maxInt(u64), std.math.maxInt(u64)));
+}
+
+test "VZ policy UID helper scan and atomic discover early-out" {
+    if (@import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const controller = try Controller.create(std.testing.allocator);
+    defer controller.destroy();
+    controller.helper_pid.store(42, .release);
+    // Must return immediately without overwriting the already-discovered pid.
+    controller.discover();
+    try std.testing.expectEqual(@as(c_int, 42), controller.helper_pid.load(.acquire));
+    // Reset before destroy so destroy() does not call setpriority on synthetic pid 42.
+    controller.helper_pid.store(0, .release);
 }

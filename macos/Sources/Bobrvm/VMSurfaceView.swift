@@ -1,5 +1,4 @@
 import AppKit
-import Combine
 import Metal
 import QuartzCore
 import SwiftUI
@@ -19,12 +18,14 @@ public final class VMSurfaceView: NSView {
     private var metalLayer: CAMetalLayer!
     private var device: MTLDevice!
     private var commandQueue: MTLCommandQueue!
-    private var displayLink: CVDisplayLink?
     private var surface: Surface?
     private weak var vmInstance: VMInstance?
-    private var cancellables = Set<AnyCancellable>()
     private var guestResizeWorkItem: DispatchWorkItem?
     private var lastGuestDisplaySize = CGSize.zero
+    private var lastAppliedScale: CGFloat = 0
+    private var lastAppliedDrawableSize = CGSize.zero
+    private var scrollPendingX: Double = 0
+    private var scrollPendingY: Double = 0
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -56,13 +57,10 @@ public final class VMSurfaceView: NSView {
         metalLayer.displaySyncEnabled = true
         metalLayer.contentsScale = 1.0
         layer = metalLayer
-
-        setupDisplayLink()
     }
 
     deinit {
         guestResizeWorkItem?.cancel()
-        stopDisplayLink()
     }
 
     // MARK: - VM Surface Management
@@ -73,6 +71,10 @@ public final class VMSurfaceView: NSView {
             logger.info("Attaching surface to VM: \(vmInstance.name)")
         }
         self.vmInstance = vmInstance
+        lastAppliedScale = 0
+        lastAppliedDrawableSize = .zero
+        scrollPendingX = 0
+        scrollPendingY = 0
 
         let newSurface = try vmInstance.requireVM().createSurface(
             device: device,
@@ -85,21 +87,22 @@ public final class VMSurfaceView: NSView {
             logger.info("Surface created successfully")
         }
 
-        updateSurfaceSize()
         updateContentScale()
         window?.invalidateCursorRects(for: self)
 
-        startDisplayLink()
-        if BobrvmLogging.infoEnabled {
-            logger.info("Display link started")
-        }
+        // Trigger one initial draw to start the renderer thread; subsequent frames
+        // are pushed directly from virtio-gpu's frame callback on the Zig side.
+        newSurface.draw()
     }
 
     public func detach() {
         guestResizeWorkItem?.cancel()
         guestResizeWorkItem = nil
         lastGuestDisplaySize = .zero
-        stopDisplayLink()
+        lastAppliedScale = 0
+        lastAppliedDrawableSize = .zero
+        scrollPendingX = 0
+        scrollPendingY = 0
         surface = nil
         vmInstance?.surface = nil
         vmInstance = nil
@@ -120,10 +123,6 @@ public final class VMSurfaceView: NSView {
 
     public override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        metalLayer?.drawableSize = CGSize(
-            width: newSize.width * metalLayer.contentsScale,
-            height: newSize.height * metalLayer.contentsScale
-        )
         updateSurfaceSize()
     }
 
@@ -144,8 +143,21 @@ public final class VMSurfaceView: NSView {
     }
 
     private func updateSurfaceSize() {
-        let size = metalLayer.drawableSize
-        surface?.setSize(width: UInt32(size.width), height: UInt32(size.height))
+        guard let metalLayer else { return }
+        let scale = lastAppliedScale > 0 ? lastAppliedScale : metalLayer.contentsScale
+        let targetSize = CGSize(
+            width: (bounds.width * scale).rounded(),
+            height: (bounds.height * scale).rounded()
+        )
+        guard targetSize.width > 0, targetSize.height > 0 else { return }
+        guard targetSize != lastAppliedDrawableSize else { return }
+
+        lastAppliedDrawableSize = targetSize
+        if metalLayer.drawableSize != targetSize {
+            metalLayer.drawableSize = targetSize
+        }
+        surface?.setSize(width: UInt32(targetSize.width), height: UInt32(targetSize.height))
+        surface?.draw()
         scheduleGuestResize()
     }
 
@@ -154,12 +166,13 @@ public final class VMSurfaceView: NSView {
             vmInstance?.retinaEnabled == true
             ? window?.backingScaleFactor ?? 2.0
             : 1.0
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(
-            width: bounds.width * scale,
-            height: bounds.height * scale
-        )
-        surface?.setContentScale(x: scale, y: scale)
+        if scale != lastAppliedScale {
+            lastAppliedScale = scale
+            if metalLayer.contentsScale != scale {
+                metalLayer.contentsScale = scale
+            }
+            surface?.setContentScale(x: scale, y: scale)
+        }
         updateSurfaceSize()
     }
 
@@ -194,44 +207,6 @@ public final class VMSurfaceView: NSView {
         }
         guestResizeWorkItem = workItem
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: workItem)
-    }
-
-    // MARK: - Display Link
-
-    private func setupDisplayLink() {
-        var link: CVDisplayLink?
-        CVDisplayLinkCreateWithActiveCGDisplays(&link)
-        guard let displayLink = link else { return }
-        self.displayLink = displayLink
-
-        let callback: CVDisplayLinkOutputCallback = { _, _, _, _, _, userInfo -> CVReturn in
-            guard let userInfo = userInfo else { return kCVReturnSuccess }
-            let view = Unmanaged<VMSurfaceView>.fromOpaque(userInfo).takeUnretainedValue()
-            DispatchQueue.main.async {
-                view.surface?.draw()
-            }
-            return kCVReturnSuccess
-        }
-
-        CVDisplayLinkSetOutputCallback(
-            displayLink,
-            callback,
-            Unmanaged.passUnretained(self).toOpaque()
-        )
-    }
-
-    private func startDisplayLink() {
-        guard let displayLink = displayLink else { return }
-        if !CVDisplayLinkIsRunning(displayLink) {
-            CVDisplayLinkStart(displayLink)
-        }
-    }
-
-    private func stopDisplayLink() {
-        guard let displayLink = displayLink else { return }
-        if CVDisplayLinkIsRunning(displayLink) {
-            CVDisplayLinkStop(displayLink)
-        }
     }
 
     // MARK: - First Responder
@@ -330,7 +305,21 @@ public final class VMSurfaceView: NSView {
     }
 
     public override func scrollWheel(with event: NSEvent) {
-        surface?.sendMouseScroll(dx: event.scrollingDeltaX, dy: event.scrollingDeltaY)
+        if event.phase == .ended || event.phase == .cancelled
+            || event.momentumPhase == .ended
+        {
+            scrollPendingX = 0
+            scrollPendingY = 0
+        }
+        scrollPendingX += Double(event.scrollingDeltaX)
+        scrollPendingY += Double(event.scrollingDeltaY)
+
+        let wholeX = scrollPendingX.rounded(.towardZero)
+        let wholeY = scrollPendingY.rounded(.towardZero)
+        guard wholeX != 0 || wholeY != 0 else { return }
+        scrollPendingX -= wholeX
+        scrollPendingY -= wholeY
+        surface?.sendMouseScroll(dx: wholeX, dy: wholeY)
     }
 
     // MARK: - Tracking Area
