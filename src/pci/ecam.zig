@@ -204,6 +204,8 @@ pub const PciDevice = struct {
 pub const EcamHost = struct {
     alloc: Allocator,
     devices: ?*DeviceNode,
+    /// O(1) direct lookup table indexed by `device * MAX_FUNCTIONS + function`.
+    slots: [MAX_DEVICES * MAX_FUNCTIONS]?*PciDevice,
 
     const DeviceNode = struct {
         next: ?*DeviceNode,
@@ -245,6 +247,7 @@ pub const EcamHost = struct {
         host.* = .{
             .alloc = alloc,
             .devices = embedded_node,
+            .slots = @splat(null),
         };
 
         log.info("initialized PCIe ECAM host at 0x{x}-0x{x}", .{ ECAM_BASE, ECAM_BASE + ECAM_SIZE });
@@ -281,6 +284,7 @@ pub const EcamHost = struct {
                 node.index = index;
                 node.device = dev;
                 node.occupied = true;
+                self.slots[index] = &node.device;
                 log.debug("added PCI device at 00:{x:0>2}.{}", .{ device, function });
                 return;
             }
@@ -295,6 +299,7 @@ pub const EcamHost = struct {
             .device = dev,
         };
         self.devices = node;
+        self.slots[index] = &node.device;
         log.debug("added PCI device at 00:{x:0>2}.{}", .{ device, function });
     }
 
@@ -311,12 +316,24 @@ pub const EcamHost = struct {
         @memcpy(&dev.config, config);
     }
 
-    fn findDevice(self: *const EcamHost, index: u8) ?*PciDevice {
-        var node = self.devices;
-        while (node) |current| : (node = current.next) {
-            if (current.occupied and current.index == index) return &current.device;
-        }
-        return null;
+    /// Synchronize only a modified byte range (e.g. a 1/2/4-byte register write)
+    /// into the cached ECAM configuration space instead of copying all 4 KiB.
+    pub fn updateConfigRange(
+        self: *EcamHost,
+        device: u5,
+        function: u3,
+        offset: u12,
+        bytes: []const u8,
+    ) void {
+        const index: u8 = @intCast(@as(usize, device) * MAX_FUNCTIONS + function);
+        const dev = self.findDevice(index) orelse unreachable;
+        assert(dev.present);
+        if (@as(usize, offset) + bytes.len > CONFIG_SPACE_SIZE) return;
+        @memcpy(dev.config[offset..][0..bytes.len], bytes);
+    }
+
+    inline fn findDevice(self: *const EcamHost, index: u8) ?*PciDevice {
+        return self.slots[index];
     }
 
     pub fn read(self: *const EcamHost, addr: u64, size: u8) u64 {
@@ -329,13 +346,7 @@ pub const EcamHost = struct {
 
         const index: u8 = @intCast(@as(usize, ecam.device) * MAX_FUNCTIONS + ecam.function);
         const device = self.findDevice(index) orelse return 0xFFFFFFFF;
-        const value = device.read(ecam.reg, size);
-
-        if (ecam.reg < 0x40) {
-            log.debug("ECAM read {any} reg=0x{x} size={d} -> 0x{x}", .{ ecam, ecam.reg, size, value });
-        }
-
-        return value;
+        return device.read(ecam.reg, size);
     }
 
     pub fn write(self: *EcamHost, addr: u64, size: u8, value: u64) void {
@@ -346,8 +357,6 @@ pub const EcamHost = struct {
         const index: u8 = @intCast(@as(usize, ecam.device) * MAX_FUNCTIONS + ecam.function);
         const device = self.findDevice(index) orelse return;
         device.write(ecam.reg, size, value);
-
-        log.debug("ECAM write {any} reg=0x{x} size={d} <- 0x{x}", .{ ecam, ecam.reg, size, value });
     }
 };
 
@@ -480,4 +489,29 @@ test "EcamHost reserved node falls back for additional devices" {
         counted.allocated_bytes,
     );
     try std.testing.expectEqual(@as(u64, 0x1AF4), host.read(ECAM_BASE + (1 << 15), 2));
+}
+
+test "EcamHost O(1) slot lookup and partial config range update" {
+    const host = try EcamHost.init(std.testing.allocator, true);
+    defer host.deinit();
+
+    for (0..16) |slot| {
+        const bar: u32 = @intCast(0x1000_0000 + slot * 0x10000);
+        try host.addDevice(@intCast(slot), 0, PciDevice.initVirtioBlock(bar));
+    }
+
+    // Verify O(1) reads across all 16 devices.
+    for (0..16) |slot| {
+        const addr = ECAM_BASE + (@as(u64, slot) << 15);
+        try std.testing.expectEqual(@as(u64, 0x1AF4), host.read(addr, 2));
+        const expected_bar: u64 = 0x1000_0000 + slot * 0x10000;
+        try std.testing.expectEqual(expected_bar, host.read(addr + 0x10, 4));
+    }
+
+    // Verify updateConfigRange modifies only the requested bytes.
+    const new_cmd = [_]u8{ 0x07, 0x00 };
+    host.updateConfigRange(15, 0, 0x04, &new_cmd);
+    const dev15 = ECAM_BASE + (15 << 15);
+    try std.testing.expectEqual(@as(u64, 0x0007), host.read(dev15 + 0x04, 2));
+    try std.testing.expectEqual(@as(u64, 0x1AF4), host.read(dev15, 2));
 }

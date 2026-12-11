@@ -112,9 +112,19 @@ const InterruptState = struct {
     target_cpu: u8 = 0, // Target CPU for SPI
 };
 
-/// Per-CPU redistributor state.
+/// Per-CPU redistributor state, cache-line aligned to prevent false sharing
+/// across vCPU threads polling deliverable interrupts and handling PPIs/SGIs.
 const RedistState = struct {
-    waker: u32 = GICR.WAKER_CHILDREN_ASLEEP,
+    waker: u32 align(std.atomic.cache_line) = GICR.WAKER_CHILDREN_ASLEEP,
+    /// Lock-free summary bit: true iff any interrupt is deliverable to this CPU.
+    deliverable: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Dense SGI/PPI bitmasks (bits 0..31) kept in sync with `sgi_ppi`.
+    sgi_ppi_enabled: u32 = 0,
+    sgi_ppi_pending: u32 = 0,
+    sgi_ppi_active: u32 = 0,
+    sgi_ppi_group1: u32 = 0xFFFF_FFFF,
+    sgi_ppi_edge: u32 = 0x0000_FFFF,
+    sgi_ppi_priority: [32]u8 = @splat(0xA0),
     /// SGIs (0-15) and PPIs (16-31) state
     sgi_ppi: [32]InterruptState = [_]InterruptState{.{}} ** 32,
 };
@@ -125,6 +135,16 @@ pub const Gic = struct {
 
     /// Distributor control register.
     ctlr: u32 = GICD.CTLR_ARE_S | GICD.CTLR_ARE_NS,
+
+    /// Dense SPI bitmasks (bits 0..MAX_SPI-1) kept in sync with `spis`.
+    spi_enabled: u128 = 0,
+    spi_pending: u128 = 0,
+    spi_active: u128 = 0,
+    spi_group1: u128 = std.math.maxInt(u128),
+    spi_edge: u128 = 0,
+    spi_priority: [MAX_SPI]u8 = @splat(0xFF),
+    /// Per-CPU bitmask of SPIs routed to each CPU (bit i => SPI 32+i targets cpu).
+    spi_target_mask: [MAX_VCPUS]u128 = initSpiTargetMask(),
 
     /// SPI state (interrupts 32+).
     spis: []InterruptState,
@@ -145,6 +165,16 @@ pub const Gic = struct {
     eoi_userdata: ?*anyopaque = null,
 
     pub const Error = Allocator.Error;
+
+    const alloc_align = std.mem.Alignment.fromByteUnits(
+        @max(@alignOf(Gic), @alignOf(RedistState)),
+    );
+
+    fn initSpiTargetMask() [MAX_VCPUS]u128 {
+        var masks: [MAX_VCPUS]u128 = @splat(0);
+        masks[0] = std.math.maxInt(u128);
+        return masks;
+    }
 
     const AllocationLayout = struct {
         spis_offset: usize,
@@ -175,13 +205,12 @@ pub const Gic = struct {
 
     pub fn init(alloc: Allocator, num_cpus: u8) Error!*Gic {
         assert(num_cpus > 0 and num_cpus <= MAX_VCPUS);
+        comptime assert(MAX_SPI == 128);
 
-        comptime assert(@alignOf(Gic) >= @alignOf(InterruptState));
-        comptime assert(@alignOf(Gic) >= @alignOf(RedistState));
         const layout = AllocationLayout.init(num_cpus);
-        const allocation = try alloc.alignedAlloc(u8, .of(Gic), layout.size);
+        const allocation = try alloc.alignedAlloc(u8, alloc_align, layout.size);
 
-        const gic: *Gic = @ptrCast(allocation.ptr);
+        const gic: *Gic = @ptrCast(@alignCast(allocation.ptr));
         const spis_ptr: [*]InterruptState = @ptrCast(
             @alignCast(allocation.ptr + layout.spis_offset),
         );
@@ -212,6 +241,8 @@ pub const Gic = struct {
             }
         }
 
+        gic.rebuildMasks();
+
         log.info("initialized GICv3: {} CPUs, {} SPIs", .{ num_cpus, MAX_SPI });
         return gic;
     }
@@ -222,8 +253,50 @@ pub const Gic = struct {
 
         const alloc = self.alloc;
         const layout = AllocationLayout.init(self.num_cpus);
-        const allocation_ptr: [*]align(@alignOf(Gic)) u8 = @ptrCast(self);
+        const allocation_ptr: [*]align(alloc_align.toByteUnits()) u8 = @ptrCast(@alignCast(self));
         alloc.free(allocation_ptr[0..layout.size]);
+    }
+
+    /// Reconstruct all dense bitmasks and per-CPU deliverable hints from
+    /// `spis` and `redists[*].sgi_ppi` (e.g. after snapshot deserialization).
+    pub fn rebuildMasks(self: *Gic) void {
+        self.spi_enabled = 0;
+        self.spi_pending = 0;
+        self.spi_active = 0;
+        self.spi_group1 = 0;
+        self.spi_edge = 0;
+        self.spi_target_mask = @splat(0);
+
+        for (self.spis, 0..) |spi, idx| {
+            const bit = @as(u128, 1) << @intCast(idx);
+            if (spi.enabled) self.spi_enabled |= bit;
+            if (spi.pending) self.spi_pending |= bit;
+            if (spi.active) self.spi_active |= bit;
+            if (spi.group == 1) self.spi_group1 |= bit;
+            if (spi.config & 0b10 != 0) self.spi_edge |= bit;
+            self.spi_priority[idx] = spi.priority;
+            if (spi.target_cpu < MAX_VCPUS) {
+                self.spi_target_mask[spi.target_cpu] |= bit;
+            }
+        }
+
+        for (self.redists, 0..) |*redist, cpu| {
+            redist.sgi_ppi_enabled = 0;
+            redist.sgi_ppi_pending = 0;
+            redist.sgi_ppi_active = 0;
+            redist.sgi_ppi_group1 = 0;
+            redist.sgi_ppi_edge = 0;
+            for (redist.sgi_ppi, 0..) |irq, idx| {
+                const bit = @as(u32, 1) << @intCast(idx);
+                if (irq.enabled) redist.sgi_ppi_enabled |= bit;
+                if (irq.pending) redist.sgi_ppi_pending |= bit;
+                if (irq.active) redist.sgi_ppi_active |= bit;
+                if (irq.group == 1) redist.sgi_ppi_group1 |= bit;
+                if (irq.config & 0b10 != 0) redist.sgi_ppi_edge |= bit;
+                redist.sgi_ppi_priority[idx] = irq.priority;
+            }
+            self.updateDeliverable(@intCast(cpu));
+        }
     }
 
     /// Set callback for IRQ injection.
@@ -253,14 +326,24 @@ pub const Gic = struct {
             return;
         }
 
-        const idx = intid - 32;
-        const spi = &self.spis[idx];
-        const was_pending = spi.pending;
-        spi.pending = pending;
+        const idx: u7 = @intCast(intid - 32);
+        const bit = @as(u128, 1) << idx;
+        const was_pending = (self.spi_pending & bit) != 0;
+        if (pending == was_pending) return;
+
+        self.spis[idx].pending = pending;
+        if (pending) {
+            self.spi_pending |= bit;
+        } else {
+            self.spi_pending &= ~bit;
+        }
+
+        const target_cpu = self.spis[idx].target_cpu;
+        self.updateDeliverable(target_cpu);
 
         // If newly pending and enabled, signal the target CPU
-        if (pending and !was_pending and spi.enabled) {
-            self.checkPendingIrq(spi.target_cpu);
+        if (pending and (self.spi_enabled & bit) != 0) {
+            self.checkPendingIrq(target_cpu);
         }
     }
 
@@ -312,36 +395,89 @@ pub const Gic = struct {
     pub fn setPpiPending(self: *Gic, cpu_id: u8, intid: u32, pending: bool) void {
         if (cpu_id >= self.num_cpus or intid >= 32) return;
 
-        const irq = &self.redists[cpu_id].sgi_ppi[intid];
-        const was_pending = irq.pending;
-        irq.pending = pending;
+        const redist = &self.redists[cpu_id];
+        const bit = @as(u32, 1) << @intCast(intid);
+        const was_pending = (redist.sgi_ppi_pending & bit) != 0;
+        if (pending == was_pending) return;
 
-        if (pending and !was_pending and irq.enabled) {
+        redist.sgi_ppi[intid].pending = pending;
+        if (pending) {
+            redist.sgi_ppi_pending |= bit;
+        } else {
+            redist.sgi_ppi_pending &= ~bit;
+        }
+        self.updateDeliverable(cpu_id);
+
+        if (pending and (redist.sgi_ppi_enabled & bit) != 0) {
             self.checkPendingIrq(cpu_id);
+        }
+    }
+
+    inline fn deliverableSgiPpiMask(
+        self: *const Gic,
+        redist: *const RedistState,
+        group: ?u1,
+    ) u32 {
+        const g0_en = (self.ctlr & GICD.CTLR_ENABLE_G0) != 0;
+        const g1_en = (self.ctlr & GICD.CTLR_ENABLE_G1NS) != 0;
+        const group_mask: u32 = if (group) |g|
+            if (g == 0)
+                if (g0_en) ~redist.sgi_ppi_group1 else 0
+            else if (g1_en) redist.sgi_ppi_group1 else 0
+        else if (g0_en and g1_en)
+            0xFFFF_FFFF
+        else if (g1_en)
+            redist.sgi_ppi_group1
+        else if (g0_en)
+            ~redist.sgi_ppi_group1
+        else
+            0;
+        return redist.sgi_ppi_pending & redist.sgi_ppi_enabled & ~redist.sgi_ppi_active & group_mask;
+    }
+
+    inline fn deliverableSpiMask(
+        self: *const Gic,
+        cpu_id: u8,
+        group: ?u1,
+    ) u128 {
+        const g0_en = (self.ctlr & GICD.CTLR_ENABLE_G0) != 0;
+        const g1_en = (self.ctlr & GICD.CTLR_ENABLE_G1NS) != 0;
+        const group_mask: u128 = if (group) |g|
+            if (g == 0)
+                if (g0_en) ~self.spi_group1 else 0
+            else if (g1_en) self.spi_group1 else 0
+        else if (g0_en and g1_en)
+            std.math.maxInt(u128)
+        else if (g1_en)
+            self.spi_group1
+        else if (g0_en)
+            ~self.spi_group1
+        else
+            0;
+        return self.spi_pending & self.spi_enabled & ~self.spi_active &
+            self.spi_target_mask[cpu_id] & group_mask;
+    }
+
+    inline fn updateDeliverable(self: *Gic, cpu_id: u8) void {
+        if (cpu_id >= self.num_cpus) return;
+        const redist = &self.redists[cpu_id];
+        const has = self.deliverableSgiPpiMask(redist, null) != 0 or
+            self.deliverableSpiMask(cpu_id, null) != 0;
+        redist.deliverable.store(has, .release);
+    }
+
+    fn refreshAllDeliverable(self: *Gic) void {
+        var cpu: u8 = 0;
+        while (cpu < self.num_cpus) : (cpu += 1) {
+            self.updateDeliverable(cpu);
         }
     }
 
     /// Check if any interrupt is pending for a CPU and inject if needed.
     fn checkPendingIrq(self: *Gic, cpu_id: u8) void {
         if (cpu_id >= self.num_cpus) return;
-
-        // Check SGIs/PPIs
-        const redist = &self.redists[cpu_id];
-        for (redist.sgi_ppi) |irq| {
-            if (self.groupEnabled(irq.group) and irq.pending and irq.enabled and !irq.active) {
-                self.injectIrq(cpu_id);
-                return;
-            }
-        }
-
-        // Check SPIs targeted at this CPU
-        for (self.spis) |spi| {
-            if (self.groupEnabled(spi.group) and spi.pending and spi.enabled and
-                !spi.active and spi.target_cpu == cpu_id)
-            {
-                self.injectIrq(cpu_id);
-                return;
-            }
+        if (self.redists[cpu_id].deliverable.load(.monotonic)) {
+            self.injectIrq(cpu_id);
         }
     }
 
@@ -352,23 +488,11 @@ pub const Gic = struct {
     }
 
     /// True when any interrupt is pending+enabled+inactive for this CPU
-    /// (the state of the CPU's IRQ line). No side effects.
+    /// (the state of the CPU's IRQ line). Lock-free O(1) atomic read; safe
+    /// to call from vCPU run loops without holding the machine lock.
     pub fn hasDeliverableIrq(self: *const Gic, cpu_id: u8) bool {
         if (cpu_id >= self.num_cpus) return false;
-
-        for (self.redists[cpu_id].sgi_ppi) |irq| {
-            if (self.groupEnabled(irq.group) and irq.pending and irq.enabled and !irq.active) {
-                return true;
-            }
-        }
-        for (self.spis) |spi| {
-            if (self.groupEnabled(spi.group) and spi.pending and spi.enabled and
-                !spi.active and spi.target_cpu == cpu_id)
-            {
-                return true;
-            }
-        }
-        return false;
+        return self.redists[cpu_id].deliverable.load(.acquire);
     }
 
     /// Get highest priority pending interrupt for a CPU (for IAR read).
@@ -406,13 +530,27 @@ pub const Gic = struct {
 
         // Mark as active, clear pending (for edge-triggered)
         if (best_intid < 32) {
-            const irq = &self.redists[cpu_id].sgi_ppi[best_intid];
+            const redist = &self.redists[cpu_id];
+            const bit = @as(u32, 1) << @intCast(best_intid);
+            const irq = &redist.sgi_ppi[best_intid];
             irq.active = true;
-            if (irq.config & 0b10 != 0) irq.pending = false;
+            redist.sgi_ppi_active |= bit;
+            if (redist.sgi_ppi_edge & bit != 0) {
+                irq.pending = false;
+                redist.sgi_ppi_pending &= ~bit;
+            }
+            self.updateDeliverable(cpu_id);
         } else if (best_intid < MAX_INTID) {
-            const spi = &self.spis[best_intid - 32];
+            const idx: u7 = @intCast(best_intid - 32);
+            const bit = @as(u128, 1) << idx;
+            const spi = &self.spis[idx];
             spi.active = true;
-            if (spi.config & 0b10 != 0) spi.pending = false;
+            self.spi_active |= bit;
+            if (self.spi_edge & bit != 0) {
+                spi.pending = false;
+                self.spi_pending &= ~bit;
+            }
+            self.updateDeliverable(spi.target_cpu);
         }
 
         return best_intid;
@@ -425,30 +563,47 @@ pub const Gic = struct {
         priority_mask: u8,
     ) u32 {
         if (cpu_id >= self.num_cpus) return 1023;
+        if (!self.redists[cpu_id].deliverable.load(.monotonic)) return 1023;
+
+        const redist = &self.redists[cpu_id];
+        var sgi_mask = self.deliverableSgiPpiMask(redist, group);
+        const spi_mask = self.deliverableSpiMask(cpu_id, group);
+        if (sgi_mask == 0 and spi_mask == 0) return 1023;
 
         var best_intid: u32 = 1023;
         var best_priority = priority_mask;
 
-        // Check SGIs/PPIs
-        const redist = &self.redists[cpu_id];
-        for (redist.sgi_ppi, 0..) |irq, i| {
-            const group_matches = group == null or irq.group == group.?;
-            if (group_matches and self.groupEnabled(irq.group) and irq.pending and irq.enabled and
-                !irq.active and irq.priority < best_priority)
-            {
-                best_priority = irq.priority;
-                best_intid = @intCast(i);
+        // Check SGIs/PPIs in ascending INTID order for strict tie-breaking.
+        while (sgi_mask != 0) {
+            const bit = @ctz(sgi_mask);
+            sgi_mask &= sgi_mask - 1;
+            const prio = redist.sgi_ppi_priority[bit];
+            if (prio < best_priority) {
+                best_priority = prio;
+                best_intid = @intCast(bit);
             }
         }
 
-        // Check SPIs
-        for (self.spis, 0..) |spi, i| {
-            const group_matches = group == null or spi.group == group.?;
-            if (group_matches and self.groupEnabled(spi.group) and spi.pending and spi.enabled and
-                !spi.active and spi.target_cpu == cpu_id and spi.priority < best_priority)
-            {
-                best_priority = spi.priority;
-                best_intid = @as(u32, @intCast(i)) + 32;
+        // Check SPIs split into two native 64-bit masks for fast @ctz.
+        var lo: u64 = @truncate(spi_mask);
+        while (lo != 0) {
+            const bit = @ctz(lo);
+            lo &= lo - 1;
+            const prio = self.spi_priority[bit];
+            if (prio < best_priority) {
+                best_priority = prio;
+                best_intid = @as(u32, bit) + 32;
+            }
+        }
+        var hi: u64 = @truncate(spi_mask >> 64);
+        while (hi != 0) {
+            const bit = @ctz(hi);
+            hi &= hi - 1;
+            const idx: usize = @as(usize, bit) + 64;
+            const prio = self.spi_priority[idx];
+            if (prio < best_priority) {
+                best_priority = prio;
+                best_intid = @as(u32, @intCast(idx)) + 32;
             }
         }
         return best_intid;
@@ -465,10 +620,16 @@ pub const Gic = struct {
 
         if (intid < 32) {
             if (cpu_id < self.num_cpus) {
-                self.redists[cpu_id].sgi_ppi[intid].active = false;
+                const redist = &self.redists[cpu_id];
+                redist.sgi_ppi[intid].active = false;
+                redist.sgi_ppi_active &= ~(@as(u32, 1) << @intCast(intid));
+                self.updateDeliverable(cpu_id);
             }
         } else if (intid < MAX_INTID) {
-            self.spis[intid - 32].active = false;
+            const idx: u7 = @intCast(intid - 32);
+            self.spis[idx].active = false;
+            self.spi_active &= ~(@as(u128, 1) << idx);
+            self.updateDeliverable(self.spis[idx].target_cpu);
         }
 
         if (self.eoi_callback) |cb| {
@@ -537,6 +698,7 @@ pub const Gic = struct {
                 // are guest-controlled.
                 self.ctlr = (val & (GICD.CTLR_ENABLE_G0 | GICD.CTLR_ENABLE_G1NS | GICD.CTLR_ENABLE_G1S)) |
                     GICD.CTLR_ARE_S | GICD.CTLR_ARE_NS | GICD.CTLR_DS;
+                self.refreshAllDeliverable();
                 log.debug("GICD_CTLR = 0x{x}", .{self.ctlr});
             },
             GICD.SETSPI_NSR => self.setSpiPending(val & 0x3FF, true),
@@ -599,66 +761,68 @@ pub const Gic = struct {
 
     fn readBitmap(self: *const Gic, offset: u16, base: u16, field: BitmapField) u32 {
         const reg_idx = (offset - base) / 4;
-        const start_intid = reg_idx * 32;
-        var result: u32 = 0;
+        if (reg_idx == 0) return 0; // SGIs/PPIs handled by redistributor
+        const spi_word = reg_idx - 1;
+        if (spi_word >= MAX_SPI / 32) return 0;
 
-        for (0..32) |i| {
-            const intid = start_intid + @as(u32, @intCast(i));
-            if (intid >= MAX_INTID) break;
-
-            const val: bool = if (intid < 32)
-                false // SGIs/PPIs handled by redistributor
-            else blk: {
-                const spi = &self.spis[intid - 32];
-                break :blk switch (field) {
-                    .enabled => spi.enabled,
-                    .pending => spi.pending,
-                    .active => spi.active,
-                    .group => spi.group == 1,
-                };
-            };
-
-            if (val) result |= @as(u32, 1) << @intCast(i);
-        }
-
-        return result;
+        const mask: u128 = switch (field) {
+            .enabled => self.spi_enabled,
+            .pending => self.spi_pending,
+            .active => self.spi_active,
+            .group => self.spi_group1,
+        };
+        return @truncate(mask >> @intCast(spi_word * 32));
     }
 
     fn writeBitmap(self: *Gic, offset: u16, base: u16, value: u32, field: BitmapField) void {
         const reg_idx = (offset - base) / 4;
-        const start_intid = reg_idx * 32;
+        if (reg_idx == 0) return;
+        const spi_word = reg_idx - 1;
+        if (spi_word >= MAX_SPI / 32) return;
+        const shift: u7 = @intCast(spi_word * 32);
 
-        for (0..32) |i| {
-            const intid = start_intid + @as(u32, @intCast(i));
-            if (intid < 32 or intid >= MAX_INTID) continue;
-
-            const spi = &self.spis[intid - 32];
-            const bit = (value >> @intCast(i)) & 1 == 1;
-
-            switch (field) {
-                .group => spi.group = if (bit) 1 else 0,
-                else => {},
+        if (field == .group) {
+            const word_mask = @as(u128, 0xFFFF_FFFF) << shift;
+            self.spi_group1 = (self.spi_group1 & ~word_mask) | (@as(u128, value) << shift);
+            const start_idx: usize = @as(usize, spi_word) * 32;
+            for (0..32) |i| {
+                self.spis[start_idx + i].group = @truncate(value >> @intCast(i));
             }
+            self.refreshAllDeliverable();
         }
     }
 
     fn writeBitmapSet(self: *Gic, offset: u16, base: u16, value: u32, field: BitmapField) void {
         const reg_idx = (offset - base) / 4;
-        const start_intid = reg_idx * 32;
+        if (reg_idx == 0) return;
+        const spi_word = reg_idx - 1;
+        if (spi_word >= MAX_SPI / 32) return;
+        if (value == 0) return;
 
-        for (0..32) |i| {
-            const intid = start_intid + @as(u32, @intCast(i));
-            if (intid < 32 or intid >= MAX_INTID) continue;
-            if ((value >> @intCast(i)) & 1 == 0) continue;
+        const shift: u7 = @intCast(spi_word * 32);
+        const bits = @as(u128, value) << shift;
+        switch (field) {
+            .enabled => self.spi_enabled |= bits,
+            .pending => self.spi_pending |= bits,
+            .active => self.spi_active |= bits,
+            .group => return,
+        }
 
-            const spi = &self.spis[intid - 32];
+        const start_idx: usize = @as(usize, spi_word) * 32;
+        var rem = value;
+        while (rem != 0) {
+            const i = @ctz(rem);
+            rem &= rem - 1;
+            const spi = &self.spis[start_idx + i];
             switch (field) {
                 .enabled => spi.enabled = true,
                 .pending => spi.pending = true,
                 .active => spi.active = true,
-                else => {},
+                .group => unreachable,
             }
         }
+
+        self.refreshAllDeliverable();
 
         // A pending interrupt may have just become deliverable
         // (e.g. device set pending before the guest enabled the line).
@@ -670,21 +834,35 @@ pub const Gic = struct {
 
     fn writeBitmapClear(self: *Gic, offset: u16, base: u16, value: u32, field: BitmapField) void {
         const reg_idx = (offset - base) / 4;
-        const start_intid = reg_idx * 32;
+        if (reg_idx == 0) return;
+        const spi_word = reg_idx - 1;
+        if (spi_word >= MAX_SPI / 32) return;
+        if (value == 0) return;
 
-        for (0..32) |i| {
-            const intid = start_intid + @as(u32, @intCast(i));
-            if (intid < 32 or intid >= MAX_INTID) continue;
-            if ((value >> @intCast(i)) & 1 == 0) continue;
+        const shift: u7 = @intCast(spi_word * 32);
+        const bits = @as(u128, value) << shift;
+        switch (field) {
+            .enabled => self.spi_enabled &= ~bits,
+            .pending => self.spi_pending &= ~bits,
+            .active => self.spi_active &= ~bits,
+            .group => return,
+        }
 
-            const spi = &self.spis[intid - 32];
+        const start_idx: usize = @as(usize, spi_word) * 32;
+        var rem = value;
+        while (rem != 0) {
+            const i = @ctz(rem);
+            rem &= rem - 1;
+            const spi = &self.spis[start_idx + i];
             switch (field) {
                 .enabled => spi.enabled = false,
                 .pending => spi.pending = false,
                 .active => spi.active = false,
-                else => {},
+                .group => unreachable,
             }
         }
+
+        self.refreshAllDeliverable();
     }
 
     fn readPriority(self: *const Gic, offset: u16) u32 {
@@ -697,7 +875,7 @@ pub const Gic = struct {
             const priority: u8 = if (intid < 32)
                 0xA0 // Default for SGI/PPI
             else if (intid < MAX_INTID)
-                self.spis[intid - 32].priority
+                self.spi_priority[intid - 32]
             else
                 0xFF;
 
@@ -718,6 +896,7 @@ pub const Gic = struct {
 
             const priority: u8 = @truncate(value >> (@as(u5, @intCast(i)) * 8));
             self.spis[intid - 32].priority = priority;
+            self.spi_priority[intid - 32] = priority;
         }
     }
 
@@ -749,8 +928,16 @@ pub const Gic = struct {
             const intid = start_intid + i;
             if (intid < 32 or intid >= MAX_INTID) continue;
 
+            const idx: u7 = @intCast(intid - 32);
             const config: u2 = @truncate(value >> (@as(u5, @intCast(i)) * 2));
-            self.spis[intid - 32].config = config & 0b10;
+            const masked = config & 0b10;
+            self.spis[idx].config = masked;
+            const bit = @as(u128, 1) << idx;
+            if (masked != 0) {
+                self.spi_edge |= bit;
+            } else {
+                self.spi_edge &= ~bit;
+            }
         }
     }
 
@@ -819,13 +1006,34 @@ pub const Gic = struct {
 
         if (is_sgi_frame) {
             switch (reg_offset) {
-                GICR.IGROUPR0 => self.redistWriteBitmap(redist, val, .group),
-                GICR.ISENABLER0 => self.redistWriteBitmapSet(redist, val, .enabled),
-                GICR.ICENABLER0 => self.redistWriteBitmapClear(redist, val, .enabled),
-                GICR.ISPENDR0 => self.redistWriteBitmapSet(redist, val, .pending),
-                GICR.ICPENDR0 => self.redistWriteBitmapClear(redist, val, .pending),
-                GICR.ISACTIVER0 => self.redistWriteBitmapSet(redist, val, .active),
-                GICR.ICACTIVER0 => self.redistWriteBitmapClear(redist, val, .active),
+                GICR.IGROUPR0 => {
+                    self.redistWriteBitmap(redist, val, .group);
+                    self.updateDeliverable(cpu_id);
+                },
+                GICR.ISENABLER0 => {
+                    self.redistWriteBitmapSet(redist, val, .enabled);
+                    self.updateDeliverable(cpu_id);
+                },
+                GICR.ICENABLER0 => {
+                    self.redistWriteBitmapClear(redist, val, .enabled);
+                    self.updateDeliverable(cpu_id);
+                },
+                GICR.ISPENDR0 => {
+                    self.redistWriteBitmapSet(redist, val, .pending);
+                    self.updateDeliverable(cpu_id);
+                },
+                GICR.ICPENDR0 => {
+                    self.redistWriteBitmapClear(redist, val, .pending);
+                    self.updateDeliverable(cpu_id);
+                },
+                GICR.ISACTIVER0 => {
+                    self.redistWriteBitmapSet(redist, val, .active);
+                    self.updateDeliverable(cpu_id);
+                },
+                GICR.ICACTIVER0 => {
+                    self.redistWriteBitmapClear(redist, val, .active);
+                    self.updateDeliverable(cpu_id);
+                },
                 GICR.IPRIORITYR...GICR.IPRIORITYR + 0x1F => self.redistWritePriority(redist, reg_offset - GICR.IPRIORITYR, val, byte_mask),
                 GICR.ICFGR0 => self.redistWriteConfig(redist, 0, val),
                 GICR.ICFGR1 => self.redistWriteConfig(redist, 16, val),
@@ -864,54 +1072,66 @@ pub const Gic = struct {
 
     fn redistReadBitmap(self: *const Gic, redist: *const RedistState, field: BitmapField) u32 {
         _ = self;
-        var result: u32 = 0;
-
-        for (redist.sgi_ppi, 0..) |irq, i| {
-            const val: bool = switch (field) {
-                .enabled => irq.enabled,
-                .pending => irq.pending,
-                .active => irq.active,
-                .group => irq.group == 1,
-            };
-            if (val) result |= @as(u32, 1) << @intCast(i);
-        }
-
-        return result;
+        return switch (field) {
+            .enabled => redist.sgi_ppi_enabled,
+            .pending => redist.sgi_ppi_pending,
+            .active => redist.sgi_ppi_active,
+            .group => redist.sgi_ppi_group1,
+        };
     }
 
     fn redistWriteBitmap(self: *Gic, redist: *RedistState, value: u32, field: BitmapField) void {
         _ = self;
-        for (&redist.sgi_ppi, 0..) |*irq, i| {
-            const bit = (value >> @intCast(i)) & 1 == 1;
-            switch (field) {
-                .group => irq.group = if (bit) 1 else 0,
-                else => {},
+        if (field == .group) {
+            redist.sgi_ppi_group1 = value;
+            for (&redist.sgi_ppi, 0..) |*irq, i| {
+                irq.group = @truncate(value >> @intCast(i));
             }
         }
     }
 
     fn redistWriteBitmapSet(self: *Gic, redist: *RedistState, value: u32, field: BitmapField) void {
         _ = self;
-        for (&redist.sgi_ppi, 0..) |*irq, i| {
-            if ((value >> @intCast(i)) & 1 == 0) continue;
+        if (value == 0) return;
+        switch (field) {
+            .enabled => redist.sgi_ppi_enabled |= value,
+            .pending => redist.sgi_ppi_pending |= value,
+            .active => redist.sgi_ppi_active |= value,
+            .group => return,
+        }
+        var rem = value;
+        while (rem != 0) {
+            const i = @ctz(rem);
+            rem &= rem - 1;
+            const irq = &redist.sgi_ppi[i];
             switch (field) {
                 .enabled => irq.enabled = true,
                 .pending => irq.pending = true,
                 .active => irq.active = true,
-                else => {},
+                .group => unreachable,
             }
         }
     }
 
     fn redistWriteBitmapClear(self: *Gic, redist: *RedistState, value: u32, field: BitmapField) void {
         _ = self;
-        for (&redist.sgi_ppi, 0..) |*irq, i| {
-            if ((value >> @intCast(i)) & 1 == 0) continue;
+        if (value == 0) return;
+        switch (field) {
+            .enabled => redist.sgi_ppi_enabled &= ~value,
+            .pending => redist.sgi_ppi_pending &= ~value,
+            .active => redist.sgi_ppi_active &= ~value,
+            .group => return,
+        }
+        var rem = value;
+        while (rem != 0) {
+            const i = @ctz(rem);
+            rem &= rem - 1;
+            const irq = &redist.sgi_ppi[i];
             switch (field) {
                 .enabled => irq.enabled = false,
                 .pending => irq.pending = false,
                 .active => irq.active = false,
-                else => {},
+                .group => unreachable,
             }
         }
     }
@@ -924,7 +1144,7 @@ pub const Gic = struct {
         while (i < 4) : (i += 1) {
             const intid = offset + i;
             if (intid >= 32) break;
-            result |= @as(u32, redist.sgi_ppi[intid].priority) << (@as(u5, @intCast(i)) * 8);
+            result |= @as(u32, redist.sgi_ppi_priority[intid]) << (@as(u5, @intCast(i)) * 8);
         }
 
         return result;
@@ -937,7 +1157,9 @@ pub const Gic = struct {
             const intid = offset + i;
             if (intid >= 32) break;
             if (byte_mask & (@as(u4, 1) << @intCast(i)) == 0) continue;
-            redist.sgi_ppi[intid].priority = @truncate(value >> (@as(u5, @intCast(i)) * 8));
+            const prio: u8 = @truncate(value >> (@as(u5, @intCast(i)) * 8));
+            redist.sgi_ppi[intid].priority = prio;
+            redist.sgi_ppi_priority[intid] = prio;
         }
     }
 
@@ -963,7 +1185,14 @@ pub const Gic = struct {
             if (intid >= 32) break;
             if (intid < 16) continue;
             const config: u2 = @truncate(value >> (i * 2));
-            redist.sgi_ppi[intid].config = config & 0b10;
+            const masked = config & 0b10;
+            redist.sgi_ppi[intid].config = masked;
+            const bit = @as(u32, 1) << @intCast(intid);
+            if (masked != 0) {
+                redist.sgi_ppi_edge |= bit;
+            } else {
+                redist.sgi_ppi_edge &= ~bit;
+            }
         }
     }
 };
@@ -987,6 +1216,7 @@ test "Gic SPI pending" {
     gic.spis[1].enabled = true;
     gic.spis[1].target_cpu = 0;
     gic.spis[1].priority = 0x80; // Mid-level priority
+    gic.rebuildMasks();
     gic.distWrite(GICD.CTLR, 4, GICD.CTLR_ENABLE_G1NS);
 
     // Set pending
@@ -1093,4 +1323,55 @@ test "Gic redistributor rejects offsets outside the configured CPUs" {
         @as(u64, GICR.WAKER_CHILDREN_ASLEEP),
         gic.redistRead(GICR.WAKER, 4),
     );
+}
+
+test "Gic bitmasks preserve priority order, tie-breaking, and multi-CPU SPI routing" {
+    const gic = try Gic.init(std.testing.allocator, 4);
+    defer gic.deinit();
+
+    // Verify RedistState cache-line alignment prevents false sharing.
+    try std.testing.expect(@alignOf(RedistState) >= std.atomic.cache_line);
+    try std.testing.expect(@sizeOf(RedistState) % std.atomic.cache_line == 0);
+
+    gic.distWrite(GICD.CTLR, 4, GICD.CTLR_ENABLE_G1NS | GICD.CTLR_ENABLE_G0);
+    // Route SPI 100 (hi u64 half) to CPU 2 and SPI 40/45 (lo u64 half) to CPU 0.
+    gic.spis[100 - 32].target_cpu = 2;
+    gic.rebuildMasks();
+
+    // Enable SPI 40, 45, 100.
+    gic.distWrite(GICD.ISENABLER + 4, 4, (1 << 8) | (1 << 13));
+    gic.distWrite(GICD.ISENABLER + 12, 4, 1 << 4);
+    // Same priority on 40 and 45 (lowest INTID must win), higher priority (lower num) on 100.
+    gic.distWrite(GICD.IPRIORITYR + 40, 1, 0x60);
+    gic.distWrite(GICD.IPRIORITYR + 45, 1, 0x60);
+    gic.distWrite(GICD.IPRIORITYR + 100, 1, 0x30);
+    // Make SPI 40 edge-triggered, SPI 45 level-triggered.
+    gic.distWrite(GICD.ICFGR + 10, 2, 0b10 << 0);
+
+    try std.testing.expect(!gic.hasDeliverableIrq(0));
+    try std.testing.expect(!gic.hasDeliverableIrq(2));
+
+    gic.setSpiPending(45, true);
+    gic.setSpiPending(40, true);
+    gic.setSpiPending(100, true);
+
+    try std.testing.expect(gic.hasDeliverableIrq(0));
+    try std.testing.expect(!gic.hasDeliverableIrq(1));
+    try std.testing.expect(gic.hasDeliverableIrq(2));
+
+    // CPU 0 gets 40 first (tie-break), edge clears pending; next ack gets 45.
+    try std.testing.expectEqual(@as(u32, 40), gic.ackInterruptForGroup(0, 1, 0xFF));
+    try std.testing.expectEqual(@as(u64, 0), gic.distRead(GICD.ISPENDR + 4, 4) & (1 << 8));
+    try std.testing.expect(gic.hasDeliverableIrq(0));
+    try std.testing.expectEqual(@as(u32, 45), gic.ackInterruptForGroup(0, 1, 0xFF));
+    try std.testing.expect(!gic.hasDeliverableIrq(0));
+
+    // CPU 2 gets SPI 100 (high u64 word).
+    try std.testing.expectEqual(@as(u32, 100), gic.ackInterruptForGroup(2, 1, 0xFF));
+    try std.testing.expect(!gic.hasDeliverableIrq(2));
+    // Level-triggered 100 becomes deliverable again on EOI while still pending.
+    gic.endInterrupt(2, 100);
+    try std.testing.expect(gic.hasDeliverableIrq(2));
+    gic.setSpiPending(100, false);
+    try std.testing.expect(!gic.hasDeliverableIrq(2));
 }

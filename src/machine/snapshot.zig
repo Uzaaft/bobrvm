@@ -290,6 +290,7 @@ pub fn deserializeGic(_: Allocator, gic: *gic_mod.Gic, data: []const u8) !void {
         redist.waker = try cur.int(u32);
         for (&redist.sgi_ppi) |*irq| try getIrqState(&cur, irq);
     }
+    gic.rebuildMasks();
 }
 
 // =============================================================================

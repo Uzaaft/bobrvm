@@ -32,6 +32,11 @@ event_segment: usize = 0,
 event_index: u32 = 0,
 event_cycle: u1 = 1,
 event_outstanding: u32 = 0,
+erst_cache: [segments_max]Segment = @splat(.{ .base = 0, .count = 0 }),
+erst_cache_len: usize = 0,
+erst_cache_valid: bool = false,
+pending_mask: [slots_max + 1]u32 = @splat(0),
+any_pending: bool = false,
 slots: [slots_max + 1]Slot = @splat(.{}),
 
 pub const bar_size: u32 = 0x4000;
@@ -115,6 +120,10 @@ pub fn reset(self: *Xhci) void {
     self.event_index = 0;
     self.event_cycle = 1;
     self.event_outstanding = 0;
+    self.erst_cache_valid = false;
+    self.erst_cache_len = 0;
+    self.pending_mask = @splat(0);
+    self.any_pending = false;
     self.slots = @splat(.{});
     for (&self.devices, 0..) |*device, index| {
         if (device.*) |*present| present.reset();
@@ -199,7 +208,7 @@ fn write32(self: *Xhci, offset: u32, value: u32) void {
         if (slot == 0) self.runCommands() catch self.fault() else {
             const ep: u8 = @truncate(value);
             if (ep > 0 and ep < 32 and value >> 16 == 0 and self.slots[slot].enabled) {
-                self.slots[slot].endpoints[ep].pending = true;
+                self.setEndpointPending(slot, ep);
                 self.runEndpoint(slot, ep) catch self.fault();
             }
         }
@@ -233,15 +242,22 @@ fn write32(self: *Xhci, offset: u32, value: u32) void {
             self.updateIrq();
         },
         0x2024 => self.imod = value,
-        0x2028 => self.erstsz = value & 0xffff,
+        0x2028 => {
+            self.erstsz = value & 0xffff;
+            self.erst_cache_valid = false;
+        },
         0x2030 => {
             self.erstba = (self.erstba & 0xffffffff00000000) | (value & 0xffffffc0);
             self.event_segment = 0;
             self.event_index = 0;
             self.event_cycle = 1;
             self.event_outstanding = 0;
+            self.erst_cache_valid = false;
         },
-        0x2034 => self.erstba = (self.erstba & 0xffffffff) | (@as(u64, value) << 32),
+        0x2034 => {
+            self.erstba = (self.erstba & 0xffffffff) | (@as(u64, value) << 32);
+            self.erst_cache_valid = false;
+        },
         0x2038 => self.erdp = (self.erdp & 0xffffffff00000000) | (value & 0xfffffff0),
         0x203c => self.erdp = (self.erdp & 0xffffffff) | (@as(u64, value) << 32),
         else => {},
@@ -281,15 +297,23 @@ fn fault(self: *Xhci) void {
 }
 
 const Segment = struct { base: u64, count: u32 };
-fn segment(self: *const Xhci, index: usize) Error!Segment {
+fn segment(self: *Xhci, index: usize) Error!Segment {
     if (self.erstsz == 0 or self.erstsz > segments_max or index >= self.erstsz)
         return error.InvalidRing;
-    const address = std.math.add(u64, self.erstba, index * 16) catch return error.InvalidRing;
-    const entry = try Trb.read(self.memory, address);
-    const count = entry.status & 0xffff;
-    if (entry.parameter & 63 != 0 or count < 16 or count > 4096) return error.InvalidRing;
-    _ = self.memory.get(entry.parameter, @as(usize, count) * 16) orelse return error.OutOfBounds;
-    return .{ .base = entry.parameter, .count = count };
+    if (!self.erst_cache_valid or self.erst_cache_len != self.erstsz) {
+        const count_segs: usize = @intCast(self.erstsz);
+        for (0..count_segs) |i| {
+            const address = std.math.add(u64, self.erstba, i * 16) catch return error.InvalidRing;
+            const entry = try Trb.read(self.memory, address);
+            const count = entry.status & 0xffff;
+            if (entry.parameter & 63 != 0 or count < 16 or count > 4096) return error.InvalidRing;
+            _ = self.memory.get(entry.parameter, @as(usize, count) * 16) orelse return error.OutOfBounds;
+            self.erst_cache[i] = .{ .base = entry.parameter, .count = count };
+        }
+        self.erst_cache_len = count_segs;
+        self.erst_cache_valid = true;
+    }
+    return self.erst_cache[index];
 }
 
 fn event(self: *Xhci, trb: Trb) Error!void {
@@ -367,12 +391,16 @@ fn commandTrb(self: *Xhci, trb: Trb, slot_id: *u8) Error!u8 {
     const slot = &self.slots[slot_id.*];
     if (kind == 10) {
         slot.* = .{};
+        self.pending_mask[slot_id.*] = 0;
+        self.recomputeAnyPending();
         return 1;
     }
     if (kind == 11) return self.addressDevice(slot_id.*, trb);
     if (kind == 12 or kind == 13) return self.configureDevice(slot_id.*, trb);
     if (kind == 17) {
         slot.endpoints[2..].* = @splat(.{});
+        self.pending_mask[slot_id.*] &= 0b11;
+        self.recomputeAnyPending();
         if (slot.port > 0) {
             if (self.devices[slot.port - 1]) |*device| device.reset();
         }
@@ -383,13 +411,13 @@ fn commandTrb(self: *Xhci, trb: Trb, slot_id: *u8) Error!u8 {
     const ep = &slot.endpoints[ep_id];
     switch (kind) {
         14, 15 => {
-            ep.pending = false;
+            self.clearEndpointPending(slot_id.*, ep_id);
             ep.state = 3;
         },
         16 => {
             ep.dequeue = trb.parameter & ~@as(u64, 15);
             ep.cycle = @truncate(trb.parameter);
-            ep.pending = false;
+            self.clearEndpointPending(slot_id.*, ep_id);
             ep.state = 3;
         },
         else => return 5,
@@ -413,14 +441,19 @@ fn addressDevice(self: *Xhci, slot_id: u8, trb: Trb) Error!u8 {
     slot.port = port;
     const state: u32 = if (trb.control & (1 << 9) != 0) 1 else 2;
     std.mem.writeInt(u32, output[12..16], (state << 27) | slot_id, .little);
-    self.loadEndpoint(&slot.endpoints[1], input[64..96]);
+    self.loadEndpoint(slot_id, 1, input[64..96]);
     try self.writeEndpoint(slot_id, 1);
     return 1;
 }
 
-fn loadEndpoint(_: *Xhci, ep: *Endpoint, input: []const u8) void {
+fn loadEndpoint(self: *Xhci, slot_id: u8, ep_id: u8, input: []const u8) void {
     const dequeue = std.mem.readInt(u64, input[8..16], .little);
-    ep.* = .{ .dequeue = dequeue & ~@as(u64, 15), .cycle = @truncate(dequeue), .state = 1 };
+    self.slots[slot_id].endpoints[ep_id] = .{
+        .dequeue = dequeue & ~@as(u64, 15),
+        .cycle = @truncate(dequeue),
+        .state = 1,
+    };
+    self.clearEndpointPending(slot_id, ep_id);
 }
 
 fn configureDevice(self: *Xhci, slot_id: u8, trb: Trb) Error!u8 {
@@ -438,13 +471,14 @@ fn configureDevice(self: *Xhci, slot_id: u8, trb: Trb) Error!u8 {
         const mask = @as(u32, 1) << @intCast(id);
         if (drop & mask != 0 or (trb.control & (1 << 9) != 0 and id > 1)) {
             slot.endpoints[id] = .{};
+            self.clearEndpointPending(slot_id, @intCast(id));
             @memset(output[id * 32 ..][0..32], 0);
         }
         if (add & mask == 0) continue;
         const context = input[(id + 1) * 32 ..][0..32];
         @memcpy(output[id * 32 ..][0..32], context);
         if (trb.kind() == 12 or slot.endpoints[id].state == 0)
-            self.loadEndpoint(&slot.endpoints[id], context);
+            self.loadEndpoint(slot_id, @intCast(id), context);
         try self.writeEndpoint(slot_id, @intCast(id));
     }
     if (trb.kind() == 12) {
@@ -463,13 +497,33 @@ fn writeEndpoint(self: *Xhci, slot_id: u8, ep_id: u8) Error!void {
     std.mem.writeInt(u64, context[8..16], ep.dequeue | ep.cycle, .little);
 }
 
+fn setEndpointPending(self: *Xhci, slot_id: u8, ep_id: u8) void {
+    self.slots[slot_id].endpoints[ep_id].pending = true;
+    self.pending_mask[slot_id] |= @as(u32, 1) << @intCast(ep_id);
+    self.any_pending = true;
+}
+
+fn clearEndpointPending(self: *Xhci, slot_id: u8, ep_id: u8) void {
+    self.slots[slot_id].endpoints[ep_id].pending = false;
+    self.pending_mask[slot_id] &= ~(@as(u32, 1) << @intCast(ep_id));
+    if (self.pending_mask[slot_id] == 0) self.recomputeAnyPending();
+}
+
+fn recomputeAnyPending(self: *Xhci) void {
+    var combined: u32 = 0;
+    for (1..slots_max + 1) |slot| combined |= self.pending_mask[slot];
+    self.any_pending = combined != 0;
+}
+
 pub fn poll(self: *Xhci) void {
-    if (self.command & 1 == 0) return;
+    if (self.command & 1 == 0 or !self.any_pending) return;
     for (1..slots_max + 1) |slot| {
         if (!self.slots[slot].enabled) continue;
-        for (1..32) |ep| {
-            if (self.slots[slot].endpoints[ep].pending)
-                self.runEndpoint(@intCast(slot), @intCast(ep)) catch self.fault();
+        var mask = self.pending_mask[slot];
+        while (mask != 0) {
+            const ep: u8 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            self.runEndpoint(@intCast(slot), ep) catch self.fault();
         }
     }
 }
@@ -479,7 +533,7 @@ fn runEndpoint(self: *Xhci, slot_id: u8, ep_id: u8) Error!void {
     if (slot.port == 0 or slot.port > ports_max) return;
     const ep = &slot.endpoints[ep_id];
     if (ep.state == 0 or ep.state == 2) {
-        ep.pending = false;
+        self.clearEndpointPending(slot_id, ep_id);
         return;
     }
     ep.state = 1;
@@ -488,7 +542,7 @@ fn runEndpoint(self: *Xhci, slot_id: u8, ep_id: u8) Error!void {
         const address = ep.dequeue;
         const trb = try Trb.read(self.memory, address);
         if (trb.cycle() != ep.cycle) {
-            ep.pending = false;
+            self.clearEndpointPending(slot_id, ep_id);
             return;
         }
         if (trb.kind() == 6) {
@@ -498,7 +552,7 @@ fn runEndpoint(self: *Xhci, slot_id: u8, ep_id: u8) Error!void {
         }
         const result = self.transfer(device, ep, ep_id, trb) catch |err| {
             ep.state = 2;
-            ep.pending = false;
+            self.clearEndpointPending(slot_id, ep_id);
             try self.writeEndpoint(slot_id, ep_id);
             const code: u8 = if (err == error.Stall) 6 else 4;
             try self.transferEvent(slot_id, ep_id, address, trb.status & 0x1ffff, code, false);
@@ -596,8 +650,14 @@ fn microframeIndex() u32 {
     return @intCast(@mod(@divTrunc(now_ns, 125000), 16384));
 }
 
+var trace_usb = std.atomic.Value(u8).init(0);
+
 fn trace() bool {
-    return std.c.getenv("BOBRVM_TRACE_USB") != null;
+    const state = trace_usb.load(.acquire);
+    if (state != 0) return state == 1;
+    const on = std.c.getenv("BOBRVM_TRACE_USB") != null;
+    trace_usb.store(if (on) 1 else 2, .release);
+    return on;
 }
 
 test {
@@ -716,4 +776,83 @@ test "USB root ports describe caller-selected attachments" {
     try std.testing.expectEqual(@as(u32, 1), device.portsc[1] & 1);
     try std.testing.expectEqual(@as(u32, 1), device.portsc[2] & 1);
     try std.testing.expectEqual(@as(u32, 1), (device.portsc[2] >> 10) & 15);
+}
+
+test "USB xHCI caches ERST segments and invalidates on ERSTBA/ERSTSZ writes" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const hc = rig.controller;
+    hc.command = 5;
+    hc.iman = 2;
+
+    try std.testing.expect(!hc.erst_cache_valid);
+    try hc.event(.{ .parameter = 1, .status = 1 << 24, .control = 33 << 10 });
+    try std.testing.expect(hc.erst_cache_valid);
+    try std.testing.expectEqual(@as(usize, 1), hc.erst_cache_len);
+    try std.testing.expectEqual(@as(u64, 0x1100), hc.erst_cache[0].base);
+
+    // Writing ERSTBA invalidates the ERST cache and reloads the new ring segment.
+    rig.put(0x1400, .{ .parameter = 0x1800, .status = 16, .control = 0 });
+    hc.write32(0x2030, 0x1400);
+    try std.testing.expect(!hc.erst_cache_valid);
+    try hc.event(.{ .parameter = 2, .status = 1 << 24, .control = 33 << 10 });
+    try std.testing.expect(hc.erst_cache_valid);
+    try std.testing.expectEqual(@as(u64, 0x1800), hc.erst_cache[0].base);
+    try std.testing.expectEqual(@as(u64, 2), (try Trb.read(hc.memory, 0x1800)).parameter);
+
+    // Pending bitmask tracks endpoint work and clears when drained.
+    hc.slots[1] = .{ .enabled = true, .port = 1, .context = 0x2000 };
+    hc.slots[1].endpoints[1] = .{ .state = 1, .dequeue = 0x4000, .cycle = 1 };
+    try std.testing.expect(!hc.any_pending);
+    hc.setEndpointPending(1, 1);
+    try std.testing.expect(hc.any_pending);
+    hc.poll();
+    try std.testing.expect(!hc.any_pending);
+}
+
+test "USB xHCI Configure Endpoint without drop clears stale pending endpoint state" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const hc = rig.controller;
+    hc.command = 5;
+    hc.iman = 2;
+    hc.devices[0].?.keyboard.configuration = 1;
+    hc.slots[1] = .{ .enabled = true, .port = 1, .context = 0x2000 };
+    hc.slots[1].endpoints[3] = .{ .state = 1, .dequeue = 0x4000, .cycle = 1 };
+
+    // Queue a Normal IN TRB on ep 3 that NAKs so doorbell leaves ep 3 pending.
+    rig.put(0x4000, .{ .parameter = 0x3000, .status = 8, .control = (1 << 10) | 32 | 1 });
+    hc.write32(0x1004, 3);
+    try std.testing.expect((hc.pending_mask[1] & (1 << 3)) != 0);
+    try std.testing.expect(hc.any_pending);
+    try std.testing.expectEqual(@as(u32, 0), hc.event_outstanding);
+
+    // Reconfigure ep 3 with drop=0, add=(1<<3) onto a new ring holding a No-op TRB.
+    const input_ctx: usize = 0x6000;
+    std.mem.writeInt(u32, rig.bytes[input_ctx..][0..4], 0, .little);
+    std.mem.writeInt(u32, rig.bytes[input_ctx + 4 ..][0..4], 1 << 3, .little);
+    std.mem.writeInt(u64, rig.bytes[input_ctx + 4 * 32 + 8 ..][0..8], 0x5000 | 1, .little);
+    rig.put(0x5000, .{ .parameter = 0, .status = 0, .control = (8 << 10) | 32 | 1 });
+
+    var slot: u8 = 1;
+    const code = try hc.commandTrb(.{
+        .parameter = input_ctx,
+        .status = 0,
+        .control = (12 << 10) | (@as(u32, 1) << 24),
+    }, &slot);
+    try std.testing.expectEqual(@as(u8, 1), code);
+    try std.testing.expectEqual(@as(u32, 0), hc.pending_mask[1] & (1 << 3));
+    try std.testing.expect(!hc.any_pending);
+
+    // Polling before doorbell must not execute TRBs on the newly configured ring.
+    hc.poll();
+    try std.testing.expectEqual(@as(u32, 0), hc.event_outstanding);
+    try std.testing.expectEqual(@as(u64, 0x5000), hc.slots[1].endpoints[3].dequeue);
+
+    // Ringing the doorbell executes the queued No-op TRB and emits its Transfer Event.
+    hc.write32(0x1004, 3);
+    try std.testing.expectEqual(@as(u32, 1), hc.event_outstanding);
+    try std.testing.expectEqual(@as(u64, 0x5010), hc.slots[1].endpoints[3].dequeue);
 }

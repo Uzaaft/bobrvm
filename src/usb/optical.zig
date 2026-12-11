@@ -4,6 +4,9 @@ const Optical = @This();
 const std = @import("std");
 const global = @import("../global.zig");
 
+const readahead_bytes: usize = 256 * 1024;
+var trace_usb = std.atomic.Value(u8).init(0);
+
 file: ?std.Io.File = null,
 blocks: u32 = 0,
 phase: enum { command, data, status, recovery } = .command,
@@ -17,6 +20,9 @@ response_len: usize = 0,
 position: u64 = 0,
 remaining: u32 = 0,
 reading: bool = false,
+cache: ?[]u8 = null,
+cache_offset: u64 = 0,
+cache_len: usize = 0,
 
 pub const block_size = 2048;
 pub const Error = error{ Stall, Io };
@@ -33,6 +39,12 @@ pub fn init(path: []const u8) InitError!Optical {
 }
 
 pub fn deinit(self: *Optical) void {
+    if (self.cache) |buf| {
+        std.heap.page_allocator.free(buf);
+        self.cache = null;
+    }
+    self.cache_offset = 0;
+    self.cache_len = 0;
     if (self.file) |file| file.close(global.io());
     self.file = null;
 }
@@ -40,7 +52,14 @@ pub fn deinit(self: *Optical) void {
 pub fn reset(self: *Optical) void {
     const file = self.file;
     const blocks = self.blocks;
-    self.* = .{ .file = file, .blocks = blocks };
+    const cache = self.cache;
+    self.* = .{
+        .file = file,
+        .blocks = blocks,
+        .cache = cache,
+        .cache_offset = 0,
+        .cache_len = 0,
+    };
 }
 
 pub fn transfer(self: *Optical, input: bool, data: []u8) Error!usize {
@@ -253,13 +272,60 @@ fn configuration(self: *Optical, cdb: *const [16]u8) void {
     self.responseLength(16, std.mem.readInt(u16, cdb[7..9], .big));
 }
 
+fn readMedia(self: *Optical, file: std.Io.File, position: u64, output: []u8) Error!void {
+    const file_size = @as(u64, self.blocks) * block_size;
+    if (position > file_size or output.len > file_size - position) return error.Io;
+
+    // Large reads that exceed the read-ahead window bypass the cache directly.
+    if (output.len >= readahead_bytes) {
+        const n = file.readPositionalAll(global.io(), output, position) catch return error.Io;
+        if (n != output.len) return error.Io;
+        return;
+    }
+
+    const buf = self.cache orelse blk: {
+        const allocated = std.heap.page_allocator.alloc(u8, readahead_bytes) catch {
+            const n = file.readPositionalAll(global.io(), output, position) catch return error.Io;
+            if (n != output.len) return error.Io;
+            return;
+        };
+        self.cache = allocated;
+        break :blk allocated;
+    };
+
+    var dst_off: usize = 0;
+    var cur_pos = position;
+    while (dst_off < output.len) {
+        // Serve from read-ahead window if hit.
+        if (self.cache_len > 0 and cur_pos >= self.cache_offset and
+            cur_pos < self.cache_offset + self.cache_len)
+        {
+            const hit_off: usize = @intCast(cur_pos - self.cache_offset);
+            const avail = self.cache_len - hit_off;
+            const take = @min(avail, output.len - dst_off);
+            @memcpy(output[dst_off..][0..take], buf[hit_off..][0..take]);
+            dst_off += take;
+            cur_pos += take;
+            continue;
+        }
+
+        // Refill read-ahead window aligned to block_size starting at cur_pos.
+        const fill_start = cur_pos - (cur_pos % block_size);
+        const max_fill: usize = @intCast(@min(@as(u64, buf.len), file_size - fill_start));
+        const got = file.readPositionalAll(global.io(), buf[0..max_fill], fill_start) catch
+            return error.Io;
+        if (got == 0) return error.Io;
+        self.cache_offset = fill_start;
+        self.cache_len = got;
+        if (cur_pos >= fill_start + got) return error.Io;
+    }
+}
+
 fn read(self: *Optical, output: []u8) Error!usize {
     const count = @min(output.len, self.remaining);
     if (self.reading and count > 0) {
         const file = self.file orelse return error.Io;
-        const n = file.readPositionalAll(global.io(), output[0..count], self.position) catch
-            return error.Io;
-        if (n != count) return error.Io;
+        try self.readMedia(file, self.position, output[0..count]);
     } else if (count > 0) {
         const offset: usize = @intCast(self.position);
         @memcpy(output[0..count], self.response[offset..][0..count]);
@@ -272,7 +338,11 @@ fn read(self: *Optical, output: []u8) Error!usize {
 }
 
 fn trace() bool {
-    return std.c.getenv("BOBRVM_TRACE_USB") != null;
+    const state = trace_usb.load(.acquire);
+    if (state != 0) return state == 1;
+    const on = std.c.getenv("BOBRVM_TRACE_USB") != null;
+    trace_usb.store(if (on) 1 else 2, .release);
+    return on;
 }
 
 test "USB optical rejects malformed CBW until reset" {
@@ -300,4 +370,50 @@ test "USB optical inquiry reports read-only optical media and bounded residue" {
     try std.testing.expectEqual(13, try device.transfer(true, &buffer));
     try std.testing.expectEqual(28, std.mem.readInt(u32, buffer[8..12], .little));
     try std.testing.expectEqual(0, buffer[12]);
+}
+
+test "USB optical read-ahead serves sequential reads and invalidates on reset" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const total_blocks = 160; // 320 KiB > 256 KiB read-ahead window
+    const image = try std.testing.allocator.alloc(u8, total_blocks * block_size);
+    defer std.testing.allocator.free(image);
+    for (image, 0..) |*b, i| b.* = @truncate((i / block_size) ^ (i & 0xFF));
+
+    const file = try tmp.dir.createFile(global.io(), "disc.iso", .{ .read = true });
+    try file.writePositionalAll(global.io(), image, 0);
+
+    var device: Optical = .{ .file = file, .blocks = total_blocks };
+    defer device.deinit();
+
+    // Issue SCSI READ(10) for 160 blocks and read in 4 KiB USB chunks across window boundary.
+    var cbw = [_]u8{0} ** 31;
+    std.mem.writeInt(u32, cbw[0..4], 0x43425355, .little);
+    std.mem.writeInt(u32, cbw[4..8], 42, .little);
+    std.mem.writeInt(u32, cbw[8..12], @intCast(image.len), .little);
+    cbw[12] = 0x80;
+    cbw[14] = 10;
+    cbw[15] = 0x28; // READ(10)
+    std.mem.writeInt(u32, cbw[17..21], 0, .big); // LBA 0
+    std.mem.writeInt(u16, cbw[22..24], total_blocks, .big);
+    _ = try device.transfer(false, &cbw);
+
+    var chunk: [4096]u8 = undefined;
+    var off: usize = 0;
+    while (off < image.len) : (off += chunk.len) {
+        const n = try device.transfer(true, &chunk);
+        try std.testing.expectEqual(chunk.len, n);
+        try std.testing.expectEqualSlices(u8, image[off..][0..n], &chunk);
+    }
+    try std.testing.expect(device.cache != null);
+    try std.testing.expect(device.cache_len > 0);
+
+    var csw: [13]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 13), try device.transfer(true, &csw));
+    try std.testing.expectEqual(@as(u8, 0), csw[12]);
+
+    device.reset();
+    try std.testing.expectEqual(@as(usize, 0), device.cache_len);
+    try std.testing.expectEqual(@as(u64, 0), device.cache_offset);
 }
