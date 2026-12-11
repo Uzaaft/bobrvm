@@ -14,7 +14,10 @@ pub fn receive(self: *Batch, socket: c_int, mac: [6]u8) [][]u8 {
     var count: usize = 0;
     for (0..capacity) |_| {
         const buffer = &self.storage[count];
-        const length = std.c.recv(socket, buffer, buffer.len, std.posix.MSG.DONTWAIT);
+        var length = std.c.recv(socket, buffer, buffer.len, std.posix.MSG.DONTWAIT);
+        if (length < 0 and std.c.errno(@as(c_int, -1)) == .INTR) {
+            length = std.c.recv(socket, buffer, buffer.len, std.posix.MSG.DONTWAIT);
+        }
         if (length < 0) break;
         if (length < 14 or length > protocol.frame_bytes_max or
             !std.mem.eql(u8, buffer[6..12], &mac)) continue;
