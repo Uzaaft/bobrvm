@@ -202,7 +202,9 @@ pub const Decoder = struct {
             self.scratch[0..length]
         else
             overflow_scratch[0..length];
-        for (0..length) |i| dst[i] = self.wordAt(self.pos + i);
+        const byte_len = @as(usize, length) * @sizeOf(u32);
+        const src_bytes = self.bytes[self.pos * @sizeOf(u32) ..][0..byte_len];
+        @memcpy(std.mem.sliceAsBytes(dst), src_bytes);
         self.pos += length;
         return dst;
     }
@@ -528,4 +530,23 @@ test "Decoder aligned payload staging profile" {
 
     try std.testing.expectEqual(@intFromPtr(bytes.ptr), @intFromPtr(payload.ptr));
     try std.testing.expectEqualSlices(u32, &words, payload);
+}
+
+test "Decoder unaligned multi-word payload matches little-endian words" {
+    const word_count: usize = 257;
+    var raw: [word_count * 4 + 3]u8 align(@alignOf(u32)) = undefined;
+    const unaligned = raw[1 .. 1 + word_count * 4];
+    for (0..word_count) |i| {
+        const expected: u32 = @intCast(0xA500_0000 +% i * 17);
+        std.mem.writeInt(u32, unaligned[i * 4 ..][0..4], expected, .little);
+    }
+
+    var dec = Decoder.init(unaligned);
+    try std.testing.expect(dec.aligned_words == null);
+    const out = try dec.payload(@intCast(word_count));
+    try std.testing.expectEqual(word_count, out.len);
+    for (out, 0..) |w, i| {
+        try std.testing.expectEqual(@as(u32, @intCast(0xA500_0000 +% i * 17)), w);
+    }
+    try std.testing.expect(!dec.hasMore());
 }
