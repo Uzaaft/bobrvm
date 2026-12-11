@@ -48,6 +48,7 @@ pub const Rng = struct {
     pub fn init(alloc: Allocator) Error!*Rng {
         // VIRTIO_F_VERSION_1 (bit 32) is required for modern virtio-mmio
         const virtio_version_1: u64 = 1 << 32;
+        const features = virtio_version_1 | ring.Features.RING_COMMON;
         const rng = try alloc.create(Rng);
         errdefer alloc.destroy(rng);
         rng.* = .{
@@ -58,7 +59,7 @@ pub const Rng = struct {
             .guest_memory = null,
         };
 
-        rng.transport.initEmbedded(4, virtio_version_1, &rng.transport_queues);
+        rng.transport.initEmbedded(4, features, &rng.transport_queues);
         rng.transport.setNotifyCallback(mmio.bindNotify(Rng, rng, handleNotify));
 
         assert(rng.transport.device_id == 4);
@@ -103,27 +104,35 @@ pub const Rng = struct {
     /// the guest hwrng core kicks when it wants entropy.
     fn processQueue(self: *Rng) void {
         const qc = self.transport.queues[0];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.last_avail;
         var processed: u32 = 0;
 
-        while (self.last_avail != avail_idx) : (processed += 1) {
-            const head = ring.availEntry(qc, self.last_avail, get_mem) orelse break;
-            const chain = ring.Chain.collect(qc, head, get_mem);
-            var written: u32 = 0;
-            for (chain.slice()) |desc| {
-                if (!desc.isWrite()) continue;
-                const buf = get_mem.get(desc.addr, desc.len) orelse continue;
-                fillEntropy(buf);
-                written += @intCast(buf.len);
+        outer: while (true) {
+            while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                var written: u32 = 0;
+                for (descs[0..count]) |desc| {
+                    if (!desc.isWrite()) continue;
+                    const buf = memory.get(desc.addr, desc.len) orelse continue;
+                    fillEntropy(buf);
+                    written += @intCast(buf.len);
+                }
+                view.pushUsed(head, written);
+                last_avail +%= 1;
             }
-            ring.pushUsed(qc, head, written, get_mem);
-            self.last_avail +%= 1;
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
-        if (processed > 0) {
+        self.last_avail = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
@@ -197,4 +206,49 @@ test "Rng fills posted buffers with entropy" {
     }
     try testing.expect(nonzero);
     try testing.expect(rng.transport.interrupt_status.used_buffer);
+}
+
+test "Rng EVENT_IDX full-ring drain updates avail_event and malformed availHead terminates" {
+    const Ctx = struct {
+        var mem: [4096]u8 = undefined;
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr + len > mem.len) return null;
+            return mem[@intCast(addr)..][0..len];
+        }
+    };
+    @memset(&Ctx.mem, 0);
+
+    const rng = try Rng.init(testing.allocator);
+    defer rng.deinit();
+    rng.setGuestMemory(Ctx.get);
+    rng.transport.driver_features = (1 << 32) | ring.Features.EVENT_IDX;
+    rng.transport.queues[0] = .{
+        .num = 4,
+        .ready = true,
+        .desc_addr = 0x100,
+        .driver_addr = 0x200,
+        .device_addr = 0x300,
+    };
+    rng.write(@intFromEnum(mmio.Reg.status), 0x0C);
+
+    // Post a full ring of 4 descriptors.
+    for (0..4) |i| {
+        const desc = Ctx.mem[0x100 + i * 16 ..][0..16];
+        std.mem.writeInt(u64, desc[0..8], 0x400 + i * 16, .little);
+        std.mem.writeInt(u32, desc[8..12], 16, .little);
+        std.mem.writeInt(u16, desc[12..14], ring.Desc.F_WRITE, .little);
+        std.mem.writeInt(u16, Ctx.mem[0x204 + i * 2 ..][0..2], @intCast(i), .little);
+    }
+    std.mem.writeInt(u16, Ctx.mem[0x202..0x204], 4, .little);
+    rng.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+
+    // used_ring.avail_event (0x300 + 4 + 4*8 = 0x324) must equal 4.
+    try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, Ctx.mem[0x302..0x304], .little));
+    try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, Ctx.mem[0x324..0x326], .little));
+
+    // Malformed avail entry (head = 0xFFFF >= qc.num) must exit immediately without hang.
+    std.mem.writeInt(u16, Ctx.mem[0x204..0x206], 0xFFFF, .little);
+    std.mem.writeInt(u16, Ctx.mem[0x202..0x204], 5, .little);
+    rng.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    try testing.expectEqual(@as(u16, 4), rng.last_avail);
 }

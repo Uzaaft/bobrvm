@@ -19,6 +19,21 @@ const assert = @import("../quirks.zig").inlineAssert;
 const global = @import("../global.zig");
 const GuestMemory = @import("../guest_memory.zig").GuestMemory;
 const mmio = @import("mmio.zig");
+const ring = @import("ring.zig");
+
+extern "c" fn preadv(
+    fd: std.c.fd_t,
+    iov: [*]const std.posix.iovec,
+    iovcnt: c_int,
+    offset: std.c.off_t,
+) isize;
+
+extern "c" fn pwritev(
+    fd: std.c.fd_t,
+    iov: [*]const std.posix.iovec_const,
+    iovcnt: c_int,
+    offset: std.c.off_t,
+) isize;
 
 /// Block feature bits.
 pub const Features = struct {
@@ -146,6 +161,179 @@ const log = std.log.scoped(.virtio_blk);
 /// Set by BOBRVM_TRACE_BLK=1 (0 = unchecked, 1 = on, 2 = off).
 var trace_reads = std.atomic.Value(u8).init(0);
 
+/// Maximum concurrent workers in the block I/O pool.
+const WORKER_COUNT: usize = 4;
+/// Maximum requests prepared per parallel batch.
+const MAX_BATCH_OPS: usize = 64;
+/// Total coalesced iovecs reserved across a parallel batch.
+const MAX_BATCH_IOVS: usize = 1024;
+
+const OpKind = enum(u8) {
+    read,
+    write,
+    flush,
+    inline_done,
+};
+
+const PreparedOp = struct {
+    head: u16,
+    kind: OpKind,
+    offset: u64 = 0,
+    total_bytes: u32 = 0,
+    iov_start: u16 = 0,
+    iov_count: u16 = 0,
+    status_ptr: ?*u8 = null,
+    result_status: Status = .ok,
+    result_written: u32 = 0,
+};
+
+/// Pre-spawned worker pool that executes parallel `preadv`/`pwritev` epochs
+/// separated by `FLUSH` barriers, keeping single-request latency inline while
+/// saturating host NVMe concurrency on multi-request batches.
+const WorkerPool = struct {
+    alloc: Allocator,
+    mutex: std.Io.Mutex = .init,
+    work_cond: std.Io.Condition = .init,
+    done_cond: std.Io.Condition = .init,
+    threads: [WORKER_COUNT]?std.Thread = @splat(null),
+    started_count: usize = 0,
+    stopping: bool = false,
+
+    // Active parallel epoch state (protected by mutex + atomic work index).
+    generation: u64 = 0,
+    fd: std.c.fd_t = -1,
+    epoch_ops: []PreparedOp = &.{},
+    epoch_active: bool = false,
+    next_index: std.atomic.Value(usize) = .init(0),
+    remaining: usize = 0,
+    active_workers: usize = 0,
+
+    // Preallocated batch staging storage.
+    ops: [MAX_BATCH_OPS]PreparedOp = undefined,
+    iovs: [MAX_BATCH_IOVS]std.posix.iovec = undefined,
+
+    fn create(alloc: Allocator) Allocator.Error!*WorkerPool {
+        const pool = try alloc.create(WorkerPool);
+        errdefer alloc.destroy(pool);
+        pool.* = .{ .alloc = alloc };
+        for (&pool.threads) |*slot| {
+            slot.* = std.Thread.spawn(.{}, workerMain, .{pool}) catch break;
+            pool.started_count += 1;
+        }
+        return pool;
+    }
+
+    fn destroy(self: *WorkerPool) void {
+        self.mutex.lockUncancelable(global.io());
+        self.stopping = true;
+        self.work_cond.broadcast(global.io());
+        self.mutex.unlock(global.io());
+        for (&self.threads) |*slot| {
+            if (slot.*) |thread| {
+                thread.join();
+                slot.* = null;
+            }
+        }
+        self.alloc.destroy(self);
+    }
+
+    /// Execute `ops` (all `.read`/`.write`) concurrently across workers + caller,
+    /// returning only once every op in the epoch has completed.
+    fn runEpoch(self: *WorkerPool, fd: std.c.fd_t, ops: []PreparedOp) void {
+        assert(ops.len > 0);
+        if (self.started_count == 0 or ops.len == 1) {
+            for (ops) |*op| self.executeOp(fd, op);
+            return;
+        }
+
+        self.mutex.lockUncancelable(global.io());
+        self.fd = fd;
+        self.epoch_ops = ops;
+        self.next_index.store(0, .release);
+        self.remaining = ops.len;
+        self.epoch_active = true;
+        self.generation +%= 1;
+        self.work_cond.broadcast(global.io());
+        self.mutex.unlock(global.io());
+
+        // Caller also pulls ops so there is zero idle wait overhead.
+        self.helpRun(fd, ops);
+
+        self.mutex.lockUncancelable(global.io());
+        while (self.remaining > 0 or self.active_workers > 0) {
+            self.done_cond.waitUncancelable(global.io(), &self.mutex);
+        }
+        self.epoch_ops = &.{};
+        self.epoch_active = false;
+        self.mutex.unlock(global.io());
+    }
+
+    fn helpRun(self: *WorkerPool, fd: std.c.fd_t, ops: []PreparedOp) void {
+        var local_done: usize = 0;
+        while (true) {
+            const idx = self.next_index.fetchAdd(1, .acq_rel);
+            if (idx >= ops.len) break;
+            self.executeOp(fd, &ops[idx]);
+            local_done += 1;
+        }
+        if (local_done > 0) {
+            self.mutex.lockUncancelable(global.io());
+            self.remaining -= local_done;
+            if (self.remaining == 0 and self.active_workers == 0) {
+                self.done_cond.broadcast(global.io());
+            }
+            self.mutex.unlock(global.io());
+        }
+    }
+
+    fn workerMain(self: *WorkerPool) void {
+        var seen_gen: u64 = 0;
+        while (true) {
+            self.mutex.lockUncancelable(global.io());
+            while (!self.stopping and self.generation == seen_gen) {
+                self.work_cond.waitUncancelable(global.io(), &self.mutex);
+            }
+            if (self.stopping) {
+                self.mutex.unlock(global.io());
+                return;
+            }
+            seen_gen = self.generation;
+            if (!self.epoch_active or self.epoch_ops.len == 0) {
+                self.mutex.unlock(global.io());
+                continue;
+            }
+            const fd = self.fd;
+            const ops = self.epoch_ops;
+            self.active_workers += 1;
+            self.mutex.unlock(global.io());
+
+            self.helpRun(fd, ops);
+
+            self.mutex.lockUncancelable(global.io());
+            self.active_workers -= 1;
+            if (self.remaining == 0 and self.active_workers == 0) {
+                self.done_cond.broadcast(global.io());
+            }
+            self.mutex.unlock(global.io());
+        }
+    }
+
+    fn executeOp(self: *WorkerPool, fd: std.c.fd_t, op: *PreparedOp) void {
+        const iovs = self.iovs[op.iov_start..][0..op.iov_count];
+        switch (op.kind) {
+            .read => {
+                op.result_status = Block.preadvAll(fd, iovs, op.offset, op.total_bytes);
+                op.result_written = if (op.result_status == .ok) op.total_bytes + 1 else 1;
+            },
+            .write => {
+                op.result_status = Block.pwritevAll(fd, iovs, op.offset, op.total_bytes);
+                op.result_written = 1;
+            },
+            .flush, .inline_done => {},
+        }
+    }
+};
+
 pub const Block = struct {
     alloc: Allocator,
     transport: mmio.Transport,
@@ -160,6 +348,9 @@ pub const Block = struct {
     capacity_bytes: u64,
     read_only: bool,
 
+    /// Lazily spawned parallel I/O worker pool for multi-request batches.
+    worker_pool: ?*WorkerPool = null,
+
     /// Guest memory accessor.
     guest_memory: ?GuestMemory,
 
@@ -168,8 +359,9 @@ pub const Block = struct {
     interrupt_userdata: ?*anyopaque,
 
     pub const Error = Allocator.Error || std.Io.File.OpenError;
-    pub const QUEUE_SIZE: u16 = 256;
+    pub const QUEUE_SIZE: u16 = 512;
     pub const SECTOR_SIZE: u64 = 512;
+    pub const DEFAULT_SIZE_MAX: u32 = 4 * 1024 * 1024;
 
     pub fn init(alloc: Allocator) Error!*Block {
         if (trace_reads.load(.acquire) == 0) {
@@ -178,7 +370,8 @@ pub const Block = struct {
         // VIRTIO_F_VERSION_1 (bit 32) is required for modern virtio-mmio
         const virtio_version_1: u64 = 1 << 32;
         const features = Features.SIZE_MAX | Features.SEG_MAX | Features.BLK_SIZE |
-            Features.FLUSH | Features.DISCARD | Features.WRITE_ZEROES | virtio_version_1;
+            Features.FLUSH | Features.DISCARD | Features.WRITE_ZEROES |
+            ring.Features.RING_COMMON | virtio_version_1;
         const blk = try alloc.create(Block);
         errdefer alloc.destroy(blk);
         blk.* = .{
@@ -186,7 +379,7 @@ pub const Block = struct {
             .transport = undefined,
             .transport_queues = undefined,
             .config = .{
-                .size_max = 4096,
+                .size_max = DEFAULT_SIZE_MAX,
                 .seg_max = 128,
                 .blk_size = 512,
                 // Discard/write-zeroes limits: 2 GiB per request, one
@@ -203,6 +396,7 @@ pub const Block = struct {
             .file = null,
             .capacity_bytes = 0,
             .read_only = false,
+            .worker_pool = null,
             .guest_memory = null,
             .interrupt_callback = null,
             .interrupt_userdata = null,
@@ -210,6 +404,7 @@ pub const Block = struct {
 
         // Set up notification callback
         blk.transport.initEmbedded(2, features, &blk.transport_queues);
+        blk.transport.queue_num_max = QUEUE_SIZE;
         blk.transport.setNotifyCallback(mmio.bindNotify(Block, blk, handleNotify));
 
         // Post-condition
@@ -219,8 +414,25 @@ pub const Block = struct {
     }
 
     pub fn deinit(self: *Block) void {
+        self.drain();
+        if (self.worker_pool) |pool| {
+            pool.destroy();
+            self.worker_pool = null;
+        }
         if (self.file) |f| f.close(global.io());
         self.alloc.destroy(self);
+    }
+
+    /// Ensure all in-flight worker pool I/O has completed (safe before reset,
+    /// snapshot save, or detach).
+    pub fn drain(self: *Block) void {
+        if (self.worker_pool) |pool| {
+            pool.mutex.lockUncancelable(global.io());
+            while (pool.remaining > 0 or pool.active_workers > 0) {
+                pool.done_cond.waitUncancelable(global.io(), &pool.mutex);
+            }
+            pool.mutex.unlock(global.io());
+        }
     }
 
     /// Attach a disk image file.
@@ -236,7 +448,8 @@ pub const Block = struct {
         const stat = try file.stat(global.io());
         const size = stat.size;
 
-        // Close any existing file
+        // Drain any in-flight worker pool I/O before closing the old backing file.
+        self.drain();
         if (self.file) |f| f.close(global.io());
 
         self.file = file;
@@ -264,6 +477,7 @@ pub const Block = struct {
 
     /// Reset transport and relinquish the previous driver's request ring.
     pub fn reset(self: *Block) void {
+        self.drain();
         self.transport.reset();
         self.request_last_avail = 0;
     }
@@ -318,104 +532,331 @@ pub const Block = struct {
         self.processRequestQueue();
     }
 
-    /// A descriptor read out of guest memory.
-    const GuestDesc = struct {
-        addr: u64,
-        len: u32,
-        flags: u16,
-        next: u16,
-
-        const F_NEXT: u16 = 1;
-        const F_WRITE: u16 = 2;
-    };
+    /// A descriptor read out of guest memory (alias for `ring.Desc`).
+    const GuestDesc = ring.Desc;
 
     /// Longest descriptor chain we accept: header + seg_max data + status.
     const MAX_CHAIN: usize = 130;
 
-    fn readDesc(
-        qc: mmio.QueueConfig,
-        idx: u16,
-        memory: GuestMemory,
-    ) ?GuestDesc {
-        if (idx >= qc.num) return null;
-        const relative = std.math.mul(u64, idx, 16) catch return null;
-        const address = std.math.add(u64, qc.desc_addr, relative) catch return null;
-        const mem = memory.get(address, 16) orelse return null;
-        return .{
-            .addr = std.mem.readInt(u64, mem[0..8], .little),
-            .len = std.mem.readInt(u32, mem[8..12], .little),
-            .flags = std.mem.readInt(u16, mem[12..14], .little),
-            .next = std.mem.readInt(u16, mem[14..16], .little),
-        };
+    fn ensureWorkerPool(self: *Block) ?*WorkerPool {
+        if (self.worker_pool) |pool| return pool;
+        self.worker_pool = WorkerPool.create(self.alloc) catch return null;
+        return self.worker_pool;
     }
 
     fn processRequestQueue(self: *Block) void {
         const qc = self.transport.queues[0];
         if (!qc.ready or qc.num == 0 or qc.num > QUEUE_SIZE) return;
         const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_ring = memory.get(qc.driver_addr, 6) orelse return;
-        const avail_idx = std.mem.readInt(u16, avail_ring[2..4], .little);
-
-        var last_avail_idx = self.request_last_avail;
+        var last_avail = self.request_last_avail;
         var processed: u32 = 0;
 
-        while (last_avail_idx != avail_idx and processed < qc.num) : (processed += 1) {
-            const ring_idx = last_avail_idx % qc.num;
-            const ring_offset = std.math.mul(u64, ring_idx, 2) catch break;
-            const ring_base = std.math.add(u64, qc.driver_addr, 4) catch break;
-            const ring_address = std.math.add(u64, ring_base, ring_offset) catch break;
-            const ring_entry = memory.get(ring_address, 2) orelse break;
-            const desc_idx = std.mem.readInt(u16, ring_entry[0..2], .little);
+        outer: while (true) {
+            const avail_pending = view.boundedPending(last_avail);
+            const budget: u32 = @min(@as(u32, avail_pending), @as(u32, qc.num) - processed);
+            if (budget == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail);
+                if (processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail) break;
+                continue;
+            }
 
-            const written = self.processRequestGuest(qc, desc_idx, memory);
+            if (budget == 1 or self.file == null) {
+                // Single-request fast path: inline execution avoids thread wakeups.
+                var descs: [MAX_CHAIN]GuestDesc = undefined;
+                var i: u32 = 0;
+                while (i < budget) : (i += 1) {
+                    const head = view.availHead(last_avail) orelse break :outer;
+                    const count = view.collectChain(head, &descs);
+                    const written = self.processRequestDescs(descs[0..count], memory);
+                    view.pushUsed(head, written);
+                    last_avail +%= 1;
+                    processed += 1;
+                }
+            } else {
+                const handled = self.processBatch(&view, &last_avail, budget, memory);
+                processed += handled;
+                if (handled == 0) break :outer;
+            }
 
-            const used_ring = memory.get(qc.device_addr, 6) orelse break;
-            var used_idx = std.mem.readInt(u16, used_ring[2..4], .little);
-            const used_ring_idx = used_idx % qc.num;
-            const used_offset = std.math.mul(u64, used_ring_idx, 8) catch break;
-            const used_base = std.math.add(u64, qc.device_addr, 4) catch break;
-            const used_address = std.math.add(u64, used_base, used_offset) catch break;
-            const used_entry = memory.get(used_address, 8) orelse break;
-            std.mem.writeInt(u32, used_entry[0..4], desc_idx, .little);
-            std.mem.writeInt(u32, used_entry[4..8], written, .little);
-            used_idx +%= 1;
-            std.mem.writeInt(u16, @ptrCast(used_ring[2..4]), used_idx, .little);
-
-            last_avail_idx +%= 1;
+            if (processed >= qc.num) {
+                if (view.event_idx) view.setAvailEvent(last_avail);
+                break;
+            }
+            if (last_avail == view.avail_idx) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail);
+                if (view.refreshAvailIdx() == last_avail) break;
+            }
         }
 
-        self.request_last_avail = last_avail_idx;
-        if (processed > 0) {
+        self.request_last_avail = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
 
-    /// Execute one request chain. Returns the number of bytes written to
-    /// device-writable buffers (data for reads, plus the status byte).
-    fn processRequestGuest(
+    fn opsConflict(a: PreparedOp, b: PreparedOp) bool {
+        if (a.kind != .write and b.kind != .write) return false;
+        if (a.total_bytes == 0 or b.total_bytes == 0) return false;
+        const a_end = a.offset + a.total_bytes;
+        const b_end = b.offset + b.total_bytes;
+        return a.offset < b_end and b.offset < a_end;
+    }
+
+    /// Prepare up to `MAX_BATCH_OPS` requests, execute read/write epochs in
+    /// parallel across the worker pool while honoring `FLUSH`/control barriers
+    /// and overlapping-write ordering, and push all completions into `view`.
+    fn processBatch(
         self: *Block,
-        qc: mmio.QueueConfig,
-        head: u16,
+        view: *ring.QueueView,
+        last_avail: *u16,
+        budget: u32,
         memory: GuestMemory,
     ) u32 {
-        // Collect the descriptor chain.
+        const pool = self.ensureWorkerPool() orelse {
+            var descs: [MAX_CHAIN]GuestDesc = undefined;
+            var done: u32 = 0;
+            while (done < budget) : (done += 1) {
+                const head = view.availHead(last_avail.*) orelse break;
+                const count = view.collectChain(head, &descs);
+                const written = self.processRequestDescs(descs[0..count], memory);
+                view.pushUsed(head, written);
+                last_avail.* +%= 1;
+            }
+            return done;
+        };
+
+        const batch_limit: usize = @min(@as(usize, budget), MAX_BATCH_OPS);
         var descs: [MAX_CHAIN]GuestDesc = undefined;
-        var count: usize = 0;
-        var idx = head;
-        while (count < MAX_CHAIN) {
-            const desc = readDesc(qc, idx, memory) orelse break;
-            descs[count] = desc;
-            count += 1;
-            if ((desc.flags & GuestDesc.F_NEXT) == 0) break;
-            idx = desc.next;
+        var op_count: usize = 0;
+        var iov_cursor: usize = 0;
+
+        while (op_count < batch_limit) {
+            const head = view.availHead(last_avail.*) orelse break;
+            const count = view.collectChain(head, &descs);
+            const prepared = self.prepareOp(
+                head,
+                descs[0..count],
+                memory,
+                pool,
+                &iov_cursor,
+                op_count > 0,
+            ) orelse {
+                // IOV staging full or barrier op: execute what we have collected so far.
+                if (op_count > 0) break;
+                const written = self.processRequestDescs(descs[0..count], memory);
+                view.pushUsed(head, written);
+                last_avail.* +%= 1;
+                return 1;
+            };
+            pool.ops[op_count] = prepared;
+            op_count += 1;
+            last_avail.* +%= 1;
         }
 
-        // Minimum viable request: header + status.
-        if (count < 2) return 0;
+        if (op_count == 0) return 0;
+
+        const file = self.file.?;
+        const ops = pool.ops[0..op_count];
+        var start: usize = 0;
+        while (start < ops.len) {
+            // Skip already-completed inline ops.
+            while (start < ops.len and ops[start].kind == .inline_done) : (start += 1) {}
+            if (start >= ops.len) break;
+
+            if (ops[start].kind == .flush) {
+                file.sync(global.io()) catch {
+                    ops[start].result_status = .io_err;
+                };
+                ops[start].result_written = 1;
+                start += 1;
+                continue;
+            }
+
+            // Collect maximal contiguous run of non-conflicting read/write ops.
+            var end = start + 1;
+            while (end < ops.len and (ops[end].kind == .read or ops[end].kind == .write)) : (end += 1) {
+                var conflict = false;
+                for (ops[start..end]) |prev| {
+                    if (opsConflict(prev, ops[end])) {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if (conflict) break;
+            }
+            pool.runEpoch(file.handle, ops[start..end]);
+            start = end;
+        }
+
+        for (ops) |op| {
+            if (op.status_ptr) |ptr| ptr.* = @intFromEnum(op.result_status);
+            view.pushUsed(op.head, op.result_written);
+        }
+        return @intCast(op_count);
+    }
+
+    fn prepareOp(
+        self: *Block,
+        head: u16,
+        descs: []const GuestDesc,
+        memory: GuestMemory,
+        pool: *WorkerPool,
+        iov_cursor: *usize,
+        has_prior_ops: bool,
+    ) ?PreparedOp {
+        if (descs.len < 2) {
+            return .{ .head = head, .kind = .inline_done, .result_written = 0 };
+        }
         const header_desc = descs[0];
-        const status_desc = descs[count - 1];
-        if (status_desc.len < 1 or (status_desc.flags & GuestDesc.F_WRITE) == 0) return 0;
+        const status_desc = descs[descs.len - 1];
+        if (status_desc.len < 1 or !status_desc.isWrite()) {
+            return .{ .head = head, .kind = .inline_done, .result_written = 0 };
+        }
+        const status_ptr: ?*u8 = if (memory.get(status_desc.addr, 1)) |m| &m[0] else null;
+        if (header_desc.len < @sizeOf(RequestHeader)) {
+            return .{
+                .head = head,
+                .kind = .inline_done,
+                .status_ptr = status_ptr,
+                .result_status = .io_err,
+                .result_written = 1,
+            };
+        }
+        const hdr_mem = memory.get(header_desc.addr, @sizeOf(RequestHeader)) orelse {
+            return .{
+                .head = head,
+                .kind = .inline_done,
+                .status_ptr = status_ptr,
+                .result_status = .io_err,
+                .result_written = 1,
+            };
+        };
+        const header = std.mem.bytesToValue(RequestHeader, hdr_mem[0..@sizeOf(RequestHeader)]);
+        const data = descs[1 .. descs.len - 1];
+        const req_type: RequestType = @enumFromInt(header.type);
+
+        switch (req_type) {
+            .in, .out => {
+                const is_write = req_type == .out;
+                if (is_write and self.read_only) {
+                    return .{
+                        .head = head,
+                        .kind = .inline_done,
+                        .status_ptr = status_ptr,
+                        .result_status = .io_err,
+                        .result_written = 1,
+                    };
+                }
+                const room = pool.iovs.len - iov_cursor.*;
+                if (room < data.len and data.len > 0) return null;
+
+                const built = self.collectCoalescedIovecs(
+                    data,
+                    !is_write,
+                    memory,
+                    pool.iovs[iov_cursor.*..],
+                ) orelse {
+                    return .{
+                        .head = head,
+                        .kind = .inline_done,
+                        .status_ptr = status_ptr,
+                        .result_status = .io_err,
+                        .result_written = 1,
+                    };
+                };
+                const offset = std.math.mul(u64, header.sector, SECTOR_SIZE) catch {
+                    return .{
+                        .head = head,
+                        .kind = .inline_done,
+                        .status_ptr = status_ptr,
+                        .result_status = .io_err,
+                        .result_written = 1,
+                    };
+                };
+                const end = std.math.add(u64, offset, built.total) catch {
+                    return .{
+                        .head = head,
+                        .kind = .inline_done,
+                        .status_ptr = status_ptr,
+                        .result_status = .io_err,
+                        .result_written = 1,
+                    };
+                };
+                if (end > self.capacity_bytes) {
+                    return .{
+                        .head = head,
+                        .kind = .inline_done,
+                        .status_ptr = status_ptr,
+                        .result_status = .io_err,
+                        .result_written = 1,
+                    };
+                }
+                const start_idx: u16 = @intCast(iov_cursor.*);
+                iov_cursor.* += built.count;
+                if (!is_write and trace_reads.load(.acquire) == 1) {
+                    log.debug("blk read cap={} sector={} bytes={}", .{
+                        self.capacity_bytes,
+                        header.sector,
+                        built.total,
+                    });
+                }
+                return .{
+                    .head = head,
+                    .kind = if (is_write) .write else .read,
+                    .offset = offset,
+                    .total_bytes = @intCast(built.total),
+                    .iov_start = start_idx,
+                    .iov_count = @intCast(built.count),
+                    .status_ptr = status_ptr,
+                    .result_status = .ok,
+                    .result_written = 1,
+                };
+            },
+            .flush => return .{
+                .head = head,
+                .kind = .flush,
+                .status_ptr = status_ptr,
+                .result_status = .ok,
+                .result_written = 1,
+            },
+            else => {
+                // Control/discard ops execute inline; any preceding batch has
+                // not run yet, so break the batch if needed — for simplicity,
+                // run `get_id` inline immediately and treat mutating discard/
+                // write_zeroes as a barrier by signaling caller to flush first.
+                if (req_type == .discard or req_type == .write_zeroes) {
+                    if (has_prior_ops) return null;
+                }
+                var data_written: u32 = 0;
+                const status = self.executeRequest(header, data, memory, &data_written);
+                return .{
+                    .head = head,
+                    .kind = .inline_done,
+                    .status_ptr = status_ptr,
+                    .result_status = status,
+                    .result_written = data_written + 1,
+                };
+            },
+        }
+    }
+
+    /// Execute one already-collected request chain. Returns the number of bytes
+    /// written to device-writable buffers (data for reads, plus the status byte).
+    fn processRequestDescs(
+        self: *Block,
+        descs: []const GuestDesc,
+        memory: GuestMemory,
+    ) u32 {
+        // Minimum viable request: header + status.
+        if (descs.len < 2) return 0;
+        const header_desc = descs[0];
+        const status_desc = descs[descs.len - 1];
+        if (status_desc.len < 1 or !status_desc.isWrite()) return 0;
 
         var status: Status = .ok;
         var data_written: u32 = 0;
@@ -424,7 +865,7 @@ pub const Block = struct {
             status = .io_err;
         } else if (memory.get(header_desc.addr, @sizeOf(RequestHeader))) |hdr_mem| {
             const header = std.mem.bytesToValue(RequestHeader, hdr_mem[0..@sizeOf(RequestHeader)]);
-            const data = descs[1 .. count - 1];
+            const data = descs[1 .. descs.len - 1];
             status = self.executeRequest(header, data, memory, &data_written);
         } else {
             status = .io_err;
@@ -493,6 +934,109 @@ pub const Block = struct {
         }
     }
 
+    const CoalescedIovecs = struct {
+        count: usize,
+        total: usize,
+    };
+
+    /// Validate data descriptors, resolve guest pointers, and coalesce
+    /// host-contiguous slices so `preadv`/`pwritev` uses the minimum number of
+    /// iovecs (often 1) in a single syscall.
+    fn collectCoalescedIovecs(
+        self: *const Block,
+        data: []const GuestDesc,
+        want_writable: bool,
+        memory: GuestMemory,
+        out: []std.posix.iovec,
+    ) ?CoalescedIovecs {
+        const enforce_size_max = (self.transport.driver_features & Features.SIZE_MAX) != 0;
+        var count: usize = 0;
+        var total: usize = 0;
+        for (data) |desc| {
+            if (desc.isWrite() != want_writable) continue;
+            if (enforce_size_max and desc.len > self.config.size_max) return null;
+            const buf = memory.get(desc.addr, desc.len) orelse return null;
+            total = std.math.add(usize, total, buf.len) catch return null;
+            if (total > std.math.maxInt(u32) - 1) return null;
+            if (buf.len == 0) continue;
+
+            if (count > 0) {
+                const prev = &out[count - 1];
+                if (@intFromPtr(prev.base) + prev.len == @intFromPtr(buf.ptr)) {
+                    prev.len += buf.len;
+                    continue;
+                }
+            }
+            if (count >= out.len) return null;
+            out[count] = .{ .base = buf.ptr, .len = buf.len };
+            count += 1;
+        }
+        return .{ .count = count, .total = total };
+    }
+
+    fn advanceIovecs(iovs: []std.posix.iovec, consumed: usize) []std.posix.iovec {
+        var active = iovs;
+        var remaining = consumed;
+        while (active.len > 0 and remaining >= active[0].len) {
+            remaining -= active[0].len;
+            active = active[1..];
+        }
+        if (active.len > 0 and remaining > 0) {
+            active[0].base += remaining;
+            active[0].len -= remaining;
+        }
+        return active;
+    }
+
+    /// Direct POSIX `preadv` loop handling up to `IOV_MAX` segments in a single
+    /// syscall (avoiding Zig's `std.Io.Threaded` `max_iovecs_len = 8` cap).
+    fn preadvAll(fd: std.c.fd_t, iovs: []std.posix.iovec, offset: u64, total: usize) Status {
+        if (total == 0) return .ok;
+        var active = iovs;
+        var completed: usize = 0;
+        while (completed < total and active.len > 0) {
+            const off: std.c.off_t = std.math.cast(std.c.off_t, offset + completed) orelse
+                return .io_err;
+            const rc = preadv(fd, active.ptr, @intCast(active.len), off);
+            if (rc < 0) {
+                if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+                return .io_err;
+            }
+            if (rc == 0) {
+                // Past physical EOF on a sparse disk: virtio-blk reads zeros.
+                for (active) |v| @memset(v.base[0..v.len], 0);
+                break;
+            }
+            const n: usize = @intCast(rc);
+            active = advanceIovecs(active, n);
+            completed += n;
+        }
+        return .ok;
+    }
+
+    /// Direct POSIX `pwritev` loop handling up to `IOV_MAX` segments in a single
+    /// syscall.
+    fn pwritevAll(fd: std.c.fd_t, iovs: []std.posix.iovec, offset: u64, total: usize) Status {
+        if (total == 0) return .ok;
+        var active = iovs;
+        var completed: usize = 0;
+        while (completed < total and active.len > 0) {
+            const off: std.c.off_t = std.math.cast(std.c.off_t, offset + completed) orelse
+                return .io_err;
+            const const_ptr: [*]const std.posix.iovec_const = @ptrCast(active.ptr);
+            const rc = pwritev(fd, const_ptr, @intCast(active.len), off);
+            if (rc < 0) {
+                if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+                return .io_err;
+            }
+            if (rc == 0) return .io_err;
+            const n: usize = @intCast(rc);
+            active = advanceIovecs(active, n);
+            completed += n;
+        }
+        return .ok;
+    }
+
     fn executeRead(
         self: *Block,
         sector: u64,
@@ -503,40 +1047,21 @@ pub const Block = struct {
         assert(data.len <= MAX_CHAIN - 2);
         assert(data_written.* == 0);
         const file = self.file orelse return .io_err;
-        var buffers: [MAX_CHAIN][]u8 = undefined;
-        var count: usize = 0;
-        var total: usize = 0;
-        for (data) |desc| {
-            if ((desc.flags & GuestDesc.F_WRITE) == 0) continue;
-            if (self.transport.driver_features & Features.SIZE_MAX != 0 and
-                desc.len > self.config.size_max) return .io_err;
-            buffers[count] = memory.get(desc.addr, desc.len) orelse return .io_err;
-            total = std.math.add(usize, total, buffers[count].len) catch return .io_err;
-            count += 1;
-        }
+        var iovs: [MAX_CHAIN]std.posix.iovec = undefined;
+        const built = self.collectCoalescedIovecs(data, true, memory, &iovs) orelse return .io_err;
         const offset = std.math.mul(u64, sector, SECTOR_SIZE) catch return .io_err;
-        const end = std.math.add(u64, offset, total) catch return .io_err;
+        const end = std.math.add(u64, offset, built.total) catch return .io_err;
         if (end > self.capacity_bytes) return .io_err;
         if (trace_reads.load(.acquire) == 1) {
-            log.debug("blk read cap={} sector={} bytes={}", .{ self.capacity_bytes, sector, total });
+            log.debug("blk read cap={} sector={} bytes={}", .{
+                self.capacity_bytes,
+                sector,
+                built.total,
+            });
         }
-
-        var active = buffers[0..count];
-        var completed: usize = 0;
-        while (completed < total) {
-            const n = file.readPositional(
-                global.io(),
-                active,
-                offset + completed,
-            ) catch return .io_err;
-            if (n == 0) {
-                for (active) |buffer| @memset(buffer, 0);
-                break;
-            }
-            active = advanceBuffers(active, n);
-            completed += n;
-        }
-        data_written.* = @intCast(total);
+        const status = preadvAll(file.handle, iovs[0..built.count], offset, built.total);
+        if (status != .ok) return status;
+        data_written.* = @intCast(built.total);
         return .ok;
     }
 
@@ -550,34 +1075,12 @@ pub const Block = struct {
         assert(SECTOR_SIZE > 0);
         if (self.read_only) return .io_err;
         const file = self.file orelse return .io_err;
-        var buffers: [MAX_CHAIN][]const u8 = undefined;
-        var count: usize = 0;
-        var total: usize = 0;
-        for (data) |desc| {
-            if ((desc.flags & GuestDesc.F_WRITE) != 0) continue;
-            if (self.transport.driver_features & Features.SIZE_MAX != 0 and
-                desc.len > self.config.size_max) return .io_err;
-            buffers[count] = memory.get(desc.addr, desc.len) orelse return .io_err;
-            total = std.math.add(usize, total, buffers[count].len) catch return .io_err;
-            count += 1;
-        }
+        var iovs: [MAX_CHAIN]std.posix.iovec = undefined;
+        const built = self.collectCoalescedIovecs(data, false, memory, &iovs) orelse return .io_err;
         const offset = std.math.mul(u64, sector, SECTOR_SIZE) catch return .io_err;
-        const end = std.math.add(u64, offset, total) catch return .io_err;
+        const end = std.math.add(u64, offset, built.total) catch return .io_err;
         if (end > self.capacity_bytes) return .io_err;
-
-        var active = buffers[0..count];
-        var completed: usize = 0;
-        while (completed < total) {
-            const n = file.writePositional(
-                global.io(),
-                active,
-                offset + completed,
-            ) catch return .io_err;
-            if (n == 0) return .io_err;
-            active = advanceBuffersConst(active, n);
-            completed += n;
-        }
-        return .ok;
+        return pwritevAll(file.handle, iovs[0..built.count], offset, built.total);
     }
 
     fn advanceBuffers(buffers: [][]u8, consumed: usize) [][]u8 {
@@ -958,6 +1461,7 @@ test "size_max applies only when negotiated" {
     try std.testing.expectEqual(@as(u32, 8192), written);
     try std.testing.expectEqualSlices(u8, &disk, &Ctx.mem);
 
+    blk.config.size_max = 4096;
     blk.transport.driver_features |= Features.SIZE_MAX;
     written = 0;
     try std.testing.expectEqual(
@@ -1030,4 +1534,260 @@ test "vectored block short I/O advancement crosses buffers" {
     try std.testing.expectEqual(@as(usize, 1), active.len);
     try std.testing.expectEqual(@as(usize, 3), active[0].len);
     try std.testing.expectEqual(second[3..].ptr, active[0].ptr);
+}
+
+test "block coalesces contiguous descriptors and handles >8 iovecs via direct preadv/pwritev" {
+    const io = global.io();
+    const path = ".zig-cache/blk-coalesce-test.raw";
+    var disk: [64 * 1024]u8 = undefined;
+    for (&disk, 0..) |*b, i| b.* = @truncate(i * 17 + 3);
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        try file.writePositionalAll(io, &disk, 0);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const blk = try Block.init(std.testing.allocator);
+    defer blk.deinit();
+    try blk.attachDisk(path, false);
+    try std.testing.expect(blk.config.size_max >= 1024 * 1024);
+    try std.testing.expectEqual(@as(u16, 512), Block.QUEUE_SIZE);
+    try std.testing.expect(blk.transport.device_features & ring.Features.INDIRECT_DESC != 0);
+    try std.testing.expect(blk.transport.device_features & ring.Features.EVENT_IDX != 0);
+
+    const Ctx = struct {
+        var mem: [64 * 1024]u8 = @splat(0);
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr < 0x1000) return null;
+            const off = addr - 0x1000;
+            if (off + len > mem.len) return null;
+            return mem[off..][0..len];
+        }
+    };
+    const memory = GuestMemory.bindGlobal(Ctx.get);
+
+    // 16 contiguous 4 KiB descriptors should coalesce into 1 iovec.
+    var contig: [16]Block.GuestDesc = undefined;
+    for (&contig, 0..) |*d, i| {
+        d.* = .{
+            .addr = 0x1000 + @as(u64, i) * 4096,
+            .len = 4096,
+            .flags = Block.GuestDesc.F_WRITE,
+            .next = 0,
+        };
+    }
+    var iovs: [16]std.posix.iovec = undefined;
+    const coalesced = blk.collectCoalescedIovecs(&contig, true, memory, &iovs).?;
+    try std.testing.expectEqual(@as(usize, 1), coalesced.count);
+    try std.testing.expectEqual(@as(usize, 64 * 1024), coalesced.total);
+
+    // 12 non-contiguous 512 B descriptors (> Zig's max_iovecs_len=8) read accurately.
+    var scattered: [12]Block.GuestDesc = undefined;
+    for (&scattered, 0..) |*d, i| {
+        d.* = .{
+            .addr = 0x1000 + @as(u64, i) * 1024,
+            .len = 512,
+            .flags = Block.GuestDesc.F_WRITE,
+            .next = 0,
+        };
+    }
+    const sc = blk.collectCoalescedIovecs(&scattered, true, memory, &iovs).?;
+    try std.testing.expectEqual(@as(usize, 12), sc.count);
+    var written: u32 = 0;
+    const hdr = RequestHeader{ .type = @intFromEnum(RequestType.in), .sector = 0 };
+    try std.testing.expectEqual(Status.ok, blk.executeRequest(hdr, &scattered, memory, &written));
+    try std.testing.expectEqual(@as(u32, 12 * 512), written);
+    for (0..12) |i| {
+        try std.testing.expectEqualSlices(
+            u8,
+            disk[i * 512 ..][0..512],
+            Ctx.mem[i * 1024 ..][0..512],
+        );
+    }
+}
+
+test "block worker pool executes parallel batches and honors flush barrier ordering" {
+    const io = global.io();
+    const path = ".zig-cache/blk-worker-batch-test.raw";
+    {
+        const file = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer file.close(io);
+        try file.setLength(io, 64 * 1024);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const blk = try Block.init(std.testing.allocator);
+    defer blk.deinit();
+    try blk.attachDisk(path, false);
+
+    // Synthetic guest RAM:
+    //   desc @ 0x0000 (32 descs = 512B), avail @ 0x0400, used @ 0x0600,
+    //   headers/status @ 0x1000, data buffers @ 0x2000.
+    const Ctx = struct {
+        var mem: [32 * 1024]u8 = @splat(0);
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr + len > mem.len) return null;
+            return mem[@intCast(addr)..][0..len];
+        }
+        fn putDesc(idx: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const d = mem[idx * 16 ..][0..16];
+            std.mem.writeInt(u64, d[0..8], addr, .little);
+            std.mem.writeInt(u32, d[8..12], len, .little);
+            std.mem.writeInt(u16, d[12..14], flags, .little);
+            std.mem.writeInt(u16, d[14..16], next, .little);
+        }
+    };
+    @memset(&Ctx.mem, 0);
+    blk.setGuestMemory(GuestMemory.bindGlobal(Ctx.get));
+    blk.transport.queues[0] = .{
+        .num = 32,
+        .ready = true,
+        .desc_addr = 0x0000,
+        .driver_addr = 0x0400,
+        .device_addr = 0x0600,
+    };
+
+    // Enqueue 5 requests in one batch:
+    //   0: write 4 KiB of 0x11 to sector 0
+    //   1: write 4 KiB of 0x22 to sector 8
+    //   2: FLUSH barrier
+    //   3: read 4 KiB from sector 0 into 0x4000
+    //   4: read 4 KiB from sector 8 into 0x5000
+    @memset(Ctx.mem[0x2000..0x3000], 0x11);
+    @memset(Ctx.mem[0x3000..0x4000], 0x22);
+
+    const reqs = [_]struct { hdr: RequestHeader, buf: u64, len: u32, writable: bool }{
+        .{ .hdr = .{ .type = @intFromEnum(RequestType.out), .sector = 0 }, .buf = 0x2000, .len = 4096, .writable = false },
+        .{ .hdr = .{ .type = @intFromEnum(RequestType.out), .sector = 8 }, .buf = 0x3000, .len = 4096, .writable = false },
+        .{ .hdr = .{ .type = @intFromEnum(RequestType.flush), .sector = 0 }, .buf = 0, .len = 0, .writable = false },
+        .{ .hdr = .{ .type = @intFromEnum(RequestType.in), .sector = 0 }, .buf = 0x4000, .len = 4096, .writable = true },
+        .{ .hdr = .{ .type = @intFromEnum(RequestType.in), .sector = 8 }, .buf = 0x5000, .len = 4096, .writable = true },
+    };
+
+    var desc_cursor: usize = 0;
+    for (reqs, 0..) |r, i| {
+        const head: u16 = @intCast(desc_cursor);
+        const hdr_addr: u64 = 0x1000 + @as(u64, i) * 32;
+        const st_addr: u64 = hdr_addr + 16;
+        Ctx.mem[@intCast(st_addr)] = 0xFF;
+        @memcpy(Ctx.mem[@intCast(hdr_addr)..][0..@sizeOf(RequestHeader)], std.mem.asBytes(&r.hdr));
+
+        if (r.len > 0) {
+            Ctx.putDesc(desc_cursor, hdr_addr, @sizeOf(RequestHeader), ring.Desc.F_NEXT, @intCast(desc_cursor + 1));
+            Ctx.putDesc(
+                desc_cursor + 1,
+                r.buf,
+                r.len,
+                ring.Desc.F_NEXT | (if (r.writable) ring.Desc.F_WRITE else 0),
+                @intCast(desc_cursor + 2),
+            );
+            Ctx.putDesc(desc_cursor + 2, st_addr, 1, ring.Desc.F_WRITE, 0);
+            desc_cursor += 3;
+        } else {
+            Ctx.putDesc(desc_cursor, hdr_addr, @sizeOf(RequestHeader), ring.Desc.F_NEXT, @intCast(desc_cursor + 1));
+            Ctx.putDesc(desc_cursor + 1, st_addr, 1, ring.Desc.F_WRITE, 0);
+            desc_cursor += 2;
+        }
+        std.mem.writeInt(u16, Ctx.mem[0x0404 + i * 2 ..][0..2], head, .little);
+    }
+    std.mem.writeInt(u16, Ctx.mem[0x0402..0x0404], reqs.len, .little);
+
+    blk.pollRequests();
+
+    try std.testing.expectEqual(@as(u16, reqs.len), blk.request_last_avail);
+    try std.testing.expectEqual(@as(u16, reqs.len), std.mem.readInt(u16, Ctx.mem[0x0602..0x0604], .little));
+    for (0..reqs.len) |i| {
+        try std.testing.expectEqual(@as(u8, @intFromEnum(Status.ok)), Ctx.mem[0x1000 + i * 32 + 16]);
+    }
+    try std.testing.expect(std.mem.allEqual(u8, Ctx.mem[0x4000..0x5000], 0x11));
+    try std.testing.expect(std.mem.allEqual(u8, Ctx.mem[0x5000..0x6000], 0x22));
+
+    // Rapid back-to-back epochs separated by FLUSH barriers must never race or
+    // leak stale ops into subsequent epochs.
+    for (0..8) |round| {
+        const pat_a: u8 = @intCast(0x30 + round * 2);
+        const pat_b: u8 = @intCast(0x31 + round * 2);
+        @memset(Ctx.mem[0x2000..0x3000], pat_a);
+        @memset(Ctx.mem[0x3000..0x4000], pat_b);
+        @memset(Ctx.mem[0x4000..0x6000], 0);
+
+        const base_idx = blk.request_last_avail;
+        for (0..reqs.len) |i| {
+            const head: u16 = @intCast(if (i <= 2) i * 3 else 2 * 3 + 2 + (i - 3) * 3);
+            std.mem.writeInt(
+                u16,
+                Ctx.mem[0x0404 + ((base_idx +% @as(u16, @intCast(i))) % 32) * 2 ..][0..2],
+                head,
+                .little,
+            );
+            Ctx.mem[0x1000 + i * 32 + 16] = 0xFF;
+        }
+        std.mem.writeInt(
+            u16,
+            Ctx.mem[0x0402..0x0404],
+            base_idx +% @as(u16, @intCast(reqs.len)),
+            .little,
+        );
+        blk.pollRequests();
+
+        try std.testing.expect(std.mem.allEqual(u8, Ctx.mem[0x4000..0x5000], pat_a));
+        try std.testing.expect(std.mem.allEqual(u8, Ctx.mem[0x5000..0x6000], pat_b));
+        if (blk.worker_pool) |pool| {
+            pool.mutex.lockUncancelable(global.io());
+            const active = pool.active_workers;
+            const rem = pool.remaining;
+            pool.mutex.unlock(global.io());
+            try std.testing.expectEqual(@as(usize, 0), active);
+            try std.testing.expectEqual(@as(usize, 0), rem);
+        }
+    }
+}
+
+test "Block full-ring EVENT_IDX updates avail_event and malformed availHead does not hang" {
+    const Ctx = struct {
+        var mem: [8192]u8 = undefined;
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr + len > mem.len) return null;
+            return mem[@intCast(addr)..][0..len];
+        }
+        fn putDesc(idx: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const off = idx * 16;
+            std.mem.writeInt(u64, mem[off..][0..8], addr, .little);
+            std.mem.writeInt(u32, mem[off + 8 ..][0..4], len, .little);
+            std.mem.writeInt(u16, mem[off + 12 ..][0..2], flags, .little);
+            std.mem.writeInt(u16, mem[off + 14 ..][0..2], next, .little);
+        }
+    };
+    @memset(&Ctx.mem, 0);
+
+    const blk = try Block.init(std.testing.allocator);
+    defer blk.deinit();
+    blk.setGuestMemory(GuestMemory.bindGlobal(Ctx.get));
+    blk.transport.driver_features = (1 << 32) | ring.Features.EVENT_IDX;
+
+    // Queue size 4: fill all 4 slots with 1-desc invalid requests so processed == qc.num.
+    blk.transport.queues[0] = .{
+        .num = 4,
+        .ready = true,
+        .desc_addr = 0x0000,
+        .driver_addr = 0x0200,
+        .device_addr = 0x0400,
+    };
+    for (0..4) |i| {
+        Ctx.putDesc(i, 0x0800, 16, 0, 0);
+        std.mem.writeInt(u16, Ctx.mem[0x0204 + i * 2 ..][0..2], @intCast(i), .little);
+    }
+    std.mem.writeInt(u16, Ctx.mem[0x0202..0x0204], 4, .little);
+    blk.pollRequests();
+
+    // avail_event at used_ring + 4 + 4*8 = 0x0424 MUST advance to 4 (not stay 0).
+    try std.testing.expectEqual(@as(u16, 4), blk.request_last_avail);
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, Ctx.mem[0x0424..0x0426], .little));
+
+    // Malformed avail.ring head (0xFFFF >= qc.num) must terminate immediately.
+    std.mem.writeInt(u16, Ctx.mem[0x0204..0x0206], 0xFFFF, .little);
+    std.mem.writeInt(u16, Ctx.mem[0x0202..0x0204], 5, .little);
+    blk.pollRequests();
+    try std.testing.expectEqual(@as(u16, 4), blk.request_last_avail);
 }

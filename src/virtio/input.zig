@@ -207,6 +207,7 @@ pub const Input = struct {
     pending_events: [PENDING_EVENTS_MAX]InputEvent,
     pending_head: usize,
     pending_count: usize,
+    pending_flag: std.atomic.Value(bool),
     events_mutex: std.Io.Mutex,
 
     /// Shadow avail-ring cursors.
@@ -235,6 +236,7 @@ pub const Input = struct {
     pub fn init(alloc: Allocator, subtype: Subtype) Error!*Input {
         // VIRTIO_F_VERSION_1 (bit 32) is required for modern virtio-mmio
         const virtio_version_1: u64 = 1 << 32;
+        const features = virtio_version_1 | ring.Features.RING_COMMON;
         const input = try alloc.create(Input);
         errdefer alloc.destroy(input);
         input.* = .{
@@ -246,6 +248,7 @@ pub const Input = struct {
             .pending_events = undefined,
             .pending_head = 0,
             .pending_count = 0,
+            .pending_flag = .init(false),
             .events_mutex = .init,
             .event_last_avail = 0,
             .status_last_avail = 0,
@@ -259,7 +262,7 @@ pub const Input = struct {
             .interrupt_userdata = null,
         };
 
-        input.transport.initEmbedded(18, virtio_version_1, &input.transport_queues);
+        input.transport.initEmbedded(18, features, &input.transport_queues);
         input.transport.setNotifyCallback(mmio.bindNotify(Input, input, handleNotify));
 
         assert(input.transport.device_id == 18);
@@ -396,6 +399,7 @@ pub const Input = struct {
         const tail = (self.pending_head + self.pending_count) % self.pending_events.len;
         self.pending_events[tail] = event;
         self.pending_count += 1;
+        self.pending_flag.store(true, .release);
     }
 
     fn queueSyn(self: *Input) !void {
@@ -567,63 +571,106 @@ pub const Input = struct {
     }
 
     fn deliverEvents(self: *Input) void {
+        if (!self.pending_flag.load(.acquire)) return;
         const qc = self.transport.queues[0];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
         self.events_mutex.lockUncancelable(global.io());
         defer self.events_mutex.unlock(global.io());
-        if (self.pending_count == 0) return;
+        if (self.pending_count == 0) {
+            self.pending_flag.store(false, .release);
+            return;
+        }
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
         var last_avail = self.event_last_avail;
         var delivered: usize = 0;
+        var total_processed: u32 = 0;
 
-        while (last_avail != avail_idx and delivered < self.pending_count) {
-            const head = ring.availEntry(qc, last_avail, get_mem) orelse break;
-            const desc = ring.readDesc(qc, head, get_mem) orelse break;
-            if (!desc.isWrite() or desc.len < @sizeOf(InputEvent)) {
-                // Unusable buffer: consume it with zero length.
-                ring.pushUsed(qc, head, 0, get_mem);
-                last_avail +%= 1;
+        outer: while (delivered < self.pending_count) {
+            const avail_pending = view.validPending(last_avail) orelse break;
+            if (avail_pending == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail);
+                if (total_processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail) break;
                 continue;
             }
+            var step: u16 = 0;
+            while (step < avail_pending and delivered < self.pending_count and
+                total_processed < qc.num) : ({
+                step += 1;
+                total_processed += 1;
+            }) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                const mem = ring.firstWritable(descs[0..count], memory) orelse {
+                    // Unusable buffer: consume it with zero length.
+                    view.pushUsed(head, 0);
+                    last_avail +%= 1;
+                    continue;
+                };
+                if (mem.len < @sizeOf(InputEvent)) {
+                    // Unusable buffer: consume it with zero length.
+                    view.pushUsed(head, 0);
+                    last_avail +%= 1;
+                    continue;
+                }
 
-            const mem = ring.get(get_mem, desc.addr, @sizeOf(InputEvent)) orelse break;
-            const event_index = (self.pending_head + delivered) % self.pending_events.len;
-            const event = self.pending_events[event_index];
-            @memcpy(mem[0..@sizeOf(InputEvent)], std.mem.asBytes(&event));
-            ring.pushUsed(qc, head, @sizeOf(InputEvent), get_mem);
+                const event_index = (self.pending_head + delivered) % self.pending_events.len;
+                const event = self.pending_events[event_index];
+                @memcpy(mem[0..@sizeOf(InputEvent)], std.mem.asBytes(&event));
+                view.pushUsed(head, @sizeOf(InputEvent));
 
-            delivered += 1;
-            last_avail +%= 1;
+                delivered += 1;
+                last_avail +%= 1;
+            }
+            if (delivered >= self.pending_count) break;
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (total_processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
         self.event_last_avail = last_avail;
         if (delivered > 0) {
             self.pending_head = (self.pending_head + delivered) % self.pending_events.len;
             self.pending_count -= delivered;
-            if (self.pending_count == 0) self.pending_head = 0;
+            if (self.pending_count == 0) {
+                self.pending_head = 0;
+                self.pending_flag.store(false, .release);
+            }
+        }
+        view.setAvailEvent(last_avail);
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
 
     fn processStatusQueue(self: *Input) void {
         const qc = self.transport.queues[1];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
+        var last_avail = self.status_last_avail;
         var processed: u32 = 0;
 
         // LED/status updates: consume and ignore.
-        while (self.status_last_avail != avail_idx) : (processed += 1) {
-            const head = ring.availEntry(qc, self.status_last_avail, get_mem) orelse break;
-            ring.pushUsed(qc, head, 0, get_mem);
-            self.status_last_avail +%= 1;
+        outer: while (true) {
+            while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                view.pushUsed(head, 0);
+                last_avail +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
-        if (processed > 0) {
+        self.status_last_avail = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
@@ -805,4 +852,146 @@ test "Input delivers events into a guest ring" {
     try std.testing.expectEqual(@as(u16, 1), ev_type); // EV_KEY
     try std.testing.expectEqual(@as(u16, 30), ev_code); // KEY_A
     try std.testing.expectEqual(@as(u32, 1), ev_value); // pressed
+}
+
+test "Input delivers events through indirect descriptors when INDIRECT_DESC is negotiated" {
+    const input = try Input.init(std.testing.allocator, .keyboard);
+    defer input.deinit();
+
+    @memset(&test_guest_mem, 0);
+    input.setGuestMemory(testGetMem);
+
+    // Negotiate VIRTIO_F_RING_INDIRECT_DESC.
+    input.write(@intFromEnum(mmio.Reg.driver_features_sel), 0);
+    input.write(@intFromEnum(mmio.Reg.driver_features), @truncate(ring.Features.INDIRECT_DESC));
+
+    // Layout (base 0x1000):
+    //   desc table @0x1000, avail @0x1400, used @0x1600,
+    //   indirect table @0x1800, event buf @0x1900.
+    // Desc 0: indirect descriptor pointing at 1-entry table @0x1800 (len=16).
+    std.mem.writeInt(u64, test_guest_mem[0..8], 0x1800, .little);
+    std.mem.writeInt(u32, test_guest_mem[8..12], 16, .little);
+    std.mem.writeInt(u16, test_guest_mem[12..14], ring.Desc.F_INDIRECT, .little);
+    // Indirect entry 0: writable 8-byte event buffer @0x1900.
+    std.mem.writeInt(u64, test_guest_mem[0x800..0x808], 0x1900, .little);
+    std.mem.writeInt(u32, test_guest_mem[0x808..0x80C], 8, .little);
+    std.mem.writeInt(u16, test_guest_mem[0x80C..0x80E], ring.Desc.F_WRITE, .little);
+
+    // Desc 1: malformed F_INDIRECT | F_WRITE pointing to a 1-entry table @0x1880;
+    // must NOT overwrite the indirect table itself.
+    std.mem.writeInt(u64, test_guest_mem[16..24], 0x1880, .little);
+    std.mem.writeInt(u32, test_guest_mem[24..28], 16, .little);
+    std.mem.writeInt(
+        u16,
+        test_guest_mem[28..30],
+        ring.Desc.F_INDIRECT | ring.Desc.F_WRITE,
+        .little,
+    );
+    // Indirect entry 0 at 0x1880: writable 8-byte buffer @0x1920.
+    std.mem.writeInt(u64, test_guest_mem[0x880..0x888], 0x1920, .little);
+    std.mem.writeInt(u32, test_guest_mem[0x888..0x88C], 8, .little);
+    std.mem.writeInt(u16, test_guest_mem[0x88C..0x88E], ring.Desc.F_WRITE, .little);
+
+    std.mem.writeInt(u16, test_guest_mem[0x402..0x404], 2, .little); // avail.idx = 2
+    std.mem.writeInt(u16, test_guest_mem[0x404..0x406], 0, .little); // avail.ring[0] = 0
+    std.mem.writeInt(u16, test_guest_mem[0x406..0x408], 1, .little); // avail.ring[1] = 1
+
+    input.write(@intFromEnum(mmio.Reg.queue_sel), 0);
+    input.write(@intFromEnum(mmio.Reg.queue_num), 64);
+    input.write(@intFromEnum(mmio.Reg.queue_desc_low), 0x1000);
+    input.write(@intFromEnum(mmio.Reg.queue_driver_low), 0x1400);
+    input.write(@intFromEnum(mmio.Reg.queue_device_low), 0x1600);
+    input.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+
+    try input.injectKey(30, true); // KEY_A press + SYN
+    input.pollEvents();
+
+    const used_idx = std.mem.readInt(u16, test_guest_mem[0x602..0x604], .little);
+    try std.testing.expectEqual(@as(u16, 2), used_idx);
+    // Used entry 0: id=0, len=8.
+    const used0_id = std.mem.readInt(u32, test_guest_mem[0x604..0x608], .little);
+    const used0_len = std.mem.readInt(u32, test_guest_mem[0x608..0x60C], .little);
+    try std.testing.expectEqual(@as(u32, 0), used0_id);
+    try std.testing.expectEqual(@as(u32, 8), used0_len);
+    const ev0_type = std.mem.readInt(u16, test_guest_mem[0x900..0x902], .little);
+    const ev0_code = std.mem.readInt(u16, test_guest_mem[0x902..0x904], .little);
+    const ev0_val = std.mem.readInt(u32, test_guest_mem[0x904..0x908], .little);
+    try std.testing.expectEqual(@as(u16, 1), ev0_type);
+    try std.testing.expectEqual(@as(u16, 30), ev0_code);
+    try std.testing.expectEqual(@as(u32, 1), ev0_val);
+    // Used entry 1: id=1, len=8, and indirect table at 0x1880 is intact (addr == 0x1920).
+    const used1_id = std.mem.readInt(u32, test_guest_mem[0x60C..0x610], .little);
+    const used1_len = std.mem.readInt(u32, test_guest_mem[0x610..0x614], .little);
+    const ind1_addr = std.mem.readInt(u64, test_guest_mem[0x880..0x888], .little);
+    try std.testing.expectEqual(@as(u32, 1), used1_id);
+    try std.testing.expectEqual(@as(u32, 8), used1_len);
+    try std.testing.expectEqual(@as(u64, 0x1920), ind1_addr);
+}
+
+test "Input EVENT_IDX re-checks avail.idx after setAvailEvent on concurrent buffer post" {
+    const RaceMem = struct {
+        mem: [8192]u8 = @splat(0),
+        posted_concurrent: bool = false,
+        guest_kicked: bool = false,
+
+        fn get(self: *@This(), addr: u64, len: usize) ?[]u8 {
+            if (addr < 0x1000) return null;
+            const off = addr - 0x1000;
+            if (off + len > self.mem.len) return null;
+
+            // Simulate guest posting buffer 1 concurrently while host processes
+            // buffer 0 (before host writes avail_event=1). Guest sees stale
+            // avail_event=0 and suppresses the kick.
+            if (addr == 0x1800 and !self.posted_concurrent) {
+                self.posted_concurrent = true;
+                std.mem.writeInt(u64, self.mem[16..24], 0x1810, .little);
+                std.mem.writeInt(u32, self.mem[24..28], 8, .little);
+                std.mem.writeInt(u16, self.mem[28..30], ring.Desc.F_WRITE, .little);
+                std.mem.writeInt(u16, self.mem[0x406..0x408], 1, .little); // avail.ring[1] = 1
+                std.mem.writeInt(u16, self.mem[0x402..0x404], 2, .little); // avail.idx: 1 -> 2
+                // avail_event lives at used_ring + 4 + num * 8 = 0x600 + 4 + 8 * 8 = 0x644.
+                const avail_event = std.mem.readInt(u16, self.mem[0x644..0x646], .little);
+                self.guest_kicked = ring.needEvent(avail_event, 2, 1);
+            }
+            return self.mem[off..][0..len];
+        }
+    };
+
+    const input = try Input.init(std.testing.allocator, .keyboard);
+    defer input.deinit();
+
+    var race = RaceMem{};
+    input.setGuestMemory(GuestMemory.bind(RaceMem, &race, RaceMem.get));
+
+    // Negotiate EVENT_IDX.
+    input.write(@intFromEnum(mmio.Reg.driver_features_sel), 0);
+    input.write(@intFromEnum(mmio.Reg.driver_features), @truncate(ring.Features.EVENT_IDX));
+
+    // Queue size 8: desc @0x1000, avail @0x1400, used @0x1600, buf0 @0x1800.
+    std.mem.writeInt(u64, race.mem[0..8], 0x1800, .little);
+    std.mem.writeInt(u32, race.mem[8..12], 8, .little);
+    std.mem.writeInt(u16, race.mem[12..14], ring.Desc.F_WRITE, .little);
+    std.mem.writeInt(u16, race.mem[0x402..0x404], 1, .little); // avail.idx = 1
+    std.mem.writeInt(u16, race.mem[0x404..0x406], 0, .little); // avail.ring[0] = 0
+
+    input.write(@intFromEnum(mmio.Reg.queue_sel), 0);
+    input.write(@intFromEnum(mmio.Reg.queue_num), 8);
+    input.write(@intFromEnum(mmio.Reg.queue_desc_low), 0x1000);
+    input.write(@intFromEnum(mmio.Reg.queue_driver_low), 0x1400);
+    input.write(@intFromEnum(mmio.Reg.queue_device_low), 0x1600);
+    input.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+
+    try input.injectKey(30, true); // 2 events: EV_KEY + EV_SYN
+    input.pollEvents();
+
+    // Guest suppressed the kick because avail_event was still 0, yet the
+    // VirtIO 1.2 §2.7.9 refreshAvailIdx re-check must drain both events.
+    try std.testing.expect(race.posted_concurrent);
+    try std.testing.expect(!race.guest_kicked);
+    try std.testing.expectEqual(@as(usize, 0), input.pending_count);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, race.mem[0x602..0x604], .little));
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, race.mem[0x644..0x646], .little));
+    // Buffer 0 got EV_KEY, buffer 1 got EV_SYN.
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, race.mem[0x800..0x802], .little));
+    try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, race.mem[0x810..0x812], .little));
 }
