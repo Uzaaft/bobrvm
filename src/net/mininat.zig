@@ -11,6 +11,7 @@
 //! track sequence numbers and relay bytes both ways with proper ACKs.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
 const callback_binding = @import("../callback.zig");
 const net_compat = @import("../compat/net.zig");
@@ -73,8 +74,11 @@ const UdpKey = struct {
     remote_port: u16,
 };
 
+const slot_none: u16 = std.math.maxInt(u16);
+
 const UdpFlow = struct {
     socket: std.posix.socket_t,
+    slot: u16 = slot_none,
     last_used: i64,
 };
 
@@ -89,8 +93,9 @@ const IcmpKey = struct {
 /// number back onto whatever the kernel/remote host actually returns.
 const IcmpFlow = struct {
     socket: std.posix.socket_t,
-    last_used: i64,
     last_seq: u16 = 0,
+    slot: u16 = slot_none,
+    last_used: i64,
 };
 
 const TcpKey = struct {
@@ -129,24 +134,251 @@ const Listener = struct {
 };
 
 /// Max host→guest bytes buffered unacked per flow — caps the sliding send
-/// window. The guest can't advertise more than 65535 anyway (our SYN-ACK
-/// carries no options, so no window scaling is negotiated).
-const SND_BUF_MAX: usize = 65535;
-/// Guest window assumed before its first ACK arrives (its true window never
-/// exceeds this without scaling, so we can never overshoot).
+/// window. With RFC 7323 TCP Window Scaling negotiated, guests can advertise
+/// windows well beyond 64 KiB; 256 KiB sustains high-throughput bulk flows
+/// without stalling on every 64 KiB RTT.
+const SND_BUF_MAX: usize = 256 * 1024;
+/// Guest window assumed before its first ACK arrives (unscaled 16-bit cap).
 const DEFAULT_SND_WND: u32 = 65535;
+/// Our advertised TCP Window Scale shift (0xFFFF << 4 ≈ 1 MiB receive window).
+const OUR_WSCALE: u4 = 4;
 /// Initial host→guest retransmit timeout and its exponential-backoff ceiling.
 const INITIAL_RTO_NS: i64 = 250 * std.time.ns_per_ms;
 const MAX_RTO_NS: i64 = 4 * std.time.ns_per_s;
 /// A host request normally follows a guest HTTP response immediately, so its
 /// ACK can ride on that request. Bound the delay for quiet and one-way flows.
 const DELAYED_ACK_NS: i64 = 10 * std.time.ns_per_ms;
-/// Poll work is iterative; its largest packet scratch buffers are under 4 KiB.
+/// Max bytes read from one host TCP socket per poll iteration.
+const TCP_RECV_BATCH_MAX: usize = 64 * 1024;
+/// Max frames drained per UDP/ICMP ready event before yielding to other flows.
+const DGRAM_DRAIN_MAX: usize = 32;
+/// Poll work is iterative; reserve stack space for the 64 KiB recv batch.
 const stack_size_bytes: usize = 1024 * 1024;
+
+const PollKind = enum(u4) {
+    wake = 0,
+    ingress = 1,
+    listener = 2,
+    udp = 3,
+    icmp = 4,
+    tcp = 5,
+};
+
+const PollTag = packed struct(u64) {
+    kind: PollKind,
+    slot: u12,
+    gen: u32,
+    _unused: u16 = 0,
+};
+
+const ReadyEvent = struct {
+    tag: PollTag,
+    readable: bool = false,
+    writable: bool = false,
+    eof: bool = false,
+    err: bool = false,
+};
+
+fn SlotTable(comptime Key: type, comptime cap: usize) type {
+    return struct {
+        const Self = @This();
+        const Entry = struct {
+            key: Key = undefined,
+            generation: u32 = 0,
+            occupied: bool = false,
+        };
+        entries: [cap]Entry = @splat(.{}),
+        free_stack: [cap]u16 = initFree(),
+        free_count: u16 = cap,
+        next_gen: u32 = 1,
+
+        fn initFree() [cap]u16 {
+            var stack: [cap]u16 = undefined;
+            for (&stack, 0..) |*slot, i| slot.* = @intCast(cap - 1 - i);
+            return stack;
+        }
+
+        fn allocSlot(self: *Self, key: Key) ?struct { slot: u16, gen: u32 } {
+            if (self.free_count == 0) return null;
+            self.free_count -= 1;
+            const slot = self.free_stack[self.free_count];
+            const gen = self.next_gen;
+            self.next_gen +%= 1;
+            if (self.next_gen == 0) self.next_gen = 1;
+            self.entries[slot] = .{ .key = key, .generation = gen, .occupied = true };
+            return .{ .slot = slot, .gen = gen };
+        }
+
+        fn releaseSlot(self: *Self, slot: u16) void {
+            if (slot >= cap or !self.entries[slot].occupied) return;
+            self.entries[slot].occupied = false;
+            self.entries[slot].generation +%= 1;
+            self.free_stack[self.free_count] = slot;
+            self.free_count += 1;
+        }
+
+        fn genAt(self: *const Self, slot: u16) u32 {
+            if (slot >= cap or !self.entries[slot].occupied) return 0;
+            return self.entries[slot].generation;
+        }
+
+        fn lookup(self: *const Self, slot: u16, gen: u32) ?Key {
+            if (slot >= cap) return null;
+            const entry = self.entries[slot];
+            if (!entry.occupied or entry.generation != gen) return null;
+            return entry.key;
+        }
+
+        fn reset(self: *Self) void {
+            self.* = .{};
+        }
+    };
+}
+
+/// O(ready) socket reactor backed by kqueue (Darwin) or epoll (Linux).
+const EventPoller = struct {
+    fd: std.posix.fd_t = -1,
+
+    fn isOpen(self: *const EventPoller) bool {
+        return self.fd >= 0;
+    }
+
+    fn init() error{Unexpected}!EventPoller {
+        if (comptime builtin.os.tag == .macos) {
+            const fd = std.c.kqueue();
+            if (fd < 0) return error.Unexpected;
+            _ = std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC));
+            return .{ .fd = fd };
+        } else if (comptime builtin.os.tag == .linux) {
+            const rc = std.os.linux.epoll_create1(std.os.linux.EPOLL.CLOEXEC);
+            const signed: isize = @bitCast(rc);
+            if (signed < 0) return error.Unexpected;
+            return .{ .fd = @intCast(signed) };
+        } else {
+            return .{ .fd = -1 };
+        }
+    }
+
+    fn deinit(self: *EventPoller) void {
+        if (self.fd >= 0) {
+            net_compat.socketClose(self.fd);
+            self.fd = -1;
+        }
+    }
+
+    fn set(
+        self: *const EventPoller,
+        target_fd: std.posix.fd_t,
+        tag: PollTag,
+        want_read: bool,
+        want_write: bool,
+        prev_read: bool,
+        prev_write: bool,
+    ) void {
+        if (self.fd < 0 or target_fd < 0) return;
+        if (want_read == prev_read and want_write == prev_write) return;
+        const udata: u64 = @bitCast(tag);
+        if (comptime builtin.os.tag == .macos) {
+            var changes: [2]std.c.Kevent = undefined;
+            var count: usize = 0;
+            if (want_read != prev_read) {
+                changes[count] = .{
+                    .ident = @intCast(target_fd),
+                    .filter = std.c.EVFILT.READ,
+                    .flags = if (want_read) std.c.EV.ADD | std.c.EV.ENABLE else std.c.EV.DELETE,
+                    .fflags = 0,
+                    .data = 0,
+                    .udata = @intCast(udata),
+                };
+                count += 1;
+            }
+            if (want_write != prev_write) {
+                changes[count] = .{
+                    .ident = @intCast(target_fd),
+                    .filter = std.c.EVFILT.WRITE,
+                    .flags = if (want_write) std.c.EV.ADD | std.c.EV.ENABLE else std.c.EV.DELETE,
+                    .fflags = 0,
+                    .data = 0,
+                    .udata = @intCast(udata),
+                };
+                count += 1;
+            }
+            if (count == 0) return;
+            var empty: [1]std.c.Kevent = undefined;
+            _ = std.c.kevent(self.fd, &changes, @intCast(count), &empty, 0, null);
+        } else if (comptime builtin.os.tag == .linux) {
+            const prev_any = prev_read or prev_write;
+            const want_any = want_read or want_write;
+            if (!want_any) {
+                if (prev_any) {
+                    _ = std.os.linux.epoll_ctl(self.fd, std.os.linux.EPOLL.CTL_DEL, target_fd, null);
+                }
+                return;
+            }
+            var ev = std.os.linux.epoll_event{
+                .events = (if (want_read) @as(u32, std.os.linux.EPOLL.IN) else 0) |
+                    (if (want_write) @as(u32, std.os.linux.EPOLL.OUT) else 0),
+                .data = .{ .u64 = udata },
+            };
+            const op: u32 = if (prev_any) std.os.linux.EPOLL.CTL_MOD else std.os.linux.EPOLL.CTL_ADD;
+            _ = std.os.linux.epoll_ctl(self.fd, op, target_fd, &ev);
+        }
+    }
+
+    fn wait(self: *const EventPoller, out: []ReadyEvent, timeout_ms: i32) usize {
+        if (self.fd < 0 or out.len == 0) return 0;
+        if (comptime builtin.os.tag == .macos) {
+            var raw: [64]std.c.Kevent = undefined;
+            const cap = @min(out.len, raw.len);
+            var ts: std.c.timespec = undefined;
+            const ts_ptr: ?*const std.c.timespec = if (timeout_ms < 0) null else blk: {
+                ts = .{
+                    .sec = @divTrunc(timeout_ms, 1000),
+                    .nsec = @as(isize, @rem(timeout_ms, 1000)) * 1_000_000,
+                };
+                break :blk &ts;
+            };
+            var empty: [1]std.c.Kevent = undefined;
+            const rc = std.c.kevent(self.fd, &empty, 0, &raw, @intCast(cap), ts_ptr);
+            if (rc <= 0) return 0;
+            const n: usize = @intCast(rc);
+            for (raw[0..n], out[0..n]) |ev, *dst| {
+                dst.* = .{
+                    .tag = @bitCast(@as(u64, ev.udata)),
+                    .readable = ev.filter == std.c.EVFILT.READ,
+                    .writable = ev.filter == std.c.EVFILT.WRITE,
+                    .eof = (ev.flags & std.c.EV.EOF) != 0,
+                    .err = (ev.flags & std.c.EV.ERROR) != 0,
+                };
+            }
+            return n;
+        } else if (comptime builtin.os.tag == .linux) {
+            var raw: [64]std.os.linux.epoll_event = undefined;
+            const cap = @min(out.len, raw.len);
+            const rc = std.os.linux.epoll_wait(self.fd, &raw, @intCast(cap), timeout_ms);
+            const signed: isize = @bitCast(rc);
+            if (signed <= 0) return 0;
+            const n: usize = @intCast(signed);
+            for (raw[0..n], out[0..n]) |ev, *dst| {
+                const hup_or_err = (ev.events & (std.os.linux.EPOLL.HUP | std.os.linux.EPOLL.ERR)) != 0;
+                dst.* = .{
+                    .tag = @bitCast(ev.data.u64),
+                    .readable = (ev.events & std.os.linux.EPOLL.IN) != 0 or hup_or_err,
+                    .writable = (ev.events & std.os.linux.EPOLL.OUT) != 0 or hup_or_err,
+                    .eof = (ev.events & std.os.linux.EPOLL.HUP) != 0,
+                    .err = (ev.events & std.os.linux.EPOLL.ERR) != 0,
+                };
+            }
+            return n;
+        } else {
+            return 0;
+        }
+    }
+};
 
 const TcpSendBuffer = struct {
     storage: []u8 = &.{},
-    head: usize = 0,
+    head: u32 = 0,
     len: usize = 0,
     pool_index: ?u16 = null,
 
@@ -180,7 +412,7 @@ const TcpSendBuffer = struct {
         assert(self.storage.len == SND_BUF_MAX);
         assert(self.len <= self.storage.len);
         if (data.len > self.storage.len - self.len) return false;
-        const tail = (self.head + self.len) % self.storage.len;
+        const tail = (@as(usize, self.head) + self.len) % self.storage.len;
         const first_len = @min(data.len, self.storage.len - tail);
         @memcpy(self.storage[tail..][0..first_len], data[0..first_len]);
         @memcpy(self.storage[0 .. data.len - first_len], data[first_len..]);
@@ -195,17 +427,18 @@ const TcpSendBuffer = struct {
         if (self.len == 0) {
             self.head = 0;
         } else {
-            self.head = (self.head + count) % self.storage.len;
+            self.head = @intCast((@as(usize, self.head) + count) % self.storage.len);
         }
     }
 
     fn prefixParts(self: *const TcpSendBuffer, max_len: usize) Prefix {
         assert(max_len > 0);
         assert(self.len <= self.storage.len);
+        const head: usize = self.head;
         const prefix_len = @min(self.len, max_len);
-        const first_len = @min(prefix_len, self.storage.len - self.head);
+        const first_len = @min(prefix_len, self.storage.len - head);
         return .{
-            .first = self.storage[self.head..][0..first_len],
+            .first = self.storage[head..][0..first_len],
             .second = self.storage[0 .. prefix_len - first_len],
         };
     }
@@ -220,23 +453,30 @@ const TcpFlowFlags = packed struct(u8) {
     fin_sent: bool = false,
     /// One guest payload segment is waiting for a piggybacked ACK.
     ack_pending: bool = false,
-    _padding: u4 = 0,
+    /// RFC 7323 window scaling negotiated on this connection.
+    wscale_negotiated: bool = false,
+    /// Socket currently registered for read events in the kernel reactor.
+    poll_read: bool = false,
+    /// Socket currently registered for write events in the kernel reactor.
+    poll_write: bool = false,
+    _padding: u1 = 0,
 };
 
 /// A forwarded TCP connection (guest ↔ host socket).
 const TcpFlow = struct {
     socket: std.posix.socket_t,
     state: TcpState,
+    /// Guest's RFC 7323 window scale shift (0..14).
+    snd_wscale: u4 = 0,
+    /// Reactor slot index (slot_none until registered).
+    slot: u16 = slot_none,
     /// Our (gateway-side) next sequence to send to the guest.
     snd_nxt: u32,
     /// Oldest unacknowledged byte we've sent to the guest. Bytes in
     /// [snd_una, snd_nxt) live in snd_buf awaiting the guest's ACK; this
     /// is what makes host→guest delivery reliable (retransmittable).
     snd_una: u32 = 0,
-    /// Guest's advertised receive window (bytes). We never let the amount
-    /// in flight exceed this — ignoring it is what silently overran the
-    /// guest and stalled bulk downloads. No window scaling is negotiated
-    /// (our SYN-ACK carries no options) so this is a plain 16-bit value.
+    /// Guest's advertised receive window (bytes, scaled by snd_wscale).
     snd_wnd: u32 = DEFAULT_SND_WND,
     /// Unacked host→guest payload = the bytes [snd_una, snd_nxt). Kept so
     /// a lost segment can be retransmitted (the source bytes are already
@@ -268,6 +508,10 @@ pub const MiniNat = struct {
     reply: Reply,
     reply_reserve: ?ReplyReserve = null,
     reply_commit: ?ReplyCommit = null,
+    /// Optional once-per-batch notification callback invoked after a poll
+    /// pass finishes emitting frames. When set alongside a non-kicking
+    /// commit callback, reduces guest vCPU exits to one per poll batch.
+    batch_notify: ?callback_binding.Binding0(void) = null,
     inbound_activity: ?callback_binding.Binding0(void) = null,
     ingress_socket: ?std.posix.socket_t = null,
 
@@ -279,7 +523,23 @@ pub const MiniNat = struct {
     running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     poll_thread: ?std.Thread = null,
     wake_pipe: net_compat.WakePipe = .{},
+    reactor: EventPoller = .{},
     poll_fds: []std.posix.pollfd = &.{},
+
+    /// O(1) slot tables mapping reactor tags back to active flow keys.
+    udp_slots: SlotTable(UdpKey, UDP_FLOW_MAX) = .{},
+    tcp_slots: SlotTable(TcpKey, TCP_FLOW_MAX) = .{},
+    icmp_slots: SlotTable(IcmpKey, ICMP_FLOW_MAX) = .{},
+
+    /// True while TCP socket reads are disarmed due to guest RX backpressure.
+    rx_paused: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Absolute deadline (ns) the poll thread is currently sleeping until
+    /// (0 = indefinite wait without timer).
+    poll_deadline_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
+    /// Earliest known TCP retransmit or delayed-ACK timer (0 = none).
+    earliest_tcp_timer_ns: i64 = 0,
+    /// Emit multi-MSS TCP GSO super-segments (up to 64 KiB) when enabled.
+    gso_enabled: bool = false,
 
     /// Back-pressure: returns true while the guest RX side has headroom.
     /// The pump stops pulling from host sockets when this is false, so a
@@ -306,8 +566,10 @@ pub const MiniNat = struct {
     pub const TCP_IDLE_TIMEOUT_S: i64 = 300;
     pub const ICMP_FLOW_MAX: usize = 256;
     pub const ICMP_IDLE_TIMEOUT_S: i64 = 60;
-    /// Our advertised window / max relayed segment payload.
+    /// Standard segment payload size (MSS).
     pub const TCP_MSS: usize = 1400;
+    /// Maximum GSO TCP payload emitted in one super-segment when GSO is enabled.
+    pub const TCP_GSO_MAX_PAYLOAD: usize = 65535 - 40;
 
     pub fn init(alloc: std.mem.Allocator, reply: Reply) MiniNat {
         return .{
@@ -328,6 +590,19 @@ pub const MiniNat = struct {
         assert(self.reply_commit == null);
         self.reply_reserve = reserve;
         self.reply_commit = commit;
+    }
+
+    pub fn setBatchNotify(self: *MiniNat, notify: callback_binding.Binding0(void)) void {
+        self.batch_notify = notify;
+    }
+
+    pub fn setGsoEnabled(self: *MiniNat, enabled: bool) void {
+        self.gso_enabled = enabled;
+    }
+
+    /// Wake the poll thread when guest RX headroom opens after backpressure.
+    pub fn wakeRxReady(self: *MiniNat) void {
+        if (self.rx_paused.load(.acquire)) self.wakePoll();
     }
 
     pub fn setInboundActivity(self: *MiniNat, activity: callback_binding.Binding0(void)) void {
@@ -593,16 +868,185 @@ pub const MiniNat = struct {
         assert(self.poll_fds.len == 0);
         self.wake_pipe = try net_compat.WakePipe.init();
         errdefer self.wake_pipe.deinit();
-        const capacity = 1 + @intFromBool(self.ingress_socket != null) +
+        self.reactor = try EventPoller.init();
+        errdefer self.reactor.deinit();
+        const capacity: usize = 1 + @as(usize, @intFromBool(self.ingress_socket != null)) +
             self.listeners.items.len +
             UDP_FLOW_MAX + TCP_FLOW_MAX + ICMP_FLOW_MAX;
         self.poll_fds = try self.alloc.alloc(std.posix.pollfd, capacity);
+        self.registerStaticReactorFds();
+        self.registerExistingFlows();
     }
 
     fn deinitPoll(self: *MiniNat) void {
+        self.reactor.deinit();
         self.wake_pipe.deinit();
         if (self.poll_fds.len > 0) self.alloc.free(self.poll_fds);
         self.poll_fds = &.{};
+        self.udp_slots.reset();
+        self.tcp_slots.reset();
+        self.icmp_slots.reset();
+        self.rx_paused.store(false, .release);
+        self.poll_deadline_ns.store(0, .release);
+        self.earliest_tcp_timer_ns = 0;
+    }
+
+    fn registerStaticReactorFds(self: *MiniNat) void {
+        if (!self.reactor.isOpen()) return;
+        self.reactor.set(
+            self.wake_pipe.read_fd,
+            .{ .kind = .wake, .slot = 0, .gen = 0 },
+            true,
+            false,
+            false,
+            false,
+        );
+        if (self.ingress_socket) |socket| {
+            self.reactor.set(
+                socket,
+                .{ .kind = .ingress, .slot = 0, .gen = 0 },
+                true,
+                false,
+                false,
+                false,
+            );
+        }
+        for (self.listeners.items, 0..) |listener, i| {
+            self.reactor.set(
+                listener.socket,
+                .{ .kind = .listener, .slot = @intCast(i), .gen = 0 },
+                true,
+                false,
+                false,
+                false,
+            );
+        }
+    }
+
+    fn registerExistingFlows(self: *MiniNat) void {
+        if (!self.reactor.isOpen()) return;
+        var uiter = self.udp_flows.iterator();
+        while (uiter.next()) |entry| self.registerUdpFlow(entry.key_ptr.*, entry.value_ptr);
+        var iiter = self.icmp_flows.iterator();
+        while (iiter.next()) |entry| self.registerIcmpFlow(entry.key_ptr.*, entry.value_ptr);
+        const rx_ok = !self.rx_paused.load(.acquire);
+        var titer = self.tcp_flows.iterator();
+        while (titer.next()) |entry| {
+            self.registerTcpFlow(entry.key_ptr.*, entry.value_ptr, rx_ok);
+        }
+    }
+
+    fn registerUdpFlow(self: *MiniNat, key: UdpKey, flow: *UdpFlow) void {
+        if (!self.reactor.isOpen() or flow.slot != slot_none) return;
+        const allocated = self.udp_slots.allocSlot(key) orelse return;
+        flow.slot = allocated.slot;
+        self.reactor.set(
+            flow.socket,
+            .{ .kind = .udp, .slot = @intCast(allocated.slot), .gen = allocated.gen },
+            true,
+            false,
+            false,
+            false,
+        );
+    }
+
+    fn removeUdpFlow(self: *MiniNat, key: UdpKey) void {
+        if (self.udp_flows.fetchRemove(key)) |entry| {
+            if (entry.value.slot != slot_none) {
+                self.reactor.set(
+                    entry.value.socket,
+                    .{ .kind = .udp, .slot = @intCast(entry.value.slot), .gen = 0 },
+                    false,
+                    false,
+                    true,
+                    false,
+                );
+                self.udp_slots.releaseSlot(entry.value.slot);
+            }
+            net_compat.socketClose(entry.value.socket);
+        }
+    }
+
+    fn registerIcmpFlow(self: *MiniNat, key: IcmpKey, flow: *IcmpFlow) void {
+        if (!self.reactor.isOpen() or flow.slot != slot_none) return;
+        const allocated = self.icmp_slots.allocSlot(key) orelse return;
+        flow.slot = allocated.slot;
+        self.reactor.set(
+            flow.socket,
+            .{ .kind = .icmp, .slot = @intCast(allocated.slot), .gen = allocated.gen },
+            true,
+            false,
+            false,
+            false,
+        );
+    }
+
+    fn removeIcmpFlow(self: *MiniNat, key: IcmpKey) void {
+        if (self.icmp_flows.fetchRemove(key)) |entry| {
+            if (entry.value.slot != slot_none) {
+                self.reactor.set(
+                    entry.value.socket,
+                    .{ .kind = .icmp, .slot = @intCast(entry.value.slot), .gen = 0 },
+                    false,
+                    false,
+                    true,
+                    false,
+                );
+                self.icmp_slots.releaseSlot(entry.value.slot);
+            }
+            net_compat.socketClose(entry.value.socket);
+        }
+    }
+
+    fn registerTcpFlow(self: *MiniNat, key: TcpKey, flow: *TcpFlow, rx_ok: bool) void {
+        if (!self.reactor.isOpen()) return;
+        if (flow.slot == slot_none) {
+            const allocated = self.tcp_slots.allocSlot(key) orelse return;
+            flow.slot = allocated.slot;
+        }
+        self.updateTcpReactor(flow, rx_ok);
+    }
+
+    fn updateTcpReactor(self: *MiniNat, flow: *TcpFlow, rx_ok: bool) void {
+        if (!self.reactor.isOpen() or flow.slot == slot_none) return;
+        const events = tcpPollEvents(flow, rx_ok);
+        const want_read = (events & std.posix.POLL.IN) != 0;
+        const want_write = (events & std.posix.POLL.OUT) != 0;
+        if (want_read == flow.flags.poll_read and want_write == flow.flags.poll_write) return;
+        const tag = PollTag{
+            .kind = .tcp,
+            .slot = @intCast(flow.slot),
+            .gen = self.tcp_slots.genAt(flow.slot),
+        };
+        self.reactor.set(
+            flow.socket,
+            tag,
+            want_read,
+            want_write,
+            flow.flags.poll_read,
+            flow.flags.poll_write,
+        );
+        flow.flags.poll_read = want_read;
+        flow.flags.poll_write = want_write;
+    }
+
+    fn removeTcpFlow(self: *MiniNat, key: TcpKey) bool {
+        const entry = self.tcp_flows.fetchRemove(key) orelse return false;
+        var v = entry.value;
+        if (v.slot != slot_none) {
+            self.reactor.set(
+                v.socket,
+                .{ .kind = .tcp, .slot = @intCast(v.slot), .gen = 0 },
+                false,
+                false,
+                v.flags.poll_read,
+                v.flags.poll_write,
+            );
+            self.tcp_slots.releaseSlot(v.slot);
+        }
+        net_compat.socketClose(v.socket);
+        self.releaseTcpSendBuffer(&v.snd_buf);
+        return true;
     }
 
     fn wakePoll(self: *MiniNat) void {
@@ -611,34 +1055,40 @@ pub const MiniNat = struct {
 
     /// Handle one guest → host Ethernet frame.
     pub fn handleFrame(self: *MiniNat, frame: []const u8) void {
-        if (frame.len < ETH_HDR) return;
+        if (self.handleFrameInner(frame)) {
+            if (self.batch_notify) |notify| notify.call();
+        }
+    }
+
+    fn handleFrameInner(self: *MiniNat, frame: []const u8) bool {
+        if (frame.len < ETH_HDR) return false;
         const ethertype = std.mem.readInt(u16, frame[12..14], .big);
 
-        switch (ethertype) {
+        return switch (ethertype) {
             ETHERTYPE_ARP => self.handleArp(frame),
             ETHERTYPE_IP => self.handleIp(frame),
-            else => {},
-        }
+            else => false,
+        };
     }
 
     // =========================================================================
     // ARP
     // =========================================================================
 
-    fn handleArp(self: *MiniNat, frame: []const u8) void {
+    fn handleArp(self: *MiniNat, frame: []const u8) bool {
         // Ethernet + ARP for IPv4 over Ethernet = 14 + 28
-        if (frame.len < ETH_HDR + 28) return;
+        if (frame.len < ETH_HDR + 28) return false;
         const arp = frame[ETH_HDR..];
         const oper = std.mem.readInt(u16, arp[6..8], .big);
-        if (oper != 1) return; // requests only
+        if (oper != 1) return false; // requests only
 
         const target_ip = arp[24..28];
         const ours = std.mem.eql(u8, target_ip, &GATEWAY_IP) or
             std.mem.eql(u8, target_ip, &DNS_IP);
-        if (!ours) return;
+        if (!ours) return false;
 
         var fallback: [ETH_HDR + 28]u8 = undefined;
-        const reply_buffer = self.acquireReply(&fallback, fallback.len) orelse return;
+        const reply_buffer = self.acquireReply(&fallback, fallback.len) orelse return false;
         const out = reply_buffer.frame;
         // Ethernet: dst = requester, src = us
         @memcpy(out[0..6], frame[6..12]);
@@ -657,51 +1107,52 @@ pub const MiniNat = struct {
         @memcpy(rep[24..28], arp[14..18]); // target ip = requester
 
         self.commitReply(reply_buffer);
+        return true;
     }
 
     // =========================================================================
     // IPv4
     // =========================================================================
 
-    fn handleIp(self: *MiniNat, frame: []const u8) void {
-        if (frame.len < ETH_HDR + 20) return;
+    fn handleIp(self: *MiniNat, frame: []const u8) bool {
+        if (frame.len < ETH_HDR + 20) return false;
         const ip = frame[ETH_HDR..];
         const ihl: usize = @as(usize, ip[0] & 0xF) * 4;
-        if (ihl < 20 or frame.len < ETH_HDR + ihl) return;
+        if (ihl < 20 or frame.len < ETH_HDR + ihl) return false;
         const proto = ip[9];
 
-        switch (proto) {
+        return switch (proto) {
             17 => self.handleUdp(frame, ihl),
             6 => self.handleTcp(frame, ihl),
             1 => self.handleIcmp(frame, ihl),
-            else => {},
-        }
+            else => false,
+        };
     }
 
-    fn handleUdp(self: *MiniNat, frame: []const u8, ihl: usize) void {
+    fn handleUdp(self: *MiniNat, frame: []const u8, ihl: usize) bool {
         const udp_off = ETH_HDR + ihl;
-        if (frame.len < udp_off + 8) return;
+        if (frame.len < udp_off + 8) return false;
         const udp = frame[udp_off..];
         const dst_port = std.mem.readInt(u16, udp[2..4], .big);
 
         // DHCP client → server
         if (dst_port == 67) {
-            self.handleDhcp(frame, frame[udp_off + 8 ..]);
-            return;
+            return self.handleDhcp(frame, frame[udp_off + 8 ..]);
         }
 
         // Forward datagrams for non-local destinations via host sockets.
         const ip = frame[ETH_HDR..];
         const dst_ip = ip[16..20];
-        if (std.mem.eql(u8, dst_ip[0..3], GATEWAY_IP[0..3])) return; // local net
-        if (dst_ip[0] == 255) return; // broadcast
+        if (std.mem.eql(u8, dst_ip[0..3], GATEWAY_IP[0..3])) return false; // local net
+        if (dst_ip[0] == 255) return false; // broadcast
 
         const src_port = std.mem.readInt(u16, udp[0..2], .big);
         const udp_len = std.mem.readInt(u16, udp[4..6], .big);
-        if (udp_len < 8 or udp_off + udp_len > frame.len) return;
+        if (udp_len < 8 or udp_off + udp_len > frame.len) return false;
         const payload = frame[udp_off + 8 .. udp_off + udp_len];
 
         self.forwardUdp(src_port, dst_ip[0..4].*, dst_port, payload);
+        return false;
     }
 
     fn forwardUdp(
@@ -737,6 +1188,7 @@ pub const MiniNat = struct {
                 return;
             };
             gop.value_ptr.* = .{ .socket = sock, .last_used = nowSeconds() };
+            self.registerUdpFlow(key, gop.value_ptr);
         }
         gop.value_ptr.last_used = nowSeconds();
 
@@ -784,6 +1236,7 @@ pub const MiniNat = struct {
                 return;
             };
             gop.value_ptr.* = .{ .socket = sock, .last_used = nowSeconds() };
+            self.registerIcmpFlow(key, gop.value_ptr);
         }
         gop.value_ptr.last_used = nowSeconds();
         gop.value_ptr.last_seq = seq;
@@ -845,10 +1298,17 @@ pub const MiniNat = struct {
         count.* += 1;
     }
 
+    fn tcpCanReceiveFromHost(flow: *const TcpFlow) bool {
+        if (flow.flags.host_eof) return false;
+        const in_flight = flow.snd_nxt -% flow.snd_una;
+        const eff_wnd: u32 = @min(@max(flow.snd_wnd, @as(u32, 1)), @as(u32, SND_BUF_MAX));
+        return in_flight < eff_wnd and flow.snd_buf.len < SND_BUF_MAX;
+    }
+
     fn tcpPollEvents(flow: *const TcpFlow, rx_ok: bool) i16 {
         return switch (flow.state) {
             .connecting => std.posix.POLL.OUT,
-            .established, .fin_wait => if (rx_ok and !flow.flags.host_eof)
+            .established, .fin_wait => if (rx_ok and tcpCanReceiveFromHost(flow))
                 std.posix.POLL.IN
             else
                 0,
@@ -857,12 +1317,10 @@ pub const MiniNat = struct {
     }
 
     /// Build the kernel wait set while flows_mutex keeps socket lifetimes
-    /// stable. The poll itself runs unlocked; guest traffic writes the wake
-    /// pipe after changing the flow table, making the snapshot immediately
-    /// stale-safe without polling on a fixed timer.
+    /// stable. Retained for unit-test inspection of poll readiness/timeout
+    /// policy; pollLoop uses the O(ready) kqueue/epoll reactor directly.
     fn buildPollWait(self: *MiniNat) PollWait {
         var count: usize = 0;
-        var timeout_ms: i32 = -1;
         self.addPollFd(&count, self.wake_pipe.read_fd, std.posix.POLL.IN);
         if (self.ingress_socket) |socket| {
             self.addPollFd(&count, socket, std.posix.POLL.IN);
@@ -870,12 +1328,29 @@ pub const MiniNat = struct {
         for (self.listeners.items) |listener| {
             self.addPollFd(&count, listener.socket, std.posix.POLL.IN);
         }
+        var udp = self.udp_flows.valueIterator();
+        while (udp.next()) |flow| self.addPollFd(&count, flow.socket, std.posix.POLL.IN);
+        var icmp = self.icmp_flows.valueIterator();
+        while (icmp.next()) |flow| self.addPollFd(&count, flow.socket, std.posix.POLL.IN);
 
+        const rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
+        var tcp = self.tcp_flows.iterator();
+        while (tcp.next()) |entry| {
+            const events = tcpPollEvents(entry.value_ptr, rx_ok);
+            if (events != 0) self.addPollFd(&count, entry.value_ptr.socket, events);
+        }
+        const timeout_ms = self.computeWaitTimeoutMs(rx_ok);
+        return .{ .fd_count = count, .timeout_ms = timeout_ms };
+    }
+
+    fn computeWaitTimeoutMs(self: *MiniNat, rx_ok: bool) i32 {
+        var timeout_ms: i32 = -1;
+        var earliest_tcp_ns: i64 = 0;
         const now_s = nowSeconds();
         const now_ns = nowNanos();
+
         var udp = self.udp_flows.valueIterator();
         while (udp.next()) |flow| {
-            self.addPollFd(&count, flow.socket, std.posix.POLL.IN);
             timeout_ms = timeoutUntilSeconds(
                 timeout_ms,
                 flow.last_used + UDP_IDLE_TIMEOUT_S + 1,
@@ -884,21 +1359,16 @@ pub const MiniNat = struct {
         }
         var icmp = self.icmp_flows.valueIterator();
         while (icmp.next()) |flow| {
-            self.addPollFd(&count, flow.socket, std.posix.POLL.IN);
             timeout_ms = timeoutUntilSeconds(
                 timeout_ms,
                 flow.last_used + ICMP_IDLE_TIMEOUT_S + 1,
                 now_s,
             );
         }
-
-        const rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
         var tcp = self.tcp_flows.iterator();
         while (tcp.next()) |entry| {
             const key = entry.key_ptr.*;
             const flow = entry.value_ptr;
-            const events = tcpPollEvents(flow, rx_ok);
-            if (events != 0) self.addPollFd(&count, flow.socket, events);
             if (flow.state == .closed) timeout_ms = 0;
             const idle_exempt = flow.state == .established and isInbound(key);
             if (!idle_exempt) timeout_ms = timeoutUntilSeconds(
@@ -908,35 +1378,42 @@ pub const MiniNat = struct {
             );
             if (flow.rt_deadline_ns != 0) {
                 timeout_ms = timeoutUntilNs(timeout_ms, flow.rt_deadline_ns, now_ns);
+                if (earliest_tcp_ns == 0 or flow.rt_deadline_ns < earliest_tcp_ns) {
+                    earliest_tcp_ns = flow.rt_deadline_ns;
+                }
             }
             if (flow.ack_deadline_ns != 0) {
                 timeout_ms = timeoutUntilNs(timeout_ms, flow.ack_deadline_ns, now_ns);
+                if (earliest_tcp_ns == 0 or flow.ack_deadline_ns < earliest_tcp_ns) {
+                    earliest_tcp_ns = flow.ack_deadline_ns;
+                }
             }
         }
-        if (!rx_ok) timeout_ms = earlierTimeout(timeout_ms, 2);
-        return .{ .fd_count = count, .timeout_ms = timeout_ms };
+        self.earliest_tcp_timer_ns = earliest_tcp_ns;
+        if (!rx_ok) timeout_ms = earlierTimeout(timeout_ms, 1);
+        const deadline_ns: i64 = if (timeout_ms < 0)
+            0
+        else
+            now_ns + @as(i64, timeout_ms) * std.time.ns_per_ms;
+        self.poll_deadline_ns.store(deadline_ns, .release);
+        return timeout_ms;
     }
 
-    fn waitForSocketActivity(self: *MiniNat) bool {
-        self.flows_mutex.lockUncancelable(global.io());
-        const wait = self.buildPollWait();
-        self.flows_mutex.unlock(global.io());
-
-        const ready = std.posix.poll(
-            self.poll_fds[0..wait.fd_count],
-            wait.timeout_ms,
-        ) catch return false;
-        if (ready > 0 and self.poll_fds[0].revents & std.posix.POLL.IN != 0) {
-            self.wake_pipe.drain();
-        }
-        return ready > 0 and self.ingress_socket != null and
-            self.poll_fds[1].revents & std.posix.POLL.IN != 0;
+    fn disarmAllTcpRead(self: *MiniNat) void {
+        var iter = self.tcp_flows.valueIterator();
+        while (iter.next()) |flow| self.updateTcpReactor(flow, false);
     }
 
-    fn pumpIngress(self: *MiniNat) void {
-        const socket = self.ingress_socket orelse return;
+    fn rearmPausedTcpFlows(self: *MiniNat) void {
+        var iter = self.tcp_flows.valueIterator();
+        while (iter.next()) |flow| self.updateTcpReactor(flow, true);
+    }
+
+    fn pumpIngress(self: *MiniNat) bool {
+        const socket = self.ingress_socket orelse return false;
         var frame: [65_535]u8 = undefined;
         var received_count: usize = 0;
+        var emitted = false;
         while (received_count < 256) : (received_count += 1) {
             const received = net_compat.recv(
                 socket,
@@ -944,85 +1421,436 @@ pub const MiniNat = struct {
                 std.posix.MSG.DONTWAIT,
             ) catch |err| {
                 if (err != error.WouldBlock) log.warn("network ingress failed: {}", .{err});
-                return;
+                return emitted;
             };
-            if (received == 0) return;
-            self.handleFrame(frame[0..received]);
+            if (received == 0) return emitted;
+            if (self.handleFrameInner(frame[0..received])) emitted = true;
+        }
+        return emitted;
+    }
+
+    /// Event-driven host socket pump using kqueue (macOS) / epoll (Linux).
+    /// Only ready sockets are touched per iteration (O(ready) instead of O(F));
+    /// TCP reads batch up to 64 KiB per ready flow and notify once per pass.
+    fn pollLoop(self: *MiniNat) void {
+        var recv_buf: [TCP_RECV_BATCH_MAX]u8 = undefined;
+        var ready_events: [64]ReadyEvent = undefined;
+        var last_idle_sweep_s = nowSeconds();
+        while (self.running.load(.acquire)) {
+            self.flows_mutex.lockUncancelable(global.io());
+            const rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
+            if (rx_ok and self.rx_paused.load(.acquire)) {
+                self.rx_paused.store(false, .release);
+                self.rearmPausedTcpFlows();
+            } else if (!rx_ok and !self.rx_paused.load(.acquire)) {
+                self.rx_paused.store(true, .release);
+                self.disarmAllTcpRead();
+            }
+            const timeout_ms = self.computeWaitTimeoutMs(rx_ok);
+            self.flows_mutex.unlock(global.io());
+
+            const ready_count = self.reactor.wait(&ready_events, timeout_ms);
+            self.poll_deadline_ns.store(0, .release);
+            if (!self.running.load(.acquire)) break;
+
+            var ingress_ready = false;
+            for (ready_events[0..ready_count]) |ev| {
+                if (ev.tag.kind == .wake) {
+                    self.wake_pipe.drain();
+                } else if (ev.tag.kind == .ingress) {
+                    ingress_ready = true;
+                }
+            }
+            var emitted = false;
+            if (ingress_ready) {
+                if (self.pumpIngress()) emitted = true;
+            }
+
+            self.flows_mutex.lockUncancelable(global.io());
+            const now_s = nowSeconds();
+            const now_ns = nowNanos();
+            if (self.serviceReadyEvents(
+                ready_events[0..ready_count],
+                &recv_buf,
+                now_s,
+                now_ns,
+            )) {
+                emitted = true;
+            }
+            const timers_due = (self.earliest_tcp_timer_ns != 0 and
+                now_ns >= self.earliest_tcp_timer_ns) or
+                ready_count == 0 or
+                now_s > last_idle_sweep_s;
+            if (timers_due) {
+                if (self.serviceTimersAndIdle(now_s, now_ns, now_s > last_idle_sweep_s)) {
+                    emitted = true;
+                }
+                if (now_s > last_idle_sweep_s) last_idle_sweep_s = now_s;
+            }
+            self.flows_mutex.unlock(global.io());
+
+            if (emitted) {
+                if (self.batch_notify) |notify| notify.call();
+            }
         }
     }
 
-    /// Poll host sockets for replies and frame them back to the guest.
-    fn pollLoop(self: *MiniNat) void {
-        var buf: [2048]u8 = undefined;
-        while (self.running.load(.acquire)) {
-            const ingress_ready = self.waitForSocketActivity();
-            if (!self.running.load(.acquire)) break;
-            if (ingress_ready) self.pumpIngress();
-            self.flows_mutex.lockUncancelable(global.io());
-            self.pumpUdp(&buf);
-            self.pumpIcmp(&buf);
-            _ = self.pumpTcp(&buf);
-            _ = self.pumpAccept();
-            self.flows_mutex.unlock(global.io());
+    fn serviceReadyEvents(
+        self: *MiniNat,
+        events: []const ReadyEvent,
+        recv_buf: []u8,
+        now_s: i64,
+        now_ns: i64,
+    ) bool {
+        var emitted = false;
+        const dgram_buf = recv_buf[0..@min(recv_buf.len, 2048)];
+        for (events) |ev| {
+            switch (ev.tag.kind) {
+                .wake, .ingress => {},
+                .listener => {
+                    if (ev.tag.slot < self.listeners.items.len) {
+                        if (self.pumpAcceptListener(self.listeners.items[ev.tag.slot])) {
+                            emitted = true;
+                        }
+                    }
+                },
+                .udp => {
+                    const key = self.udp_slots.lookup(ev.tag.slot, ev.tag.gen) orelse continue;
+                    if (self.pumpUdpFlow(key, dgram_buf, now_s)) emitted = true;
+                },
+                .icmp => {
+                    const key = self.icmp_slots.lookup(ev.tag.slot, ev.tag.gen) orelse continue;
+                    if (self.pumpIcmpFlow(key, dgram_buf, now_s)) emitted = true;
+                },
+                .tcp => {
+                    const key = self.tcp_slots.lookup(ev.tag.slot, ev.tag.gen) orelse continue;
+                    if (self.serviceReadyTcpFlow(key, ev, recv_buf, now_s, now_ns)) {
+                        emitted = true;
+                    }
+                },
+            }
         }
+        return emitted;
+    }
+
+    fn serviceReadyTcpFlow(
+        self: *MiniNat,
+        key: TcpKey,
+        ev: ReadyEvent,
+        recv_buf: []u8,
+        now_s: i64,
+        now_ns: i64,
+    ) bool {
+        const flow = self.tcp_flows.getPtr(key) orelse return false;
+        if (flow.state == .connecting) {
+            if (!ev.writable and !ev.err and !ev.eof) return false;
+            return self.completeTcpConnect(key, flow, now_s);
+        }
+        if (flow.state != .established and flow.state != .fin_wait) return false;
+
+        var rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
+        var emitted = false;
+        if (rx_ok and tcpCanReceiveFromHost(flow)) {
+            const res = self.drainTcpSocket(key, flow, recv_buf, now_s, now_ns, &rx_ok);
+            emitted = res.emitted;
+            if (res.remove) {
+                _ = self.removeTcpFlow(key);
+                return true;
+            }
+        }
+        if (self.advanceTcpClose(key, flow, now_s)) |res| {
+            if (res.emitted) emitted = true;
+            if (res.remove) {
+                _ = self.removeTcpFlow(key);
+                return emitted;
+            }
+        }
+        if (!rx_ok and !self.rx_paused.load(.acquire)) {
+            self.rx_paused.store(true, .release);
+            self.disarmAllTcpRead();
+        } else {
+            self.updateTcpReactor(flow, rx_ok);
+        }
+        return emitted;
+    }
+
+    fn serviceTimersAndIdle(self: *MiniNat, now_s: i64, now_ns: i64, sweep_idle: bool) bool {
+        var emitted = false;
+        if (sweep_idle) {
+            self.reapIdleUdp(now_s);
+            self.reapIdleIcmp(now_s);
+        }
+        var remove_keys: [TCP_FLOW_MAX]TcpKey = undefined;
+        var remove_count: usize = 0;
+        var iter = self.tcp_flows.iterator();
+        while (iter.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const flow = entry.value_ptr;
+            const idle = sweep_idle and (now_s - flow.last_used > TCP_IDLE_TIMEOUT_S);
+            const idle_exempt = flow.state == .established and isInbound(key);
+            if (flow.state == .closed or (idle and !idle_exempt)) {
+                if (flow.state != .closed) {
+                    if (self.tcpSendRst(key, flow.rcv_nxt)) emitted = true;
+                }
+                remove_keys[remove_count] = key;
+                remove_count += 1;
+                continue;
+            }
+            if (self.serviceTcpTimers(key, flow, now_s, now_ns)) emitted = true;
+            if (self.advanceTcpClose(key, flow, now_s)) |res| {
+                if (res.emitted) emitted = true;
+                if (res.remove) {
+                    remove_keys[remove_count] = key;
+                    remove_count += 1;
+                }
+            }
+        }
+        for (remove_keys[0..remove_count]) |key| _ = self.removeTcpFlow(key);
+        return emitted;
+    }
+
+    fn reapIdleUdp(self: *MiniNat, now_s: i64) void {
+        var expired: [UDP_FLOW_MAX]UdpKey = undefined;
+        var count: usize = 0;
+        var iter = self.udp_flows.iterator();
+        while (iter.next()) |entry| {
+            if (now_s - entry.value_ptr.last_used > UDP_IDLE_TIMEOUT_S) {
+                expired[count] = entry.key_ptr.*;
+                count += 1;
+            }
+        }
+        for (expired[0..count]) |key| self.removeUdpFlow(key);
+    }
+
+    fn reapIdleIcmp(self: *MiniNat, now_s: i64) void {
+        var expired: [ICMP_FLOW_MAX]IcmpKey = undefined;
+        var count: usize = 0;
+        var iter = self.icmp_flows.iterator();
+        while (iter.next()) |entry| {
+            if (now_s - entry.value_ptr.last_used > ICMP_IDLE_TIMEOUT_S) {
+                expired[count] = entry.key_ptr.*;
+                count += 1;
+            }
+        }
+        for (expired[0..count]) |key| self.removeIcmpFlow(key);
+    }
+
+    fn pumpUdpFlow(self: *MiniNat, key: UdpKey, buf: []u8, now_s: i64) bool {
+        const flow = self.udp_flows.getPtr(key) orelse return false;
+        var emitted = false;
+        var drained: usize = 0;
+        while (drained < DGRAM_DRAIN_MAX) : (drained += 1) {
+            const n = net_compat.recvfrom(flow.socket, buf, 0, null, null) catch |err| {
+                if (err != error.WouldBlock) self.removeUdpFlow(key);
+                return emitted;
+            };
+            if (n == 0) break;
+            flow.last_used = now_s;
+            self.replyUdp(key, buf[0..n]);
+            emitted = true;
+        }
+        return emitted;
+    }
+
+    fn pumpIcmpFlow(self: *MiniNat, key: IcmpKey, buf: []u8, now_s: i64) bool {
+        const flow = self.icmp_flows.getPtr(key) orelse return false;
+        var emitted = false;
+        var drained: usize = 0;
+        while (drained < DGRAM_DRAIN_MAX) : (drained += 1) {
+            const n = net_compat.recvfrom(flow.socket, buf, 0, null, null) catch |err| {
+                if (err != error.WouldBlock) self.removeIcmpFlow(key);
+                return emitted;
+            };
+            if (n == 0) break;
+            flow.last_used = now_s;
+            self.handleIcmpSocketReply(key, flow.last_seq, buf[0..n]);
+            emitted = true;
+        }
+        return emitted;
+    }
+
+    fn completeTcpConnect(self: *MiniNat, key: TcpKey, flow: *TcpFlow, now_s: i64) bool {
+        net_compat.getsockoptError(flow.socket) catch {
+            const emitted = self.tcpSendRst(key, flow.rcv_nxt);
+            _ = self.removeTcpFlow(key);
+            return emitted;
+        };
+        if (flow.flags.wscale_negotiated) {
+            self.tcpSendSynWithWscale(key, flow.snd_nxt, flow.rcv_nxt, TCP_SYN | TCP_ACK);
+        } else {
+            _ = self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_SYN | TCP_ACK, &.{});
+        }
+        flow.snd_nxt +%= 1;
+        flow.state = .established;
+        flow.last_used = now_s;
+        const rx_ok = !self.rx_paused.load(.acquire);
+        self.updateTcpReactor(flow, rx_ok);
+        return true;
+    }
+
+    const TcpStepResult = struct {
+        emitted: bool = false,
+        remove: bool = false,
+    };
+
+    /// Batch-drain up to min(window_room, buf_room, recv_buf.len) bytes from
+    /// a ready host TCP socket in one recv() syscall and emit all resulting
+    /// MSS segments (or one GSO super-segment when gso_enabled).
+    fn drainTcpSocket(
+        self: *MiniNat,
+        key: TcpKey,
+        flow: *TcpFlow,
+        recv_buf: []u8,
+        now_s: i64,
+        now_ns: i64,
+        rx_ok: *bool,
+    ) TcpStepResult {
+        var result = TcpStepResult{};
+        const in_flight = flow.snd_nxt -% flow.snd_una;
+        const eff_wnd: u32 = @min(@max(flow.snd_wnd, @as(u32, 1)), @as(u32, SND_BUF_MAX));
+        if (!rx_ok.* or flow.flags.host_eof or in_flight >= eff_wnd or
+            flow.snd_buf.len >= SND_BUF_MAX) return result;
+
+        const window_room: usize = @intCast(eff_wnd - in_flight);
+        const buf_room: usize = SND_BUF_MAX - flow.snd_buf.len;
+        const cap_limit: usize = if (self.gso_enabled)
+            @min(recv_buf.len, TCP_GSO_MAX_PAYLOAD)
+        else
+            @min(recv_buf.len, TCP_RECV_BATCH_MAX);
+        const want = @min(@min(window_room, buf_room), cap_limit);
+        if (want == 0) return result;
+
+        const n = net_compat.recv(flow.socket, recv_buf[0..want], 0) catch |e| {
+            if (e != error.WouldBlock) {
+                result.emitted = self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_RST | TCP_ACK, &.{});
+                result.remove = true;
+            }
+            return result;
+        };
+        if (n == 0) {
+            flow.flags.host_eof = true;
+            return result;
+        }
+        const data = recv_buf[0..n];
+        if (!flow.snd_buf.append(data)) return result;
+
+        // Only emit GSO super-frames when the full Ethernet frame exceeds 1514 bytes
+        // (data.len > 1460), matching virtio-net's F_NEEDS_CSUM | GSO_TCPV4 threshold.
+        if (self.gso_enabled and ETH_HDR + 20 + 20 + data.len > 1514) {
+            self.tcpSendGso(key, flow.snd_nxt, flow.rcv_nxt, TCP_PSH | TCP_ACK, data);
+            flow.snd_nxt +%= @intCast(data.len);
+        } else {
+            var offset: usize = 0;
+            while (offset < data.len) {
+                const seg_len = @min(data.len - offset, TCP_MSS);
+                const is_last = (offset + seg_len) == data.len;
+                const seg_flags: u8 = if (is_last) TCP_PSH | TCP_ACK else TCP_ACK;
+                _ = self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, seg_flags, data[offset..][0..seg_len]);
+                flow.snd_nxt +%= @intCast(seg_len);
+                offset += seg_len;
+            }
+        }
+        clearPendingAck(flow);
+        if (flow.rt_deadline_ns == 0) flow.rt_deadline_ns = now_ns + flow.rto_ns;
+        flow.last_used = now_s;
+        result.emitted = true;
+        if (self.rx_ready) |check| rx_ok.* = check.call();
+        return result;
+    }
+
+    fn serviceTcpTimers(
+        self: *MiniNat,
+        key: TcpKey,
+        flow: *TcpFlow,
+        now_s: i64,
+        now_ns: i64,
+    ) bool {
+        var emitted = false;
+        if (flow.state == .syn_to_guest) {
+            if (flow.rt_deadline_ns != 0 and now_ns >= flow.rt_deadline_ns) {
+                self.tcpSendSynWithWscale(key, flow.snd_una, 0, TCP_SYN);
+                flow.rto_ns = @min(flow.rto_ns * 2, MAX_RTO_NS);
+                flow.rt_deadline_ns = now_ns + flow.rto_ns;
+                emitted = true;
+            }
+            return emitted;
+        }
+        if (flow.snd_buf.len > 0 and flow.rt_deadline_ns != 0 and now_ns >= flow.rt_deadline_ns) {
+            const payload = flow.snd_buf.prefixParts(TCP_MSS);
+            if (self.tcpSendParts(
+                key,
+                flow.snd_una,
+                flow.rcv_nxt,
+                TCP_PSH | TCP_ACK,
+                payload.first,
+                payload.second,
+            )) emitted = true;
+            clearPendingAck(flow);
+            flow.rto_ns = @min(flow.rto_ns * 2, MAX_RTO_NS);
+            flow.rt_deadline_ns = now_ns + flow.rto_ns;
+            flow.last_used = now_s;
+        }
+        if (flow.flags.ack_pending and now_ns >= flow.ack_deadline_ns) {
+            if (self.tcpSendAck(key, flow)) emitted = true;
+            clearPendingAck(flow);
+        }
+        return emitted;
+    }
+
+    fn advanceTcpClose(self: *MiniNat, key: TcpKey, flow: *TcpFlow, now_s: i64) ?TcpStepResult {
+        if (flow.flags.host_eof and flow.flags.guest_eof and
+            !flow.flags.fin_sent and flow.snd_buf.len == 0 and
+            flow.snd_una == flow.snd_nxt)
+        {
+            const emitted = self.tcpSendRst(key, flow.rcv_nxt);
+            return .{ .emitted = emitted, .remove = true };
+        }
+        if (flow.flags.host_eof and !flow.flags.fin_sent and
+            flow.snd_buf.len == 0 and flow.snd_una == flow.snd_nxt)
+        {
+            const emitted = self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_FIN | TCP_ACK, &.{});
+            clearPendingAck(flow);
+            flow.snd_nxt +%= 1;
+            flow.flags.fin_sent = true;
+            flow.last_used = now_s;
+            return .{ .emitted = emitted, .remove = false };
+        }
+        if (flow.flags.host_eof and flow.flags.guest_eof and
+            flow.flags.fin_sent and flow.snd_una == flow.snd_nxt)
+        {
+            return .{ .emitted = false, .remove = true };
+        }
+        return null;
     }
 
     fn pumpUdp(self: *MiniNat, buf: []u8) void {
         const now = nowSeconds();
-        var expired: ?UdpKey = null;
-        var iter = self.udp_flows.iterator();
-        while (iter.next()) |entry| {
-            const key = entry.key_ptr.*;
-            const flow = entry.value_ptr;
-            if (now - flow.last_used > UDP_IDLE_TIMEOUT_S) {
-                expired = key;
-                continue;
-            }
-            const n = net_compat.recvfrom(flow.socket, buf, 0, null, null) catch |err| {
-                if (err != error.WouldBlock) expired = key;
-                continue;
-            };
-            if (n == 0) continue;
-            flow.last_used = now;
-            self.replyUdp(key, buf[0..n]);
+        self.reapIdleUdp(now);
+        var keys: [UDP_FLOW_MAX]UdpKey = undefined;
+        var count: usize = 0;
+        var iter = self.udp_flows.keyIterator();
+        while (iter.next()) |key_ptr| {
+            keys[count] = key_ptr.*;
+            count += 1;
         }
-        if (expired) |key| {
-            if (self.udp_flows.fetchRemove(key)) |entry| {
-                net_compat.socketClose(entry.value.socket);
-            }
-        }
+        for (keys[0..count]) |key| _ = self.pumpUdpFlow(key, buf, now);
     }
 
     fn pumpIcmp(self: *MiniNat, buf: []u8) void {
         const now = nowSeconds();
-        var expired: ?IcmpKey = null;
-        var iter = self.icmp_flows.iterator();
-        while (iter.next()) |entry| {
-            const key = entry.key_ptr.*;
-            const flow = entry.value_ptr;
-            if (now - flow.last_used > ICMP_IDLE_TIMEOUT_S) {
-                expired = key;
-                continue;
-            }
-            const n = net_compat.recvfrom(flow.socket, buf, 0, null, null) catch |err| {
-                if (err != error.WouldBlock) expired = key;
-                continue;
-            };
-            if (n == 0) continue;
-            flow.last_used = now;
-            self.handleIcmpSocketReply(key, flow.last_seq, buf[0..n]);
+        self.reapIdleIcmp(now);
+        var keys: [ICMP_FLOW_MAX]IcmpKey = undefined;
+        var count: usize = 0;
+        var iter = self.icmp_flows.keyIterator();
+        while (iter.next()) |key_ptr| {
+            keys[count] = key_ptr.*;
+            count += 1;
         }
-        if (expired) |key| {
-            if (self.icmp_flows.fetchRemove(key)) |entry| {
-                net_compat.socketClose(entry.value.socket);
-            }
-        }
+        for (keys[0..count]) |key| _ = self.pumpIcmpFlow(key, buf, now);
     }
 
-    /// Service TCP flows: complete connects (SYN-ACK), relay host data to
-    /// the guest, propagate close. Caller holds flows_mutex. Returns true
-    /// if any work happened. Removals are collected and applied after
-    /// iteration so connection churn cannot fill the bounded flow table.
+    /// Service all TCP flows directly (used by unit tests without pollLoop).
+    /// Caller holds flows_mutex. Returns true if any work happened.
     fn pumpTcp(self: *MiniNat, buf: []u8) bool {
         var work = false;
         const now = nowSeconds();
@@ -1030,37 +1858,21 @@ pub const MiniNat = struct {
         var remove_keys: [TCP_FLOW_MAX]TcpKey = undefined;
         var remove_count: usize = 0;
 
-        // Back-pressure: if the guest RX queue is backed up, don't pull
-        // more host data this pass (connect completion and close still
-        // proceed). Leaves data in the host socket → real sender throttles.
-        const rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
-
+        var rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
         var iter = self.tcp_flows.iterator();
         while (iter.next()) |entry| {
             const key = entry.key_ptr.*;
             const flow = entry.value_ptr;
 
-            // Established inbound (forwarded) flows are exempt from idle
-            // reaping: a quiet SSH session is legitimate idle, and reaping
-            // it used to wedge the guest side silently. Their accepted
-            // sockets carry SO_KEEPALIVE, so a vanished host peer still
-            // surfaces as a socket error and is reaped through the recv
-            // path below.
             const idle = now - flow.last_used > TCP_IDLE_TIMEOUT_S;
             const idle_exempt = flow.state == .established and isInbound(key);
             if (flow.state == .closed or (idle and !idle_exempt)) {
-                // On idle expiry the guest still believes the connection
-                // is alive — RST it so it learns immediately instead of
-                // keeping a half-dead flow around.
-                if (flow.state != .closed) self.tcpSendRst(key, flow.rcv_nxt);
+                if (flow.state != .closed) _ = self.tcpSendRst(key, flow.rcv_nxt);
                 remove_keys[remove_count] = key;
                 remove_count += 1;
                 continue;
             }
-
             if (flow.state == .connecting) {
-                // A nonblocking connect completes when the socket becomes
-                // writable; only then is SO_ERROR meaningful.
                 var pfd = [_]std.posix.pollfd{.{
                     .fd = flow.socket,
                     .events = std.posix.POLL.OUT,
@@ -1068,42 +1880,31 @@ pub const MiniNat = struct {
                 }};
                 const ready = std.posix.poll(&pfd, 0) catch 0;
                 if (ready == 0 or (pfd[0].revents & std.posix.POLL.OUT) == 0) continue;
-
                 net_compat.getsockoptError(flow.socket) catch {
-                    self.tcpSendRst(key, flow.rcv_nxt);
+                    _ = self.tcpSendRst(key, flow.rcv_nxt);
                     remove_keys[remove_count] = key;
                     remove_count += 1;
                     continue;
                 };
-                // Connected: SYN-ACK, then our seq advances past the SYN.
-                self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_SYN | TCP_ACK, &.{});
+                if (flow.flags.wscale_negotiated) {
+                    self.tcpSendSynWithWscale(key, flow.snd_nxt, flow.rcv_nxt, TCP_SYN | TCP_ACK);
+                } else {
+                    _ = self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_SYN | TCP_ACK, &.{});
+                }
                 flow.snd_nxt +%= 1;
                 flow.state = .established;
                 flow.last_used = now;
                 work = true;
                 continue;
             }
-
-            // Inbound handshake in flight: retry the synthetic SYN. Docker
-            // conntrack or a temporarily full guest RX queue may drop the
-            // first one; leaving the host flow eventless would otherwise
-            // sleep until the five-minute idle reap.
             if (flow.state == .syn_to_guest) {
-                if (now_ns >= flow.rt_deadline_ns) {
-                    self.tcpSend(key, flow.snd_una, 0, TCP_SYN, &.{});
-                    flow.rto_ns = @min(flow.rto_ns * 2, MAX_RTO_NS);
-                    flow.rt_deadline_ns = now_ns + flow.rto_ns;
-                    work = true;
-                }
+                if (self.serviceTcpTimers(key, flow, now, now_ns)) work = true;
                 continue;
             }
 
-            // (1) Retransmit the oldest unacked segment if its timer fired.
-            // A single frame, well under the hard RX cap, so it goes even
-            // when rx_ok is false — retransmission must always make progress.
             if (flow.snd_buf.len > 0 and flow.rt_deadline_ns != 0 and now_ns >= flow.rt_deadline_ns) {
                 const payload = flow.snd_buf.prefixParts(TCP_MSS);
-                self.tcpSendParts(
+                _ = self.tcpSendParts(
                     key,
                     flow.snd_una,
                     flow.rcv_nxt,
@@ -1118,91 +1919,30 @@ pub const MiniNat = struct {
                 work = true;
             }
 
-            // (2) Send new host data, bounded by the guest's advertised
-            // receive window AND our send buffer — this is the flow control
-            // whose absence let bulk downloads overrun the guest and stall.
-            // Skip when the RX ring is backed up (no drop: the data stays in
-            // the host socket, so the real sender is throttled).
-            const in_flight = flow.snd_nxt -% flow.snd_una;
-            const eff_wnd: u32 = @min(@max(flow.snd_wnd, @as(u32, 1)), @as(u32, SND_BUF_MAX));
-            const buffered: u32 = @intCast(flow.snd_buf.len);
-            if (rx_ok and !flow.flags.host_eof and in_flight < eff_wnd and
-                buffered < SND_BUF_MAX)
-            {
-                const window_room = eff_wnd - in_flight;
-                const buf_room: u32 = @intCast(SND_BUF_MAX - flow.snd_buf.len);
-                const want: usize = @min(@min(@as(u32, TCP_MSS), window_room), buf_room);
-                const n = net_compat.recv(flow.socket, buf[0..want], 0) catch |e| {
-                    if (e != error.WouldBlock) {
-                        self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_RST | TCP_ACK, &.{});
-                        remove_keys[remove_count] = key;
-                        remove_count += 1;
-                    }
-                    continue;
-                };
-                if (n == 0) {
-                    // Host EOF: stop reading, drain snd_buf, then FIN below.
-                    flow.flags.host_eof = true;
-                } else {
-                    if (!flow.snd_buf.append(buf[0..n])) continue;
-                    self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_PSH | TCP_ACK, buf[0..n]);
-                    clearPendingAck(flow);
-                    flow.snd_nxt +%= @intCast(n);
-                    if (flow.rt_deadline_ns == 0) flow.rt_deadline_ns = now_ns + flow.rto_ns;
-                    flow.last_used = now;
-                    work = true;
-                }
+            const drained = self.drainTcpSocket(key, flow, buf, now, now_ns, &rx_ok);
+            if (drained.emitted) work = true;
+            if (drained.remove) {
+                remove_keys[remove_count] = key;
+                remove_count += 1;
+                continue;
             }
 
-            // Keep-alive request traffic normally piggybacks this ACK in the
-            // host-data path above. Quiet flows still receive a bounded ACK.
             if (flow.flags.ack_pending and now_ns >= flow.ack_deadline_ns) {
-                self.tcpSendAck(key, flow);
+                _ = self.tcpSendAck(key, flow);
                 clearPendingAck(flow);
                 work = true;
             }
-
-            // (3) Host half-closed and everything acked → FIN. Keep the flow
-            // until the guest sends its response and closes its half too.
-            // Once both peers closed and all response bytes are safely
-            // acknowledged, RST tears down the guest TCP state without
-            // leaving millions of short HTTP connections in TIME_WAIT.
-            if (flow.flags.host_eof and flow.flags.guest_eof and
-                !flow.flags.fin_sent and flow.snd_buf.len == 0 and
-                flow.snd_una == flow.snd_nxt)
-            {
-                self.tcpSendRst(key, flow.rcv_nxt);
-                remove_keys[remove_count] = key;
-                remove_count += 1;
-                continue;
-            }
-            if (flow.flags.host_eof and !flow.flags.fin_sent and
-                flow.snd_buf.len == 0 and flow.snd_una == flow.snd_nxt)
-            {
-                self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_FIN | TCP_ACK, &.{});
-                clearPendingAck(flow);
-                flow.snd_nxt +%= 1;
-                flow.flags.fin_sent = true;
-                flow.last_used = now;
-                work = true;
-            }
-            if (flow.flags.host_eof and flow.flags.guest_eof and
-                flow.flags.fin_sent and
-                flow.snd_una == flow.snd_nxt)
-            {
-                remove_keys[remove_count] = key;
-                remove_count += 1;
-                continue;
+            if (self.advanceTcpClose(key, flow, now)) |res| {
+                if (res.emitted) work = true;
+                if (res.remove) {
+                    remove_keys[remove_count] = key;
+                    remove_count += 1;
+                }
             }
         }
 
         for (remove_keys[0..remove_count]) |key| {
-            if (self.tcp_flows.fetchRemove(key)) |entry| {
-                var v = entry.value;
-                net_compat.socketClose(v.socket);
-                self.releaseTcpSendBuffer(&v.snd_buf);
-                work = true;
-            }
+            if (self.removeTcpFlow(key)) work = true;
         }
         return work;
     }
@@ -1213,43 +1953,51 @@ pub const MiniNat = struct {
     fn pumpAccept(self: *MiniNat) bool {
         var work = false;
         for (self.listeners.items) |l| {
-            while (true) {
-                const sock = net_compat.accept(l.socket) catch break;
-                if (self.inbound_activity) |activity| activity.call();
-                if (self.tcp_flows.count() >= TCP_FLOW_MAX) {
-                    net_compat.socketClose(sock);
-                    break;
-                }
-                // Inbound flows never idle-reap once established (see
-                // pumpTcp); kernel keepalive is what eventually detects a
-                // peer that vanished without closing.
-                net_compat.setKeepAlive(sock);
-                const key = self.allocInboundKey(l.guest_port) orelse {
-                    net_compat.socketClose(sock);
-                    break;
-                };
-                var flow = TcpFlow{
-                    .socket = sock,
-                    .state = .syn_to_guest,
-                    .snd_nxt = 0x2000,
-                    .snd_una = 0x2000,
-                    .rt_deadline_ns = nowNanos() + INITIAL_RTO_NS,
-                    .rcv_nxt = 0, // learned from the guest's SYN-ACK
-                    .last_used = nowSeconds(),
-                };
-                flow.snd_buf = self.createTcpSendBuffer() catch {
-                    net_compat.socketClose(sock);
-                    break;
-                };
-                self.tcp_flows.put(key, flow) catch {
-                    self.releaseTcpSendBuffer(&flow.snd_buf);
-                    net_compat.socketClose(sock);
-                    break;
-                };
-                self.tcpSend(key, 0x2000, 0, TCP_SYN, &.{});
-                self.tcp_flows.getPtr(key).?.snd_nxt +%= 1; // SYN consumes a seq
-                work = true;
+            if (self.pumpAcceptListener(l)) work = true;
+        }
+        return work;
+    }
+
+    fn pumpAcceptListener(self: *MiniNat, l: Listener) bool {
+        var work = false;
+        while (true) {
+            const sock = net_compat.accept(l.socket) catch break;
+            if (self.inbound_activity) |activity| activity.call();
+            if (self.tcp_flows.count() >= TCP_FLOW_MAX) {
+                net_compat.socketClose(sock);
+                break;
             }
+            // Inbound flows never idle-reap once established (see
+            // pumpTcp); kernel keepalive is what eventually detects a
+            // peer that vanished without closing.
+            net_compat.setKeepAlive(sock);
+            const key = self.allocInboundKey(l.guest_port) orelse {
+                net_compat.socketClose(sock);
+                break;
+            };
+            var flow = TcpFlow{
+                .socket = sock,
+                .state = .syn_to_guest,
+                .snd_nxt = 0x2000,
+                .snd_una = 0x2000,
+                .rt_deadline_ns = nowNanos() + INITIAL_RTO_NS,
+                .rcv_nxt = 0, // learned from the guest's SYN-ACK
+                .last_used = nowSeconds(),
+            };
+            flow.snd_buf = self.createTcpSendBuffer() catch {
+                net_compat.socketClose(sock);
+                break;
+            };
+            self.tcp_flows.put(key, flow) catch {
+                self.releaseTcpSendBuffer(&flow.snd_buf);
+                net_compat.socketClose(sock);
+                break;
+            };
+            const stored = self.tcp_flows.getPtr(key).?;
+            self.registerTcpFlow(key, stored, false);
+            self.tcpSendSynWithWscale(key, 0x2000, 0, TCP_SYN);
+            stored.snd_nxt +%= 1; // SYN consumes a seq
+            work = true;
         }
         return work;
     }
@@ -1400,9 +2148,30 @@ pub const MiniNat = struct {
     const TCP_PSH: u8 = 0x08;
     const TCP_ACK: u8 = 0x10;
 
-    fn handleTcp(self: *MiniNat, frame: []const u8, ihl: usize) void {
+    /// Parse RFC 7323 TCP Window Scale option (Kind=3, Length=3) from TCP options.
+    fn parseTcpWindowScale(options: []const u8) ?u4 {
+        var i: usize = 0;
+        while (i < options.len) {
+            const kind = options[i];
+            if (kind == 0) break; // EOL
+            if (kind == 1) {
+                i += 1; // NOP
+                continue;
+            }
+            if (i + 1 >= options.len) break;
+            const len = options[i + 1];
+            if (len < 2 or i + len > options.len) break;
+            if (kind == 3 and len == 3) {
+                return @intCast(@min(options[i + 2], 14));
+            }
+            i += len;
+        }
+        return null;
+    }
+
+    fn handleTcp(self: *MiniNat, frame: []const u8, ihl: usize) bool {
         const tcp_off = ETH_HDR + ihl;
-        if (frame.len < tcp_off + 20) return;
+        if (frame.len < tcp_off + 20) return false;
         const ip = frame[ETH_HDR..];
         const dst_ip = ip[16..20];
         // On-net destinations are never proxied outbound — but replies on
@@ -1418,8 +2187,15 @@ pub const MiniNat = struct {
         const data_off: usize = @as(usize, (tcp[12] >> 4)) * 4;
         const flags = tcp[13];
         const wnd: u32 = std.mem.readInt(u16, tcp[14..16], .big);
-        if (tcp_off + data_off > frame.len) return;
-        const payload = frame[tcp_off + data_off ..];
+        if (data_off < 20 or tcp_off + data_off > frame.len) return false;
+
+        const ip_total: usize = std.mem.readInt(u16, ip[2..4], .big);
+        const frame_end: usize = if (ip_total >= ihl + data_off and ETH_HDR + ip_total <= frame.len)
+            ETH_HDR + ip_total
+        else
+            frame.len;
+        const payload = frame[tcp_off + data_off .. frame_end];
+        const options = tcp[20..data_off];
 
         const key = TcpKey{
             .guest_port = src_port,
@@ -1435,8 +2211,11 @@ pub const MiniNat = struct {
         }
 
         if (flags & TCP_SYN != 0 and flags & TCP_ACK == 0) {
-            if (!on_net) poll_set_changed = self.tcpOpen(key, seq);
-            return;
+            if (!on_net) {
+                const guest_ws = parseTcpWindowScale(options);
+                poll_set_changed = self.tcpOpen(key, seq, wnd, guest_ws);
+            }
+            return false;
         }
 
         const flow = self.tcp_flows.getPtr(key) orelse {
@@ -1444,40 +2223,53 @@ pub const MiniNat = struct {
             // (Not for on-net packets — the gateway itself runs no
             // services; silence matches the old drop behavior.)
             if (!on_net and flags & TCP_RST == 0) {
-                self.tcpSendRst(key, seq + @as(u32, @intCast(payload.len)));
+                return self.tcpSendRst(key, seq +% @as(u32, @intCast(payload.len)));
             }
-            return;
+            return false;
         };
         flow.last_used = nowSeconds();
 
         if (flags & TCP_RST != 0) {
-            net_compat.socketClose(flow.socket);
-            if (self.tcp_flows.fetchRemove(key)) |entry| {
-                var v = entry.value;
-                self.releaseTcpSendBuffer(&v.snd_buf);
-                poll_set_changed = true;
-            }
-            return;
+            if (self.removeTcpFlow(key)) poll_set_changed = true;
+            return false;
         }
 
         // Inbound flow: the guest's SYN-ACK completes the handshake.
         if (flow.state == .syn_to_guest) {
             if (flags & TCP_SYN != 0 and flags & TCP_ACK != 0) {
                 flow.rcv_nxt = seq +% 1; // guest SYN consumes a seq
-                flow.snd_wnd = @max(wnd, 1);
+                if (parseTcpWindowScale(options)) |ws| {
+                    flow.snd_wscale = ws;
+                    flow.flags.wscale_negotiated = true;
+                }
+                flow.snd_wnd = @max(wnd, 1); // SYN-ACK window is unscaled (RFC 7323)
+                flow.snd_una = flow.snd_nxt;
                 flow.rt_deadline_ns = 0;
                 flow.rto_ns = INITIAL_RTO_NS;
                 flow.state = .established;
-                self.tcpSendAck(key, flow);
+                const emitted = self.tcpSendAck(key, flow);
+                self.updateTcpReactor(flow, !self.rx_paused.load(.acquire));
                 poll_set_changed = true;
+                return emitted;
             }
-            return;
+            return false;
         }
+
+        var emitted = false;
 
         // Process the guest's acknowledgement of host→guest data: free
         // acked bytes from the retransmit buffer and track the guest's
         // advertised receive window (the flow control we must honor).
-        if (flags & TCP_ACK != 0) self.processGuestAck(key, flow, ack, wnd);
+        if (flags & TCP_ACK != 0) {
+            const was_poll_read = flow.flags.poll_read;
+            if (self.processGuestAck(key, flow, ack, wnd)) emitted = true;
+            const rx_paused = self.rx_paused.load(.acquire);
+            if (rx_paused) {
+                poll_set_changed = true;
+            } else if (!was_poll_read and tcpCanReceiveFromHost(flow)) {
+                self.updateTcpReactor(flow, true);
+            }
+        }
 
         // Relay any guest payload to the host socket (only new bytes, and
         // only once the host side is connected). One non-blocking send;
@@ -1490,11 +2282,16 @@ pub const MiniNat = struct {
                 const ack_was_pending = flow.flags.ack_pending;
                 flow.rcv_nxt +%= @intCast(sent);
                 if (ack_was_pending) {
-                    self.tcpSendAck(key, flow);
+                    if (self.tcpSendAck(key, flow)) emitted = true;
                     clearPendingAck(flow);
                 } else {
+                    const deadline = nowNanos() + DELAYED_ACK_NS;
                     flow.flags.ack_pending = true;
-                    flow.ack_deadline_ns = nowNanos() + DELAYED_ACK_NS;
+                    flow.ack_deadline_ns = deadline;
+                    const current_poll = self.poll_deadline_ns.load(.acquire);
+                    if (current_poll == 0 or deadline < current_poll) {
+                        poll_set_changed = true;
+                    }
                 }
             }
             // If sent < payload.len, we simply don't ACK the tail; the
@@ -1509,19 +2306,32 @@ pub const MiniNat = struct {
         {
             flow.rcv_nxt +%= 1; // FIN consumes a sequence number
             net_compat.shutdown(flow.socket, .send) catch {};
-            self.tcpSendAck(key, flow);
+            if (self.tcpSendAck(key, flow)) emitted = true;
             clearPendingAck(flow);
             flow.flags.guest_eof = true;
             flow.state = .fin_wait;
             poll_set_changed = true;
         }
+
+        // Advance host-EOF FIN emission or final teardown immediately when a
+        // guest ACK drains snd_buf or a guest FIN completes a mutual close, so
+        // flows never stall waiting for an armed reactor event or idle timeout.
+        if (self.advanceTcpClose(key, flow, nowSeconds())) |res| {
+            if (res.emitted) emitted = true;
+            if (res.remove) {
+                _ = self.removeTcpFlow(key);
+                return emitted;
+            }
+        }
+        return emitted;
     }
 
     /// Apply a guest ACK to a flow's host→guest send state: retire acked
     /// bytes from the retransmit buffer, track the advertised window, and
     /// fast-retransmit on the third duplicate ACK. Caller holds flows_mutex.
-    fn processGuestAck(self: *MiniNat, key: TcpKey, flow: *TcpFlow, ack: u32, wnd: u32) void {
-        flow.snd_wnd = @max(wnd, 1);
+    fn processGuestAck(self: *MiniNat, key: TcpKey, flow: *TcpFlow, ack: u32, wnd: u32) bool {
+        const scaled_wnd = @as(u32, wnd) << flow.snd_wscale;
+        flow.snd_wnd = @max(scaled_wnd, 1);
         const outstanding = flow.snd_nxt -% flow.snd_una;
         const acked = ack -% flow.snd_una;
 
@@ -1532,7 +2342,7 @@ pub const MiniNat = struct {
                 flow.dup_acks +%= 1;
                 if (flow.dup_acks >= 3 and flow.snd_buf.len > 0) {
                     const payload = flow.snd_buf.prefixParts(TCP_MSS);
-                    self.tcpSendParts(
+                    const emitted = self.tcpSendParts(
                         key,
                         flow.snd_una,
                         flow.rcv_nxt,
@@ -1543,12 +2353,13 @@ pub const MiniNat = struct {
                     clearPendingAck(flow);
                     flow.rt_deadline_ns = nowNanos() + flow.rto_ns;
                     flow.dup_acks = 0;
+                    return emitted;
                 }
             }
-            return;
+            return false;
         }
         // Ignore acks for data we never sent (stale or wrapped).
-        if (acked > outstanding) return;
+        if (acked > outstanding) return false;
 
         // New data acknowledged — drop it from the front of the buffer.
         const drop = @min(@as(usize, acked), flow.snd_buf.len);
@@ -1557,6 +2368,7 @@ pub const MiniNat = struct {
         flow.dup_acks = 0;
         flow.rto_ns = INITIAL_RTO_NS; // forward progress resets the backoff
         flow.rt_deadline_ns = if (flow.snd_una == flow.snd_nxt) 0 else nowNanos() + flow.rto_ns;
+        return false;
     }
 
     /// One non-blocking send; returns bytes accepted by the socket (0 on
@@ -1577,7 +2389,23 @@ pub const MiniNat = struct {
         return 0; // EAGAIN / ENOTCONN / EPIPE / ECONNRESET
     }
 
-    fn tcpOpen(self: *MiniNat, key: TcpKey, guest_seq: u32) bool {
+    fn tcpOpen(
+        self: *MiniNat,
+        key: TcpKey,
+        guest_seq: u32,
+        guest_wnd: u32,
+        guest_wscale: ?u4,
+    ) bool {
+        if (self.tcp_flows.getPtr(key)) |existing| {
+            // Ignore retransmitted SYN while the matching connect is in flight;
+            // otherwise tear down the stale flow before opening a fresh one so
+            // sockets, tcp_slots, and pooled send buffers never leak.
+            if (existing.state == .connecting and existing.rcv_nxt == guest_seq +% 1) {
+                existing.last_used = nowSeconds();
+                return false;
+            }
+            _ = self.removeTcpFlow(key);
+        }
         if (self.tcp_flows.count() >= TCP_FLOW_MAX) return false;
 
         const sock = net_compat.socketCreate(
@@ -1603,10 +2431,13 @@ pub const MiniNat = struct {
         var flow = TcpFlow{
             .socket = sock,
             .state = .connecting,
+            .snd_wscale = guest_wscale orelse 0,
             .snd_nxt = 0x1000,
             .snd_una = 0x1000,
+            .snd_wnd = @max(guest_wnd, 1),
             .rcv_nxt = guest_seq +% 1, // SYN consumes a sequence number
             .last_used = nowSeconds(),
+            .flags = .{ .wscale_negotiated = guest_wscale != null },
         };
         flow.snd_buf = self.createTcpSendBuffer() catch {
             net_compat.socketClose(sock);
@@ -1617,13 +2448,15 @@ pub const MiniNat = struct {
             net_compat.socketClose(sock);
             return false;
         };
+        const stored = self.tcp_flows.getPtr(key).?;
+        self.registerTcpFlow(key, stored, !self.rx_paused.load(.acquire));
         // SYN-ACK is sent once the host connect completes (pollLoop).
         return true;
     }
 
     /// Send a bare ACK for the current rcv_nxt/snd_nxt.
-    fn tcpSendAck(self: *MiniNat, key: TcpKey, flow: *TcpFlow) void {
-        self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_ACK, &.{});
+    fn tcpSendAck(self: *MiniNat, key: TcpKey, flow: *TcpFlow) bool {
+        return self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_ACK, &.{});
     }
 
     fn clearPendingAck(flow: *TcpFlow) void {
@@ -1631,8 +2464,128 @@ pub const MiniNat = struct {
         flow.ack_deadline_ns = 0;
     }
 
-    fn tcpSendRst(self: *MiniNat, key: TcpKey, ack: u32) void {
-        self.tcpSend(key, 0, ack, TCP_RST | TCP_ACK, &.{});
+    fn tcpSendRst(self: *MiniNat, key: TcpKey, ack: u32) bool {
+        return self.tcpSend(key, 0, ack, TCP_RST | TCP_ACK, &.{});
+    }
+
+    /// Emit a SYN or SYN-ACK carrying the 4-byte RFC 7323 Window Scale option.
+    fn tcpSendSynWithWscale(
+        self: *MiniNat,
+        key: TcpKey,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+    ) void {
+        const total = ETH_HDR + 20 + 24;
+        var fallback: [ETH_HDR + 20 + 24]u8 = undefined;
+        const reply_buffer = self.acquireReply(&fallback, total) orelse return;
+        const out = reply_buffer.frame;
+
+        @memcpy(out[0..6], &GUEST_MAC);
+        @memcpy(out[6..12], &GATEWAY_MAC);
+        std.mem.writeInt(u16, out[12..14], ETHERTYPE_IP, .big);
+
+        const ip = out[ETH_HDR..];
+        @memset(ip[0..20], 0);
+        ip[0] = 0x45;
+        std.mem.writeInt(u16, ip[2..4], @intCast(20 + 24), .big);
+        ip[8] = 64;
+        ip[9] = 6; // TCP
+        @memcpy(ip[12..16], &key.remote_ip);
+        @memcpy(ip[16..20], &GUEST_IP);
+        std.mem.writeInt(u16, ip[10..12], checksum(ip[0..20]), .big);
+
+        const tcp = out[ETH_HDR + 20 ..];
+        @memset(tcp[0..24], 0);
+        std.mem.writeInt(u16, tcp[0..2], key.remote_port, .big);
+        std.mem.writeInt(u16, tcp[2..4], key.guest_port, .big);
+        std.mem.writeInt(u32, tcp[4..8], seq, .big);
+        std.mem.writeInt(u32, tcp[8..12], ack, .big);
+        tcp[12] = 6 << 4; // data offset = 6 words (24 bytes)
+        tcp[13] = flags;
+        std.mem.writeInt(u16, tcp[14..16], 0xFFFF, .big);
+        tcp[20] = 3; // Kind = Window Scale
+        tcp[21] = 3; // Length = 3
+        tcp[22] = OUR_WSCALE;
+        tcp[23] = 1; // NOP padding to 4-byte boundary
+        std.mem.writeInt(
+            u16,
+            tcp[16..18],
+            tcpChecksum(key.remote_ip, GUEST_IP, tcp[0..24]),
+            .big,
+        );
+
+        self.commitReply(reply_buffer);
+    }
+
+    /// Emit one multi-MSS GSO TCPv4 super-segment (up to 65,495 B payload).
+    /// Leaves the un-inverted IPv4 TCP pseudo-header sum (len=0) in tcp[16..18]
+    /// so virtio-net can deliver it with VIRTIO_NET_HDR_F_NEEDS_CSUM + GSO_TCPV4
+    /// without touching payload bytes for checksums.
+    fn tcpSendGso(
+        self: *MiniNat,
+        key: TcpKey,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: []const u8,
+    ) void {
+        assert(payload.len <= TCP_GSO_MAX_PAYLOAD);
+        const total = ETH_HDR + 20 + 20 + payload.len;
+        assert(total > 1514);
+        if (self.reply_reserve == null) {
+            // Fallback without lease storage: segment into MSS frames.
+            var offset: usize = 0;
+            while (offset < payload.len) {
+                const seg_len = @min(payload.len - offset, TCP_MSS);
+                const seg_flags: u8 = if (offset + seg_len == payload.len) flags else TCP_ACK;
+                _ = self.tcpSend(key, seq +% @as(u32, @intCast(offset)), ack, seg_flags, payload[offset..][0..seg_len]);
+                offset += seg_len;
+            }
+            return;
+        }
+        const lease = self.reply_reserve.?.call(total) orelse return;
+        assert(lease.frame.len == total);
+        const out = lease.frame;
+
+        @memcpy(out[0..6], &GUEST_MAC);
+        @memcpy(out[6..12], &GATEWAY_MAC);
+        std.mem.writeInt(u16, out[12..14], ETHERTYPE_IP, .big);
+
+        const ip = out[ETH_HDR..];
+        @memset(ip[0..20], 0);
+        ip[0] = 0x45;
+        std.mem.writeInt(u16, ip[2..4], @intCast(20 + 20 + payload.len), .big);
+        ip[8] = 64;
+        ip[9] = 6; // TCP
+        @memcpy(ip[12..16], &key.remote_ip);
+        @memcpy(ip[16..20], &GUEST_IP);
+        std.mem.writeInt(u16, ip[10..12], checksum(ip[0..20]), .big);
+
+        const tcp = out[ETH_HDR + 20 ..];
+        @memset(tcp[0..20], 0);
+        std.mem.writeInt(u16, tcp[0..2], key.remote_port, .big);
+        std.mem.writeInt(u16, tcp[2..4], key.guest_port, .big);
+        std.mem.writeInt(u32, tcp[4..8], seq, .big);
+        std.mem.writeInt(u32, tcp[8..12], ack, .big);
+        tcp[12] = 5 << 4;
+        tcp[13] = flags;
+        std.mem.writeInt(u16, tcp[14..16], 0xFFFF, .big);
+        std.mem.writeInt(u16, tcp[16..18], tcpPseudoHeaderGsoCsum(key.remote_ip, GUEST_IP), .big);
+        @memcpy(tcp[20..][0..payload.len], payload);
+
+        self.reply_commit.?.call(lease);
+    }
+
+    fn tcpPseudoHeaderGsoCsum(src_ip: [4]u8, dst_ip: [4]u8) u16 {
+        var sum: u32 = 0;
+        sum += (@as(u32, src_ip[0]) << 8) | src_ip[1];
+        sum += (@as(u32, src_ip[2]) << 8) | src_ip[3];
+        sum += (@as(u32, dst_ip[0]) << 8) | dst_ip[1];
+        sum += (@as(u32, dst_ip[2]) << 8) | dst_ip[3];
+        sum += 6; // protocol (len=0 for TSO4 partial checksum)
+        while (sum >> 16 != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+        return @truncate(sum);
     }
 
     /// Build and deliver one remote → guest TCP segment.
@@ -1643,10 +2596,10 @@ pub const MiniNat = struct {
         ack: u32,
         flags: u8,
         payload: []const u8,
-    ) void {
+    ) bool {
         assert(payload.len <= TCP_MSS);
         assert(payload.len <= std.math.maxInt(u16));
-        self.tcpSendParts(key, seq, ack, flags, payload, &.{});
+        return self.tcpSendParts(key, seq, ack, flags, payload, &.{});
     }
 
     fn tcpSendParts(
@@ -1657,13 +2610,13 @@ pub const MiniNat = struct {
         flags: u8,
         payload_first: []const u8,
         payload_second: []const u8,
-    ) void {
+    ) bool {
         assert(payload_first.len <= TCP_MSS);
         assert(payload_second.len <= TCP_MSS - payload_first.len);
         const payload_len = payload_first.len + payload_second.len;
         const total = ETH_HDR + 20 + 20 + payload_len;
         var fallback: [ETH_HDR + 20 + 20 + TCP_MSS]u8 = undefined;
-        const reply_buffer = self.acquireReply(&fallback, total) orelse return;
+        const reply_buffer = self.acquireReply(&fallback, total) orelse return false;
         const out = reply_buffer.frame;
 
         @memcpy(out[0..6], &GUEST_MAC);
@@ -1699,6 +2652,7 @@ pub const MiniNat = struct {
         );
 
         self.commitReply(reply_buffer);
+        return true;
     }
 
     /// TCP checksum over the pseudo-header + segment.
@@ -1714,29 +2668,29 @@ pub const MiniNat = struct {
         return fold(sum);
     }
 
-    fn handleIcmp(self: *MiniNat, frame: []const u8, ihl: usize) void {
+    fn handleIcmp(self: *MiniNat, frame: []const u8, ihl: usize) bool {
         const ip = frame[ETH_HDR..];
         const dst_ip = ip[16..20];
 
         const icmp_off = ETH_HDR + ihl;
-        if (frame.len < icmp_off + 8) return;
-        if (frame[icmp_off] != 8) return; // echo request only
+        if (frame.len < icmp_off + 8) return false;
+        if (frame[icmp_off] != 8) return false; // echo request only
 
         // Arbitrary remote host: forward the echo request via a real
         // (unprivileged) ICMP socket instead of faking a local reply.
         if (!std.mem.eql(u8, dst_ip, &GATEWAY_IP) and !std.mem.eql(u8, dst_ip, &DNS_IP)) {
-            if (dst_ip[0] == 255) return; // broadcast
+            if (dst_ip[0] == 255) return false; // broadcast
             const icmp = frame[icmp_off..];
             const id = std.mem.readInt(u16, icmp[4..6], .big);
             const seq = std.mem.readInt(u16, icmp[6..8], .big);
             self.forwardIcmp(dst_ip[0..4].*, id, seq, icmp[8..]);
-            return;
+            return false;
         }
 
         // Echo reply: swap MACs and IPs, flip type, fix checksums.
         var fallback: [1600]u8 = undefined;
-        if (frame.len > fallback.len) return;
-        const reply_buffer = self.acquireReply(&fallback, frame.len) orelse return;
+        if (frame.len > fallback.len) return false;
+        const reply_buffer = self.acquireReply(&fallback, frame.len) orelse return false;
         const out = reply_buffer.frame;
         @memcpy(out[0..frame.len], frame);
 
@@ -1757,16 +2711,17 @@ pub const MiniNat = struct {
         std.mem.writeInt(u16, oicmp[2..4], icmp_csum, .big);
 
         self.commitReply(reply_buffer);
+        return true;
     }
 
     // =========================================================================
     // DHCP
     // =========================================================================
 
-    fn handleDhcp(self: *MiniNat, frame: []const u8, bootp: []const u8) void {
-        if (bootp.len < 240) return;
-        if (bootp[0] != 1) return; // BOOTREQUEST
-        if (!std.mem.eql(u8, bootp[236..240], &[_]u8{ 0x63, 0x82, 0x53, 0x63 })) return;
+    fn handleDhcp(self: *MiniNat, frame: []const u8, bootp: []const u8) bool {
+        if (bootp.len < 240) return false;
+        if (bootp[0] != 1) return false; // BOOTREQUEST
+        if (!std.mem.eql(u8, bootp[236..240], &[_]u8{ 0x63, 0x82, 0x53, 0x63 })) return false;
 
         // Find DHCP message type option (53)
         var msg_type: u8 = 0;
@@ -1787,7 +2742,7 @@ pub const MiniNat = struct {
         const reply_type: u8 = switch (msg_type) {
             1 => 2, // DISCOVER -> OFFER
             3 => 5, // REQUEST -> ACK
-            else => return,
+            else => return false,
         };
 
         const bootp_len: usize = 300;
@@ -1795,7 +2750,7 @@ pub const MiniNat = struct {
         assert(bootp_len >= 240);
         assert(total <= 590);
         var fallback: [590]u8 = undefined;
-        const reply_buffer = self.acquireReply(&fallback, total) orelse return;
+        const reply_buffer = self.acquireReply(&fallback, total) orelse return false;
         const out = reply_buffer.frame;
         @memset(out, 0);
 
@@ -1846,6 +2801,7 @@ pub const MiniNat = struct {
         std.mem.writeInt(u16, udp[4..6], @intCast(8 + bootp_len), .big);
 
         self.commitReply(reply_buffer);
+        return true;
     }
 
     fn putOpt(buf: []u8, offset: usize, opt: u8, data: []const u8) usize {
@@ -1879,12 +2835,12 @@ pub const MiniNat = struct {
     /// wide loop, reduce, scalar remainder). Bytes are ≤255 and real frames are
     /// ≤64 KiB, so the u32 lanes never overflow.
     fn sumBE(data: []const u8) u32 {
-        // Byte-wide vector. The even/odd lane split and the scalar-remainder
-        // parity argument both require an even lane count; real vector widths
-        // are powers of two, but guard it so a future odd width fails loudly.
+        // Accumulate into u16 lanes for up to 255 chunks (255*255 = 65025 <= 65535)
+        // before widening once to u32, halving vector widening work on NEON/SSE.
         const lanes = comptime std.simd.suggestVectorLength(u8) orelse 16;
         comptime if (lanes % 2 != 0) @compileError("sumBE requires an even vector width");
         const Bytes = @Vector(lanes, u8);
+        const Mid = @Vector(lanes, u16);
         const Wide = @Vector(lanes, u32);
         const even_mask: Wide = comptime blk: {
             var m: [lanes]u32 = undefined;
@@ -1894,9 +2850,14 @@ pub const MiniNat = struct {
 
         var acc: Wide = @splat(0);
         var i: usize = 0;
-        while (i + lanes <= data.len) : (i += lanes) {
-            const chunk: Bytes = data[i..][0..lanes].*;
-            acc += @as(Wide, chunk); // widen u8 -> u32, add every lane at once
+        while (i + lanes <= data.len) {
+            var block_acc: Mid = @splat(0);
+            const block_end = @min(data.len, i + 255 * lanes);
+            while (i + lanes <= block_end) : (i += lanes) {
+                const chunk: Bytes = data[i..][0..lanes].*;
+                block_acc += @as(Mid, chunk);
+            }
+            acc += @as(Wide, block_acc);
         }
 
         // Reduce: total = Σ all bytes, even = Σ even-offset bytes.
@@ -2964,14 +3925,14 @@ test "mininat: guest ACK retires the send buffer, tracks window, fast-retransmit
 
     // Partial ACK of 1000 bytes: buffer trims, snd_una advances, window tracked,
     // timer stays armed (data still outstanding).
-    nat.processGuestAck(key, &flow, 2000, 32768);
+    _ = nat.processGuestAck(key, &flow, 2000, 32768);
     try testing.expectEqual(@as(u32, 2000), flow.snd_una);
     try testing.expectEqual(@as(usize, 2000), flow.snd_buf.len);
     try testing.expectEqual(@as(u32, 32768), flow.snd_wnd);
     try testing.expect(flow.rt_deadline_ns != 0);
 
     // Full ACK: buffer empties and the retransmit timer disarms.
-    nat.processGuestAck(key, &flow, 4000, 65535);
+    _ = nat.processGuestAck(key, &flow, 4000, 65535);
     try testing.expectEqual(@as(u32, 4000), flow.snd_una);
     try testing.expectEqual(@as(usize, 0), flow.snd_buf.len);
     try testing.expectEqual(@as(i64, 0), flow.rt_deadline_ns);
@@ -2985,10 +3946,10 @@ test "mininat: guest ACK retires the send buffer, tracks window, fast-retransmit
     clearReplies();
     test_reply_lease_len = 0;
     test_reply_lease_committed = false;
-    nat.processGuestAck(key, &flow, 4000, 65535); // dup 1
-    nat.processGuestAck(key, &flow, 4000, 65535); // dup 2
+    _ = nat.processGuestAck(key, &flow, 4000, 65535); // dup 1
+    _ = nat.processGuestAck(key, &flow, 4000, 65535); // dup 2
     try testing.expectEqual(@as(usize, 0), test_replies.items.len); // not yet
-    nat.processGuestAck(key, &flow, 4000, 65535); // dup 3 ⇒ retransmit
+    try testing.expect(nat.processGuestAck(key, &flow, 4000, 65535)); // dup 3 ⇒ retransmit
     try testing.expectEqual(@as(usize, 0), test_replies.items.len);
     try testing.expect(test_reply_lease_committed);
     try testing.expectEqual(@as(usize, 54 + fresh_payload.len), test_reply_lease_len);
@@ -3015,10 +3976,12 @@ test "TcpSendBuffer sends wrapped retransmit without scratch copy" {
     var buffer = try TcpSendBuffer.init(testing.allocator);
     defer buffer.deinit(testing.allocator);
 
-    var initial: [SND_BUF_MAX]u8 = undefined;
-    for (&initial, 0..) |*byte, i| byte.* = @truncate(i);
-    try testing.expect(buffer.append(&initial));
-    buffer.consume(65_000);
+    const initial = try testing.allocator.alloc(u8, SND_BUF_MAX);
+    defer testing.allocator.free(initial);
+    for (initial, 0..) |*byte, i| byte.* = @truncate(i);
+    try testing.expect(buffer.append(initial));
+    const consumed = SND_BUF_MAX - 535;
+    buffer.consume(consumed);
 
     var appended: [1000]u8 = undefined;
     for (&appended, 0..) |*byte, i| byte.* = @truncate(i + 17);
@@ -3028,7 +3991,7 @@ test "TcpSendBuffer sends wrapped retransmit without scratch copy" {
     try testing.expectEqual(@as(usize, 1535), buffer.len);
     try testing.expectEqual(@as(usize, 535), prefix.first.len);
     try testing.expectEqual(@as(usize, 865), prefix.second.len);
-    try testing.expectEqual(buffer.storage[65_000..].ptr, prefix.first.ptr);
+    try testing.expectEqual(buffer.storage[consumed..].ptr, prefix.first.ptr);
     try testing.expectEqual(buffer.storage.ptr, prefix.second.ptr);
 
     test_reply_lease_len = 0;
@@ -3038,20 +4001,20 @@ test "TcpSendBuffer sends wrapped retransmit without scratch copy" {
         .remote_ip = .{ 93, 184, 216, 34 },
         .remote_port = 80,
     };
-    nat.tcpSendParts(
+    try testing.expect(nat.tcpSendParts(
         key,
         4000,
         5000,
         MiniNat.TCP_PSH | MiniNat.TCP_ACK,
         prefix.first,
         prefix.second,
-    );
+    ));
 
     try testing.expectEqual(@as(usize, 0), test_replies.items.len);
     try testing.expect(test_reply_lease_committed);
     try testing.expectEqual(@as(usize, 54 + MiniNat.TCP_MSS), test_reply_lease_len);
     const payload = test_reply_lease[54..test_reply_lease_len];
-    try testing.expectEqualSlices(u8, initial[65_000..], payload[0..535]);
+    try testing.expectEqualSlices(u8, initial[consumed..], payload[0..535]);
     try testing.expectEqualSlices(u8, appended[0..865], payload[535..]);
     try testing.expectEqual(
         @as(u16, 0),
@@ -3186,4 +4149,789 @@ test "MiniNat reserved flow tables fill without allocation" {
     try testing.expectEqual(allocations, counted.allocations);
     try testing.expectEqual(MiniNat.UDP_FLOW_MAX, nat.udp_flows.count());
     try testing.expectEqual(MiniNat.ICMP_FLOW_MAX, nat.icmp_flows.count());
+}
+
+fn testSetNonBlocking(fd: c_int) !void {
+    const current = std.c.fcntl(fd, std.c.F.GETFL);
+    try testing.expect(current >= 0);
+    var socket_flags: std.c.O = @bitCast(@as(u32, @intCast(current)));
+    socket_flags.NONBLOCK = true;
+    try testing.expect(std.c.fcntl(fd, std.c.F.SETFL, @as(u32, @bitCast(socket_flags))) >= 0);
+}
+
+test "mininat: batched pumpTcp drains multi-MSS burst and optional GSO super-frame" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+
+    var sockets: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets),
+    );
+    defer net_compat.socketClose(sockets[1]);
+    const buf_bytes: c_int = 64 * 1024;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.setsockopt(sockets[0], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &buf_bytes, @sizeOf(c_int)),
+    );
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.setsockopt(sockets[1], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &buf_bytes, @sizeOf(c_int)),
+    );
+    try testSetNonBlocking(sockets[0]);
+
+    const key = TcpKey{ .guest_port = 40001, .remote_ip = .{ 93, 184, 216, 34 }, .remote_port = 443 };
+    try nat.tcp_flows.put(key, .{
+        .socket = sockets[0],
+        .state = .established,
+        .snd_nxt = 10_000,
+        .snd_una = 10_000,
+        .snd_wnd = 65_535,
+        .snd_buf = try TcpSendBuffer.init(testing.allocator),
+        .rcv_nxt = 2000,
+        .last_used = nowSeconds(),
+    });
+
+    // Write 10 KiB (>7 MSS) into host socket; a single pumpTcp must drain the full burst.
+    var payload: [10 * 1024]u8 = undefined;
+    for (&payload, 0..) |*b, i| b.* = @truncate(i *% 37 +% 11);
+    const wrote = std.c.send(sockets[1], &payload, payload.len, 0);
+    try testing.expectEqual(@as(isize, payload.len), wrote);
+
+    const pump_buf = try testing.allocator.alloc(u8, MiniNat.TCP_GSO_MAX_PAYLOAD);
+    defer testing.allocator.free(pump_buf);
+    try testing.expect(nat.pumpTcp(pump_buf));
+
+    // Expect ceil(10240 / 1400) = 8 MSS segments, all valid checksums, contiguous seqs.
+    try testing.expectEqual(@as(usize, 8), test_replies.items.len);
+
+    var reassembled: [10 * 1024]u8 = undefined;
+    var off: usize = 0;
+    for (test_replies.items) |seg| {
+        try testing.expect(seg.len > 54 and seg.len <= 54 + MiniNat.TCP_MSS);
+        try testing.expectEqual(@as(u16, 0), MiniNat.checksum(seg[14..34]));
+        try testing.expectEqual(@as(u16, 0), MiniNat.tcpChecksum(key.remote_ip, GUEST_IP, seg[34..]));
+        const seq = std.mem.readInt(u32, seg[38..42], .big);
+        try testing.expectEqual(@as(u32, 10_000) +% @as(u32, @intCast(off)), seq);
+        const body = seg[54..];
+        @memcpy(reassembled[off..][0..body.len], body);
+        off += body.len;
+    }
+    try testing.expectEqual(payload.len, off);
+    try testing.expectEqualSlices(u8, &payload, &reassembled);
+
+    // Now test GSO mode: a 10 KiB burst emits ONE super-frame with partial pseudo-header checksum.
+    clearReplies();
+    const LeaseBox = struct {
+        buf: [65600]u8 = undefined,
+        frames: usize = 0,
+        last_len: usize = 0,
+        fn reserve(len: usize, ud: ?*anyopaque) ?ReplyLease {
+            const box: *@This() = @ptrCast(@alignCast(ud.?));
+            if (len > box.buf.len) return null;
+            return .{ .frame = box.buf[0..len], .token = 1 };
+        }
+        fn commit(lease: ReplyLease, ud: ?*anyopaque) void {
+            const box: *@This() = @ptrCast(@alignCast(ud.?));
+            box.frames += 1;
+            box.last_len = lease.frame.len;
+        }
+    };
+    const box = try testing.allocator.create(LeaseBox);
+    defer testing.allocator.destroy(box);
+    box.* = .{};
+    nat.setReplyLease(ReplyReserve.initRaw(LeaseBox.reserve, box), ReplyCommit.initRaw(LeaseBox.commit, box));
+    nat.setGsoEnabled(true);
+
+    const flow = nat.tcp_flows.getPtr(key).?;
+    _ = nat.processGuestAck(key, flow, 10_000 + @as(u32, @intCast(payload.len)), 65_535);
+    const wrote2 = std.c.send(sockets[1], &payload, payload.len, 0);
+    try testing.expectEqual(@as(isize, payload.len), wrote2);
+
+    try testing.expect(nat.pumpTcp(pump_buf));
+    try testing.expectEqual(@as(usize, 1), box.frames);
+    try testing.expectEqual(@as(usize, 54 + payload.len), box.last_len);
+    const gso = box.buf[0..box.last_len];
+    try testing.expectEqual(@as(u16, 0), MiniNat.checksum(gso[14..34]));
+    try testing.expectEqual(
+        MiniNat.tcpPseudoHeaderGsoCsum(key.remote_ip, GUEST_IP),
+        std.mem.readInt(u16, gso[50..52], .big),
+    );
+    try testing.expectEqualSlices(u8, &payload, gso[54..]);
+}
+
+test "mininat: reactor pollLoop dispatches ready TCP flow and invokes batch_notify once per burst" {
+    const State = struct {
+        frames: std.atomic.Value(usize) = .init(0),
+        payload_bytes: std.atomic.Value(usize) = .init(0),
+        notifies: std.atomic.Value(usize) = .init(0),
+
+        fn onReply(frame: []const u8, ud: ?*anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ud.?));
+            _ = s.frames.fetchAdd(1, .acq_rel);
+            if (frame.len > 54) _ = s.payload_bytes.fetchAdd(frame.len - 54, .acq_rel);
+        }
+        fn onBatch(ud: ?*anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ud.?));
+            _ = s.notifies.fetchAdd(1, .acq_rel);
+        }
+    };
+    var state = State{};
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(State.onReply, &state));
+    defer nat.stop();
+    nat.setBatchNotify(callback_binding.Binding0(void).initRaw(State.onBatch, &state));
+
+    var sockets: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets),
+    );
+    defer net_compat.socketClose(sockets[1]);
+    const buf_bytes: c_int = 64 * 1024;
+    _ = std.c.setsockopt(sockets[0], std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, &buf_bytes, @sizeOf(c_int));
+    _ = std.c.setsockopt(sockets[1], std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, &buf_bytes, @sizeOf(c_int));
+    try testSetNonBlocking(sockets[0]);
+
+    try nat.start();
+
+    const key = TcpKey{ .guest_port = 40009, .remote_ip = .{ 93, 184, 216, 34 }, .remote_port = 443 };
+    {
+        nat.flows_mutex.lockUncancelable(global.io());
+        defer nat.flows_mutex.unlock(global.io());
+        try nat.tcp_flows.put(key, .{
+            .socket = sockets[0],
+            .state = .established,
+            .snd_nxt = 1000,
+            .snd_una = 1000,
+            .snd_wnd = 65_535,
+            .snd_buf = try nat.createTcpSendBuffer(),
+            .rcv_nxt = 2000,
+            .last_used = nowSeconds(),
+        });
+        nat.registerTcpFlow(key, nat.tcp_flows.getPtr(key).?, true);
+    }
+    nat.wakePoll();
+
+    var payload: [8 * 1024]u8 = @splat(0x7A);
+    try testing.expectEqual(@as(isize, payload.len), std.c.send(sockets[1], &payload, payload.len, 0));
+
+    var waited: usize = 0;
+    while (state.payload_bytes.load(.acquire) < payload.len and waited < 200) : (waited += 1) {
+        testSleepMs(5);
+    }
+    try testing.expectEqual(payload.len, state.payload_bytes.load(.acquire));
+    // 8 KiB emits 6 MSS segments, but reactor coalesces them into <=2 (ideally 1) batch notifies.
+    try testing.expectEqual(@as(usize, 6), state.frames.load(.acquire));
+    const notifies = state.notifies.load(.acquire);
+    try testing.expect(notifies >= 1 and notifies <= 2);
+}
+
+test "mininat: full window disarms host socket read interest and guest ACK re-arms it" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+    try nat.initPoll();
+
+    var sockets: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets),
+    );
+    defer net_compat.socketClose(sockets[1]);
+    try testSetNonBlocking(sockets[0]);
+
+    const key = TcpKey{ .guest_port = 40002, .remote_ip = .{ 93, 184, 216, 34 }, .remote_port = 80 };
+    var flow = TcpFlow{
+        .socket = sockets[0],
+        .state = .established,
+        .snd_nxt = 1000,
+        .snd_una = 1000,
+        .snd_wnd = 2048,
+        .rcv_nxt = 500,
+        .last_used = nowSeconds(),
+    };
+    flow.snd_buf = try TcpSendBuffer.init(testing.allocator);
+
+    // Room available -> READ is armed.
+    try testing.expectEqual(@as(i16, std.c.POLL.IN), MiniNat.tcpPollEvents(&flow, true));
+
+    // Fill guest window (in_flight == eff_wnd) -> READ must be disarmed (0) to prevent spin.
+    var data: [2048]u8 = @splat(0x55);
+    try testing.expect(flow.snd_buf.append(&data));
+    flow.snd_nxt = 1000 + 2048;
+    try testing.expectEqual(@as(i16, 0), MiniNat.tcpPollEvents(&flow, true));
+
+    // Insert into table & reactor; sync should leave poll_read == false.
+    try nat.tcp_flows.put(key, flow);
+    const stored = nat.tcp_flows.getPtr(key).?;
+    nat.registerTcpFlow(key, stored, true);
+    try testing.expect(!stored.flags.poll_read);
+
+    // Guest sends an ACK advancing snd_una and keeping window open -> handleTcp re-arms READ.
+    var ack_frame: [54]u8 = @splat(0);
+    @memcpy(ack_frame[0..6], &GATEWAY_MAC);
+    @memcpy(ack_frame[6..12], &GUEST_MAC);
+    std.mem.writeInt(u16, ack_frame[12..14], ETHERTYPE_IP, .big);
+    ack_frame[14] = 0x45;
+    std.mem.writeInt(u16, ack_frame[16..18], 40, .big);
+    ack_frame[23] = 6;
+    @memcpy(ack_frame[26..30], &GUEST_IP);
+    @memcpy(ack_frame[30..34], &key.remote_ip);
+    std.mem.writeInt(u16, ack_frame[34..36], key.guest_port, .big);
+    std.mem.writeInt(u16, ack_frame[36..38], key.remote_port, .big);
+    std.mem.writeInt(u32, ack_frame[38..42], 500, .big);
+    std.mem.writeInt(u32, ack_frame[42..46], 3048, .big); // ACK all 2048 bytes
+    ack_frame[46] = 5 << 4;
+    ack_frame[47] = MiniNat.TCP_ACK;
+    std.mem.writeInt(u16, ack_frame[48..50], 4096, .big);
+
+    nat.handleFrame(&ack_frame);
+    try testing.expectEqual(@as(i16, std.c.POLL.IN), MiniNat.tcpPollEvents(stored, true));
+    try testing.expect(stored.flags.poll_read);
+}
+
+test "mininat: delayed ACK arms deadline and wakes an indefinitely sleeping poll loop" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+    try nat.initPoll();
+
+    var sockets: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets),
+    );
+    defer net_compat.socketClose(sockets[1]);
+    try testSetNonBlocking(sockets[0]);
+
+    const key = TcpKey{ .guest_port = 40003, .remote_ip = .{ 93, 184, 216, 34 }, .remote_port = 80 };
+    try nat.tcp_flows.put(key, .{
+        .socket = sockets[0],
+        .state = .established,
+        .snd_nxt = 7000,
+        .snd_una = 7000,
+        .snd_wnd = 65_535,
+        .snd_buf = try TcpSendBuffer.init(testing.allocator),
+        .rcv_nxt = 1000,
+        .last_used = nowSeconds(),
+    });
+
+    // Simulate pollLoop sleeping with no timer deadline (0 == indefinite wait).
+    nat.poll_deadline_ns.store(0, .release);
+    nat.wake_pipe.drain();
+
+    // Deliver 1 guest TCP data segment -> delayed ACK armed + wake_pipe signaled!
+    var frame: [64]u8 = @splat(0);
+    @memcpy(frame[0..6], &GATEWAY_MAC);
+    @memcpy(frame[6..12], &GUEST_MAC);
+    std.mem.writeInt(u16, frame[12..14], ETHERTYPE_IP, .big);
+    frame[14] = 0x45;
+    std.mem.writeInt(u16, frame[16..18], 50, .big);
+    frame[23] = 6;
+    @memcpy(frame[26..30], &GUEST_IP);
+    @memcpy(frame[30..34], &key.remote_ip);
+    std.mem.writeInt(u16, frame[34..36], key.guest_port, .big);
+    std.mem.writeInt(u16, frame[36..38], key.remote_port, .big);
+    std.mem.writeInt(u32, frame[38..42], 1000, .big);
+    std.mem.writeInt(u32, frame[42..46], 7000, .big);
+    frame[46] = 5 << 4;
+    frame[47] = MiniNat.TCP_ACK | MiniNat.TCP_PSH;
+    std.mem.writeInt(u16, frame[48..50], 65_535, .big);
+    @memcpy(frame[54..64], "0123456789");
+
+    nat.handleFrame(&frame);
+    const flow = nat.tcp_flows.getPtr(key).?;
+    try testing.expect(flow.flags.ack_pending);
+    try testing.expect(flow.ack_deadline_ns > 0);
+    // wake_pipe must be readable immediately so pollLoop re-computes its timeout.
+    var pfd = [_]std.c.pollfd{.{ .fd = nat.wake_pipe.read_fd, .events = std.c.POLL.IN, .revents = 0 }};
+    try testing.expectEqual(@as(c_int, 1), std.c.poll(&pfd, 1, 0));
+    try testing.expect((pfd[0].revents & std.c.POLL.IN) != 0);
+}
+
+test "mininat: TCP Window Scaling negotiates shift and scales window above 64 KiB" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+
+    // Option parser unit checks.
+    const opts_wscale = [_]u8{ 2, 4, 0x05, 0xb4, 1, 3, 3, 7 }; // MSS + NOP + WSCALE(7)
+    try testing.expectEqual(@as(?u4, 7), MiniNat.parseTcpWindowScale(&opts_wscale));
+    const opts_clamped = [_]u8{ 3, 3, 20 }; // RFC 7323 clamps shift > 14 to 14
+    try testing.expectEqual(@as(?u4, 14), MiniNat.parseTcpWindowScale(&opts_clamped));
+    const opts_none = [_]u8{ 2, 4, 0x05, 0xb4, 0 }; // MSS + EOL only
+    try testing.expectEqual(@as(?u4, null), MiniNat.parseTcpWindowScale(&opts_none));
+
+    const key = TcpKey{ .guest_port = 40004, .remote_ip = .{ 93, 184, 216, 34 }, .remote_port = 443 };
+    var flow = TcpFlow{
+        .socket = -1,
+        .state = .established,
+        .snd_nxt = 1000,
+        .snd_una = 1000,
+        .snd_wnd = 65_535,
+        .rcv_nxt = 2000,
+        .snd_wscale = 4,
+        .flags = .{ .wscale_negotiated = true },
+        .last_used = 0,
+    };
+    flow.snd_buf = try TcpSendBuffer.init(testing.allocator);
+    defer flow.deinit(testing.allocator);
+
+    // Raw 16-bit window 16384 with shift 4 -> 262144 bytes (256 KiB == SND_BUF_MAX).
+    _ = nat.processGuestAck(key, &flow, 1000, 16_384);
+    try testing.expectEqual(@as(u32, 262_144), flow.snd_wnd);
+    try testing.expectEqual(@as(usize, 262_144), SND_BUF_MAX);
+
+    // Verify synthetic SYN with WSCALE carries option kind=3, len=3, shift=OUR_WSCALE.
+    clearReplies();
+    nat.tcpSendSynWithWscale(key, 5000, 0, MiniNat.TCP_SYN);
+    try testing.expectEqual(@as(usize, 1), test_replies.items.len);
+    const syn = test_replies.items[0];
+    try testing.expectEqual(@as(usize, 58), syn.len);
+    try testing.expectEqual(@as(u8, 6 << 4), syn[46]); // 24-byte TCP header
+    try testing.expectEqual(@as(u16, 0), MiniNat.checksum(syn[14..34]));
+    try testing.expectEqual(@as(u16, 0), MiniNat.tcpChecksum(key.remote_ip, GUEST_IP, syn[34..]));
+    try testing.expectEqual(@as(?u4, OUR_WSCALE), MiniNat.parseTcpWindowScale(syn[54..58]));
+}
+
+test "mininat: host EOF with buffered data emits FIN immediately on guest ACK and reaps on final FIN-ACK" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+    try nat.initPoll();
+
+    var sockets: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets),
+    );
+    defer net_compat.socketClose(sockets[1]);
+    try testSetNonBlocking(sockets[0]);
+
+    const key = TcpKey{
+        .guest_port = 80,
+        .remote_ip = MiniNat.intToIp(INBOUND_IP_FIRST),
+        .remote_port = 49200,
+    };
+    var flow = TcpFlow{
+        .socket = sockets[0],
+        .state = .established,
+        .snd_nxt = 1000,
+        .snd_una = 1000,
+        .snd_wnd = 65_535,
+        .snd_buf = try TcpSendBuffer.init(testing.allocator),
+        .rcv_nxt = 500,
+        .last_used = nowSeconds(),
+    };
+    // Simulate host sent 100 bytes and then closed (host_eof = true, FIN deferred while unacked).
+    var body: [100]u8 = @splat(0x42);
+    try testing.expect(flow.snd_buf.append(&body));
+    flow.snd_nxt = 1100;
+    flow.flags.host_eof = true;
+    try nat.tcp_flows.put(key, flow);
+    nat.registerTcpFlow(key, nat.tcp_flows.getPtr(key).?, true);
+    try testing.expect(!nat.tcp_flows.getPtr(key).?.flags.poll_read);
+
+    // 1. Guest sends ACK retiring the 100 buffered bytes -> FIN must be emitted immediately!
+    var pkt: [54]u8 = @splat(0);
+    @memcpy(pkt[0..6], &GATEWAY_MAC);
+    @memcpy(pkt[6..12], &GUEST_MAC);
+    std.mem.writeInt(u16, pkt[12..14], ETHERTYPE_IP, .big);
+    pkt[14] = 0x45;
+    std.mem.writeInt(u16, pkt[16..18], 40, .big);
+    pkt[23] = 6;
+    @memcpy(pkt[26..30], &GUEST_IP);
+    @memcpy(pkt[30..34], &key.remote_ip);
+    std.mem.writeInt(u16, pkt[34..36], key.guest_port, .big);
+    std.mem.writeInt(u16, pkt[36..38], key.remote_port, .big);
+    std.mem.writeInt(u32, pkt[38..42], 500, .big);
+    std.mem.writeInt(u32, pkt[42..46], 1100, .big);
+    pkt[46] = 5 << 4;
+    pkt[47] = MiniNat.TCP_ACK;
+    std.mem.writeInt(u16, pkt[48..50], 65_535, .big);
+
+    nat.handleFrame(&pkt);
+    try testing.expectEqual(@as(usize, 1), test_replies.items.len);
+    try testing.expectEqual(MiniNat.TCP_FIN | MiniNat.TCP_ACK, test_replies.items[0][47]);
+    try testing.expectEqual(@as(u32, 1100), std.mem.readInt(u32, test_replies.items[0][38..42], .big));
+    try testing.expectEqual(@as(usize, 1), nat.tcp_flows.count());
+    try testing.expect(nat.tcp_flows.getPtr(key).?.flags.fin_sent);
+
+    // 2. Guest replies with FIN|ACK acknowledging our FIN (ack == 1101) -> flow reaped immediately!
+    clearReplies();
+    std.mem.writeInt(u32, pkt[42..46], 1101, .big);
+    pkt[47] = MiniNat.TCP_FIN | MiniNat.TCP_ACK;
+    nat.handleFrame(&pkt);
+    try testing.expectEqual(@as(usize, 0), nat.tcp_flows.count());
+    // ACK for guest's FIN was emitted before teardown.
+    try testing.expectEqual(@as(usize, 1), test_replies.items.len);
+    try testing.expectEqual(MiniNat.TCP_ACK, test_replies.items[0][47]);
+}
+
+test "mininat: 1401..1460B burst with GSO enabled emits valid checksummed frames through virtio.Net" {
+    const virtio_net = @import("../virtio/net.zig");
+    const GuestMemory = @import("../guest_memory.zig").GuestMemory;
+    const ring = @import("../virtio/ring.zig");
+
+    const net_dev = try virtio_net.Net.init(testing.allocator);
+    defer net_dev.deinit();
+
+    const ram = try testing.allocator.alloc(u8, 64 * 1024);
+    defer testing.allocator.free(ram);
+    @memset(ram, 0);
+    net_dev.setGuestMemory(GuestMemory.bindSlice(0, ram));
+
+    const qnum: u16 = 8;
+    const desc_addr: u64 = 0x0000;
+    const avail_addr: u64 = 0x1000;
+    const used_addr: u64 = 0x2000;
+    const buf_base: u64 = 0x4000;
+    const buf_size: u32 = 2048;
+
+    net_dev.transport.driver_features = virtio_net.Features.MRG_RXBUF |
+        virtio_net.Features.GUEST_TSO4 | virtio_net.Features.GUEST_CSUM;
+    net_dev.transport.queues[0] = .{
+        .num = qnum,
+        .ready = true,
+        .desc_addr = desc_addr,
+        .driver_addr = avail_addr,
+        .device_addr = used_addr,
+    };
+    for (0..qnum) |idx| {
+        const d_off = @as(usize, @intCast(desc_addr)) + idx * 16;
+        std.mem.writeInt(u64, ram[d_off..][0..8], buf_base + idx * buf_size, .little);
+        std.mem.writeInt(u32, ram[d_off + 8 ..][0..4], buf_size, .little);
+        std.mem.writeInt(u16, ram[d_off + 12 ..][0..2], ring.Desc.F_WRITE, .little);
+        std.mem.writeInt(u16, ram[avail_addr + 4 + idx * 2 ..][0..2], @intCast(idx), .little);
+    }
+    std.mem.writeInt(u16, ram[avail_addr + 2 ..][0..2], qnum, .little);
+
+    const Bridge = struct {
+        net_dev: *virtio_net.Net,
+        fn onReply(frame: []const u8, ud: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.net_dev.queueRxFrame(frame);
+        }
+        fn onReserve(len: usize, ud: ?*anyopaque) ?ReplyLease {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            const res = self.net_dev.reserveRxFrame(len) orelse return null;
+            return .{ .frame = res.bytes, .token = res.storage_index };
+        }
+        fn onCommit(lease: ReplyLease, ud: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ud.?));
+            self.net_dev.commitRxFrame(.{
+                .bytes = lease.frame,
+                .storage_index = @intCast(lease.token),
+            });
+        }
+    };
+    var bridge = Bridge{ .net_dev = net_dev };
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(Bridge.onReply, &bridge));
+    defer nat.stop();
+    nat.setReplyLease(
+        ReplyReserve.initRaw(Bridge.onReserve, &bridge),
+        ReplyCommit.initRaw(Bridge.onCommit, &bridge),
+    );
+    nat.setGsoEnabled(true);
+
+    var sockets: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets),
+    );
+    defer net_compat.socketClose(sockets[1]);
+    try testSetNonBlocking(sockets[0]);
+
+    const key = TcpKey{ .guest_port = 41001, .remote_ip = .{ 93, 184, 216, 34 }, .remote_port = 443 };
+    try nat.tcp_flows.put(key, .{
+        .socket = sockets[0],
+        .state = .established,
+        .snd_nxt = 10_000,
+        .snd_una = 10_000,
+        .snd_wnd = 65_535,
+        .snd_buf = try TcpSendBuffer.init(testing.allocator),
+        .rcv_nxt = 2000,
+        .last_used = nowSeconds(),
+    });
+
+    // 1448B burst (standard Internet MSS, 54 + 1448 = 1502B <= 1514B): must NOT emit partial
+    // GSO checksum; every delivered frame must carry a valid RFC 1071 TCP checksum.
+    var payload_1448: [1448]u8 = undefined;
+    for (&payload_1448, 0..) |*b, i| b.* = @truncate(i *% 17 +% 5);
+    try testing.expectEqual(
+        @as(isize, payload_1448.len),
+        std.c.send(sockets[1], &payload_1448, payload_1448.len, 0),
+    );
+    const pump_buf = try testing.allocator.alloc(u8, MiniNat.TCP_GSO_MAX_PAYLOAD);
+    defer testing.allocator.free(pump_buf);
+    try testing.expect(nat.pumpTcp(pump_buf));
+    net_dev.poll();
+
+    // Expect 2 MSS segments (1400B + 48B), both with flags == 0 and valid TCP checksum == 0.
+    const used_idx_1 = std.mem.readInt(u16, ram[used_addr + 2 ..][0..2], .little);
+    try testing.expectEqual(@as(u16, 2), used_idx_1);
+    var total_payload: usize = 0;
+    for (0..2) |u_i| {
+        const u_off = @as(usize, @intCast(used_addr)) + 4 + u_i * 8;
+        const head = std.mem.readInt(u32, ram[u_off..][0..4], .little);
+        const written = std.mem.readInt(u32, ram[u_off + 4 ..][0..4], .little);
+        const buf = ram[@as(usize, @intCast(buf_base)) + head * buf_size ..][0..written];
+        const hdr = std.mem.bytesToValue(virtio_net.NetHeader, buf[0..12]);
+        const frame = buf[12..];
+        try testing.expectEqual(@as(u8, 0), hdr.flags);
+        try testing.expectEqual(virtio_net.NetHeader.GSO_NONE, hdr.gso_type);
+        try testing.expectEqual(@as(u16, 0), MiniNat.checksum(frame[14..34]));
+        try testing.expectEqual(@as(u16, 0), MiniNat.tcpChecksum(key.remote_ip, GUEST_IP, frame[34..]));
+        total_payload += frame.len - 54;
+    }
+    try testing.expectEqual(@as(usize, 1448), total_payload);
+
+    // 1461B burst (54 + 1461 = 1515B > 1514B): must emit one GSO_TCPV4 super-frame with F_NEEDS_CSUM.
+    var payload_1461: [1461]u8 = @splat(0x5C);
+    try testing.expectEqual(
+        @as(isize, payload_1461.len),
+        std.c.send(sockets[1], &payload_1461, payload_1461.len, 0),
+    );
+    try testing.expect(nat.pumpTcp(pump_buf));
+    net_dev.poll();
+    const used_idx_2 = std.mem.readInt(u16, ram[used_addr + 2 ..][0..2], .little);
+    try testing.expectEqual(@as(u16, 3), used_idx_2);
+    const gso_buf = ram[@as(usize, @intCast(buf_base)) + 2 * buf_size ..][0 .. 12 + 54 + 1461];
+    const gso_hdr = std.mem.bytesToValue(virtio_net.NetHeader, gso_buf[0..12]);
+    try testing.expectEqual(virtio_net.NetHeader.F_NEEDS_CSUM, gso_hdr.flags);
+    try testing.expectEqual(virtio_net.NetHeader.GSO_TCPV4, gso_hdr.gso_type);
+}
+
+test "mininat: duplicate and replaced SYNs never leak tcp_slots, sockets, or pooled send buffers" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+    try nat.initTcpSendPool();
+    try nat.reserveFlowTables();
+    try nat.initPoll();
+
+    const key = TcpKey{ .guest_port = 42001, .remote_ip = .{ 127, 0, 0, 1 }, .remote_port = 1 };
+    const buildSyn = struct {
+        fn frame(buf: *[54]u8, k: TcpKey, seq: u32) void {
+            @memset(buf, 0);
+            @memcpy(buf[0..6], &GATEWAY_MAC);
+            @memcpy(buf[6..12], &GUEST_MAC);
+            std.mem.writeInt(u16, buf[12..14], ETHERTYPE_IP, .big);
+            buf[14] = 0x45;
+            std.mem.writeInt(u16, buf[16..18], 40, .big);
+            buf[23] = 6;
+            @memcpy(buf[26..30], &GUEST_IP);
+            @memcpy(buf[30..34], &k.remote_ip);
+            std.mem.writeInt(u16, buf[34..36], k.guest_port, .big);
+            std.mem.writeInt(u16, buf[36..38], k.remote_port, .big);
+            std.mem.writeInt(u32, buf[38..42], seq, .big);
+            buf[46] = 5 << 4;
+            buf[47] = MiniNat.TCP_SYN;
+            std.mem.writeInt(u16, buf[48..50], 65_535, .big);
+        }
+    }.frame;
+
+    var syn: [54]u8 = undefined;
+    buildSyn(&syn, key, 1000);
+    nat.handleFrame(&syn);
+    try testing.expectEqual(@as(usize, 1), nat.tcp_flows.count());
+    try testing.expectEqual(@as(u16, MiniNat.TCP_FLOW_MAX - 1), nat.tcp_send_free_count);
+    const first_slot = nat.tcp_flows.getPtr(key).?.slot;
+    const first_gen = nat.tcp_slots.genAt(first_slot);
+
+    // Retransmitted SYN with identical ISN while .connecting must be ignored without leaking.
+    nat.handleFrame(&syn);
+    try testing.expectEqual(@as(usize, 1), nat.tcp_flows.count());
+    try testing.expectEqual(@as(u16, MiniNat.TCP_FLOW_MAX - 1), nat.tcp_send_free_count);
+    try testing.expectEqual(first_slot, nat.tcp_flows.getPtr(key).?.slot);
+    try testing.expectEqual(first_gen, nat.tcp_slots.genAt(first_slot));
+
+    // Fresh SYN with different ISN must cleanly remove old flow (bumping slot gen, no leak).
+    buildSyn(&syn, key, 9000);
+    nat.handleFrame(&syn);
+    try testing.expectEqual(@as(usize, 1), nat.tcp_flows.count());
+    try testing.expectEqual(@as(u16, MiniNat.TCP_FLOW_MAX - 1), nat.tcp_send_free_count);
+    try testing.expectEqual(@as(?TcpKey, null), nat.tcp_slots.lookup(first_slot, first_gen));
+    try testing.expectEqual(@as(u32, 9001), nat.tcp_flows.getPtr(key).?.rcv_nxt);
+}
+
+test "mininat: batch_notify fires for direct handleFrame ARP replies and pumpIngress" {
+    const State = struct {
+        replies: std.atomic.Value(usize) = .init(0),
+        notifies: std.atomic.Value(usize) = .init(0),
+        fn onReply(_: []const u8, ud: ?*anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ud.?));
+            _ = s.replies.fetchAdd(1, .acq_rel);
+        }
+        fn onBatch(ud: ?*anyopaque) void {
+            const s: *@This() = @ptrCast(@alignCast(ud.?));
+            _ = s.notifies.fetchAdd(1, .acq_rel);
+        }
+    };
+
+    var arp_req: [42]u8 = @splat(0);
+    @memset(arp_req[0..6], 0xFF);
+    @memcpy(arp_req[6..12], &GUEST_MAC);
+    std.mem.writeInt(u16, arp_req[12..14], ETHERTYPE_ARP, .big);
+    std.mem.writeInt(u16, arp_req[14..16], 1, .big);
+    std.mem.writeInt(u16, arp_req[16..18], ETHERTYPE_IP, .big);
+    arp_req[18] = 6;
+    arp_req[19] = 4;
+    std.mem.writeInt(u16, arp_req[20..22], 1, .big);
+    @memcpy(arp_req[22..28], &GUEST_MAC);
+    @memcpy(arp_req[28..32], &GUEST_IP);
+    @memcpy(arp_req[38..42], &GATEWAY_IP);
+
+    // 1. Direct handleFrame() ARP reply must invoke batch_notify.
+    var direct_state = State{};
+    var direct_nat = MiniNat.init(testing.allocator, Reply.initRaw(State.onReply, &direct_state));
+    defer direct_nat.stop();
+    direct_nat.setBatchNotify(callback_binding.Binding0(void).initRaw(State.onBatch, &direct_state));
+    direct_nat.handleFrame(&arp_req);
+    try testing.expectEqual(@as(usize, 1), direct_state.replies.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), direct_state.notifies.load(.acquire));
+
+    // 2. Ingress socket (VZ mode) initPoll() must not overflow u1, and pollLoop pumpIngress()
+    //    must invoke batch_notify for replies emitted from ingress frames.
+    var ingress_pair: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.DGRAM, 0, &ingress_pair),
+    );
+    defer for (ingress_pair) |fd| net_compat.socketClose(fd);
+    try testSetNonBlocking(ingress_pair[0]);
+
+    var ingress_state = State{};
+    var ingress_nat = MiniNat.init(testing.allocator, Reply.initRaw(State.onReply, &ingress_state));
+    defer ingress_nat.stop();
+    ingress_nat.setBatchNotify(callback_binding.Binding0(void).initRaw(State.onBatch, &ingress_state));
+    ingress_nat.setIngressSocket(ingress_pair[0]);
+    try ingress_nat.start();
+
+    try testing.expectEqual(
+        @as(isize, arp_req.len),
+        std.c.send(ingress_pair[1], &arp_req, arp_req.len, 0),
+    );
+    var waited: usize = 0;
+    while (ingress_state.notifies.load(.acquire) == 0 and waited < 200) : (waited += 1) {
+        testSleepMs(5);
+    }
+    try testing.expectEqual(@as(usize, 1), ingress_state.replies.load(.acquire));
+    try testing.expectEqual(@as(usize, 1), ingress_state.notifies.load(.acquire));
+}
+
+test "mininat: initPoll with ingress_socket allocates without u1 overflow" {
+    var ingress_pair: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.DGRAM, 0, &ingress_pair),
+    );
+    defer for (ingress_pair) |fd| net_compat.socketClose(fd);
+
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+    nat.setIngressSocket(ingress_pair[0]);
+    try nat.initPoll();
+    const wait = nat.buildPollWait();
+    try testing.expectEqual(@as(usize, 2), wait.fd_count);
+}
+
+test "mininat: syn_to_guest SYN-ACK advances snd_una to snd_nxt so first ACK keeps byte 0" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+
+    var sockets: [2]c_int = undefined;
+    try testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets),
+    );
+    defer net_compat.socketClose(sockets[1]);
+    try testSetNonBlocking(sockets[0]);
+
+    const key = TcpKey{
+        .guest_port = 8080,
+        .remote_ip = MiniNat.intToIp(INBOUND_IP_FIRST),
+        .remote_port = 49300,
+    };
+    try nat.tcp_flows.put(key, .{
+        .socket = sockets[0],
+        .state = .syn_to_guest,
+        .snd_nxt = 0x2001, // SYN at 0x2000 consumed 1 seq
+        .snd_una = 0x2000,
+        .rcv_nxt = 0,
+        .snd_buf = try TcpSendBuffer.init(testing.allocator),
+        .last_used = nowSeconds(),
+    });
+
+    var fbuf: [54 + 64]u8 = undefined;
+    const synack = buildGuestTcpFrame(
+        &fbuf,
+        key.guest_port,
+        key.remote_port,
+        500,
+        0x2001,
+        MiniNat.TCP_SYN | MiniNat.TCP_ACK,
+        &.{},
+    );
+    nat.handleFrame(synack);
+
+    const flow = nat.tcp_flows.getPtr(key).?;
+    try testing.expectEqual(TcpState.established, flow.state);
+    try testing.expectEqual(@as(u32, 0x2001), flow.snd_una);
+    try testing.expectEqual(@as(u32, 0x2001), flow.snd_nxt);
+
+    // Host sends 10 bytes, then guest sends a zero-data ACK at 0x2001: byte 0 must NOT be dropped.
+    try testing.expect(flow.snd_buf.append("0123456789"));
+    flow.snd_nxt +%= 10;
+    const zero_ack = buildGuestTcpFrame(
+        &fbuf,
+        key.guest_port,
+        key.remote_port,
+        501,
+        0x2001,
+        MiniNat.TCP_ACK,
+        &.{},
+    );
+    nat.handleFrame(zero_ack);
+    try testing.expectEqual(@as(usize, 10), flow.snd_buf.len);
+    const prefix = flow.snd_buf.prefixParts(10);
+    try testing.expectEqualStrings("0123456789", prefix.first);
+}
+
+test "mininat: unknown TCP flow RST wraps u32 seq + payload.len without overflow" {
+    test_alloc = testing.allocator;
+    defer clearReplies();
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer nat.stop();
+
+    var frame: [54 + 8]u8 = @splat(0);
+    @memcpy(frame[0..6], &GATEWAY_MAC);
+    @memcpy(frame[6..12], &GUEST_MAC);
+    std.mem.writeInt(u16, frame[12..14], ETHERTYPE_IP, .big);
+    frame[14] = 0x45;
+    std.mem.writeInt(u16, frame[16..18], 40 + 8, .big);
+    frame[23] = 6;
+    @memcpy(frame[26..30], &GUEST_IP);
+    @memcpy(frame[30..34], &[_]u8{ 93, 184, 216, 34 });
+    std.mem.writeInt(u16, frame[34..36], 43000, .big);
+    std.mem.writeInt(u16, frame[36..38], 80, .big);
+    std.mem.writeInt(u32, frame[38..42], 0xFFFF_FFFC, .big);
+    frame[46] = 5 << 4;
+    frame[47] = MiniNat.TCP_ACK | MiniNat.TCP_PSH;
+    @memcpy(frame[54..62], "12345678");
+
+    nat.handleFrame(&frame);
+    try testing.expectEqual(@as(usize, 1), test_replies.items.len);
+    const rst = test_replies.items[0];
+    try testing.expectEqual(MiniNat.TCP_RST | MiniNat.TCP_ACK, rst[47]);
+    try testing.expectEqual(@as(u32, 4), std.mem.readInt(u32, rst[42..46], .big));
 }

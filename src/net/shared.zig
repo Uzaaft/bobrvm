@@ -13,6 +13,9 @@ thread: ?std.Thread = null,
 running: std.atomic.Value(bool) = .init(true),
 ipv4: std.atomic.Value(u32) = .init(0),
 
+/// Maximum datagrams drained per `poll()` wakeup before returning to the loop.
+pub const rx_batch_max: usize = 64;
+
 /// Each reservation must be committed once or cancelled once before shutdown.
 pub const ReceiveLease = struct { frame: []u8, token: usize };
 /// Callbacks run on the receiver thread; reserve returns the requested capacity.
@@ -20,6 +23,11 @@ pub const ReceiveSink = struct {
     reserve: callback.Binding1(usize, ?ReceiveLease),
     commit: callback.Binding1(ReceiveLease, void),
     cancel: callback.Binding1(ReceiveLease, void),
+    /// Optional batched callbacks for single-lock reserve/commit/cancel and a
+    /// single guest kick per drained burst.
+    reserve_batch: ?callback.Binding2(usize, []ReceiveLease, usize) = null,
+    commit_batch: ?callback.Binding1([]const ReceiveLease, void) = null,
+    cancel_batch: ?callback.Binding1([]const ReceiveLease, void) = null,
 };
 
 pub const Error = protocol.Error || std.mem.Allocator.Error || std.Thread.SpawnError;
@@ -151,10 +159,122 @@ pub fn destroy(self: *Client, alloc: std.mem.Allocator) void {
 }
 
 pub fn send(self: *Client, frame: []const u8) void {
-    if (!self.running.load(.acquire) or frame.len < 14 or
-        frame.len > protocol.frame_bytes_max) return;
-    if (sourceAddress(frame, self.mac)) |ip| self.ipv4.store(ip, .release);
+    if (!self.running.load(.acquire) or frame.len < 14) return;
+    const is_ipv4 = std.mem.readInt(u16, frame[12..14], .big) == 0x0800;
+    if (frame.len > protocol.frame_bytes_max or (is_ipv4 and frame.len > 1514)) {
+        self.sendSegmentedTcpV4(frame);
+        return;
+    }
+    if (sourceAddress(frame, self.mac)) |ip| {
+        if (self.ipv4.load(.monotonic) != ip) self.ipv4.store(ip, .release);
+    }
     _ = std.c.send(self.packets, frame.ptr, frame.len, std.posix.MSG.DONTWAIT);
+}
+
+/// Segment an oversized guest IPv4/TCP TSO frame (`HOST_TSO4`) into standard
+/// wire-sized Ethernet frames (`<= 1514` bytes) with fresh IPv4 and TCP
+/// checksums so vmnet never receives or drops >MTU frames.
+fn sendSegmentedTcpV4(self: *Client, frame: []const u8) void {
+    const max_tso_frame = 65535 + 14 + 60;
+    if (frame.len < 54 or frame.len > max_tso_frame) return;
+    if (std.mem.readInt(u16, frame[12..14], .big) != 0x0800) return;
+
+    const ip = frame[14..];
+    if ((ip[0] >> 4) != 4) return;
+    const ihl: usize = @as(usize, ip[0] & 0x0F) * 4;
+    if (ihl < 20 or ip[9] != 6) return;
+    const tcp_off = 14 + ihl;
+    if (tcp_off + 20 > frame.len) return;
+
+    const tcp_hdr_len: usize = @as(usize, frame[tcp_off + 12] >> 4) * 4;
+    const hdr_len = tcp_off + tcp_hdr_len;
+    if (tcp_hdr_len < 20 or hdr_len > frame.len or hdr_len >= 1514) return;
+
+    const ip_total = std.mem.readInt(u16, ip[2..4], .big);
+    const l3_len: usize = if (ip_total >= ihl + tcp_hdr_len and ip_total <= frame.len - 14)
+        ip_total
+    else
+        frame.len - 14;
+    if (l3_len <= ihl + tcp_hdr_len) return;
+    const payload = frame[hdr_len .. 14 + l3_len];
+
+    if (std.mem.eql(u8, frame[6..12], &self.mac)) {
+        const src = frame[26..30];
+        if (src[0] != 0 and src[0] != 127 and src[0] < 224 and
+            !(src[0] == 169 and src[1] == 254))
+        {
+            const ip_addr = std.mem.readInt(u32, src, .big);
+            if (self.ipv4.load(.monotonic) != ip_addr) self.ipv4.store(ip_addr, .release);
+        }
+    }
+
+    const max_seg_payload = 1514 - hdr_len;
+    const base_ip_id = std.mem.readInt(u16, ip[4..6], .big);
+    const base_seq = std.mem.readInt(u32, frame[tcp_off + 4 ..][0..4], .big);
+    const base_flags = frame[tcp_off + 13];
+
+    var seg_buf: [protocol.frame_bytes_max]u8 = undefined;
+    @memcpy(seg_buf[0..hdr_len], frame[0..hdr_len]);
+
+    var offset: usize = 0;
+    var seg_idx: u16 = 0;
+    const max_segments: u16 = 64;
+    while (offset < payload.len and seg_idx < max_segments) : (seg_idx += 1) {
+        const chunk = @min(payload.len - offset, max_seg_payload);
+        const is_last = offset + chunk == payload.len;
+        const seg_len = hdr_len + chunk;
+
+        // Update IPv4 total length, identification, and header checksum.
+        const seg_ip = seg_buf[14 .. 14 + ihl];
+        std.mem.writeInt(u16, seg_ip[2..4], @intCast(ihl + tcp_hdr_len + chunk), .big);
+        std.mem.writeInt(u16, seg_ip[4..6], base_ip_id +% seg_idx, .big);
+        seg_ip[10] = 0;
+        seg_ip[11] = 0;
+        std.mem.writeInt(u16, seg_ip[10..12], checksumOnesComplement(seg_ip, 0), .big);
+
+        // Update TCP sequence, flags (PSH/FIN only on last; CWR only on first), and checksum.
+        const seg_tcp = seg_buf[tcp_off..seg_len];
+        std.mem.writeInt(u32, seg_tcp[4..8], base_seq +% @as(u32, @intCast(offset)), .big);
+        var seg_flags = base_flags;
+        if (!is_last) seg_flags &= ~@as(u8, 0x09); // clear FIN (0x01) and PSH (0x08)
+        if (seg_idx > 0) seg_flags &= ~@as(u8, 0x80); // clear CWR (0x80)
+        seg_tcp[13] = seg_flags;
+        seg_tcp[16] = 0;
+        seg_tcp[17] = 0;
+        @memcpy(seg_buf[hdr_len..seg_len], payload[offset..][0..chunk]);
+
+        const tcp_sum = tcpV4Checksum(seg_ip[12..16].*, seg_ip[16..20].*, seg_tcp);
+        std.mem.writeInt(u16, seg_tcp[16..18], tcp_sum, .big);
+
+        const sent = std.c.send(self.packets, &seg_buf, seg_len, std.posix.MSG.DONTWAIT);
+        if (sent < 0) {
+            const err = std.c.errno(@as(c_int, -1));
+            if (err == .AGAIN or err == .NOBUFS) break;
+        }
+        offset += chunk;
+    }
+}
+
+fn checksumOnesComplement(data: []const u8, initial: u32) u16 {
+    var sum: u32 = initial;
+    var i: usize = 0;
+    while (i + 1 < data.len) : (i += 2) {
+        sum += (@as(u32, data[i]) << 8) | data[i + 1];
+    }
+    if (i < data.len) sum += @as(u32, data[i]) << 8;
+    while (sum >> 16 != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+    return @truncate(~sum);
+}
+
+fn tcpV4Checksum(src_ip: [4]u8, dst_ip: [4]u8, tcp_segment: []const u8) u16 {
+    var pseudo: u32 = 0;
+    pseudo += (@as(u32, src_ip[0]) << 8) | src_ip[1];
+    pseudo += (@as(u32, src_ip[2]) << 8) | src_ip[3];
+    pseudo += (@as(u32, dst_ip[0]) << 8) | dst_ip[1];
+    pseudo += (@as(u32, dst_ip[2]) << 8) | dst_ip[3];
+    pseudo += 6; // IPPROTO_TCP
+    pseudo += @intCast(tcp_segment.len);
+    return checksumOnesComplement(tcp_segment, pseudo);
 }
 
 fn receive(self: *Client) void {
@@ -173,25 +293,113 @@ fn receive(self: *Client) void {
         }
         if (fds[0].revents != 0) return;
         if (fds[1].revents & std.c.POLL.IN == 0) return;
-        self.receivePacket();
+        _ = self.receiveBatch();
     }
 }
 
+/// Drain up to `rx_batch_max` datagrams per poll wakeup until `EAGAIN`.
+/// Uses batched reserve/commit/cancel when wired so the entire burst takes a
+/// single lock acquisition and a single guest kick.
+pub fn receiveBatch(self: *Client) usize {
+    if (self.sink.reserve_batch != null and
+        self.sink.commit_batch != null and
+        self.sink.cancel_batch != null)
+    {
+        return self.receiveBatchPooled();
+    }
+    var committed: usize = 0;
+    for (0..rx_batch_max) |_| {
+        switch (self.receivePacketStatus()) {
+            .delivered => committed += 1,
+            .invalid, .pool_full => {},
+            .empty => break,
+        }
+    }
+    return committed;
+}
+
+fn receiveBatchPooled(self: *Client) usize {
+    var leases: [rx_batch_max]ReceiveLease = undefined;
+    const reserved = self.sink.reserve_batch.?.call(protocol.frame_bytes_max + 1, &leases);
+    if (reserved == 0) {
+        var discard: [1]u8 = undefined;
+        for (0..rx_batch_max) |_| {
+            if (std.c.recv(self.packets, &discard, discard.len, std.posix.MSG.DONTWAIT) < 0) {
+                if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+                break;
+            }
+        }
+        return 0;
+    }
+
+    var committed: [rx_batch_max]ReceiveLease = undefined;
+    var committed_len: usize = 0;
+    var cancelled: [rx_batch_max]ReceiveLease = undefined;
+    var cancelled_len: usize = 0;
+
+    var idx: usize = 0;
+    while (idx < reserved) : (idx += 1) {
+        var lease = leases[idx];
+        std.debug.assert(lease.frame.len == protocol.frame_bytes_max + 1);
+        const count = recvNoIntr(self.packets, lease.frame);
+        if (count < 0) {
+            for (leases[idx..reserved]) |unused| {
+                cancelled[cancelled_len] = unused;
+                cancelled_len += 1;
+            }
+            break;
+        }
+        if (count < 14 or count > protocol.frame_bytes_max) {
+            cancelled[cancelled_len] = lease;
+            cancelled_len += 1;
+            continue;
+        }
+        lease.frame = lease.frame[0..@intCast(count)];
+        committed[committed_len] = lease;
+        committed_len += 1;
+    }
+
+    if (cancelled_len > 0) self.sink.cancel_batch.?.call(cancelled[0..cancelled_len]);
+    if (committed_len > 0) self.sink.commit_batch.?.call(committed[0..committed_len]);
+    return committed_len;
+}
+
+fn recvNoIntr(fd: c_int, buf: []u8) isize {
+    var tries: usize = 0;
+    while (tries < 4) : (tries += 1) {
+        const count = std.c.recv(fd, buf.ptr, buf.len, std.posix.MSG.DONTWAIT);
+        if (count < 0 and std.c.errno(@as(c_int, -1)) == .INTR) continue;
+        return count;
+    }
+    return -1;
+}
+
+const ReceiveStatus = enum { delivered, invalid, empty, pool_full };
+
 /// Receive directly into producer-owned storage, including one byte for oversize detection.
 fn receivePacket(self: *Client) void {
+    _ = self.receivePacketStatus();
+}
+
+fn receivePacketStatus(self: *Client) ReceiveStatus {
     var lease = self.sink.reserve.call(protocol.frame_bytes_max + 1) orelse {
         var discard: [1]u8 = undefined;
-        _ = std.c.recv(self.packets, &discard, discard.len, std.posix.MSG.DONTWAIT);
-        return;
+        const n = std.c.recv(self.packets, &discard, discard.len, std.posix.MSG.DONTWAIT);
+        return if (n < 0) .empty else .pool_full;
     };
     std.debug.assert(lease.frame.len == protocol.frame_bytes_max + 1);
-    const count = std.c.recv(self.packets, lease.frame.ptr, lease.frame.len, std.posix.MSG.DONTWAIT);
+    const count = recvNoIntr(self.packets, lease.frame);
+    if (count < 0) {
+        self.sink.cancel.call(lease);
+        return .empty;
+    }
     if (count < 14 or count > protocol.frame_bytes_max) {
         self.sink.cancel.call(lease);
-        return;
+        return .invalid;
     }
     lease.frame = lease.frame[0..@intCast(count)];
     self.sink.commit.call(lease);
+    return .delivered;
 }
 
 /// Observe only this NIC's unicast IPv4/ARP source; never trust lengths from a guest.
@@ -363,4 +571,306 @@ test "helper version exchange rejects legacy and truncated replies" {
         try std.testing.expectEqual(@as(c_int, 0), std.c.shutdown(sockets[1], std.posix.SHUT.WR));
         try std.testing.expectError(error.ProtocolError, exchangeVersion(sockets[0]));
     }
+}
+
+test "shared receiveBatch drains multiple datagrams with single batch commit and zero allocations" {
+    const virtio_net = @import("../virtio/net.zig");
+    const Net = virtio_net.Net;
+    const RxReservation = virtio_net.RxReservation;
+    const Harness = struct {
+        device: *Net,
+        reserve_calls: usize = 0,
+        commit_calls: usize = 0,
+        cancel_calls: usize = 0,
+        published: usize = 0,
+
+        fn reserve(self: *@This(), length: usize) ?ReceiveLease {
+            const r = self.device.reserveRxFrame(length) orelse return null;
+            return .{ .frame = r.bytes, .token = r.storage_index };
+        }
+        fn commit(self: *@This(), lease: ReceiveLease) void {
+            self.device.commitRxFrame(.{ .bytes = lease.frame, .storage_index = @intCast(lease.token) });
+            self.published += 1;
+        }
+        fn cancel(self: *@This(), lease: ReceiveLease) void {
+            self.device.cancelRxFrame(.{ .bytes = lease.frame, .storage_index = @intCast(lease.token) });
+        }
+        fn reserveBatch(self: *@This(), length: usize, out: []ReceiveLease) usize {
+            self.reserve_calls += 1;
+            var res: [rx_batch_max]RxReservation = undefined;
+            const n = self.device.reserveRxBatch(length, res[0..@min(out.len, res.len)]);
+            for (0..n) |i| {
+                out[i] = .{ .frame = res[i].bytes, .token = res[i].storage_index };
+            }
+            return n;
+        }
+        fn commitBatch(self: *@This(), leases: []const ReceiveLease) void {
+            self.commit_calls += 1;
+            var res: [rx_batch_max]RxReservation = undefined;
+            for (leases, 0..) |l, i| {
+                res[i] = .{ .bytes = l.frame, .storage_index = @intCast(l.token) };
+            }
+            _ = self.device.commitRxBatch(res[0..leases.len]);
+            self.published += leases.len;
+        }
+        fn cancelBatch(self: *@This(), leases: []const ReceiveLease) void {
+            self.cancel_calls += 1;
+            var res: [rx_batch_max]RxReservation = undefined;
+            for (leases, 0..) |l, i| {
+                res[i] = .{ .bytes = l.frame, .storage_index = @intCast(l.token) };
+            }
+            self.device.cancelRxBatch(res[0..leases.len]);
+        }
+    };
+
+    const device = try Net.init(std.testing.allocator);
+    defer device.deinit();
+    var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    device.alloc = counted.allocator();
+
+    var sockets: [2]c_int = undefined;
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.DGRAM, 0, &sockets),
+    );
+    defer for (sockets) |fd| net.socketClose(fd);
+    const buffer_bytes: c_int = 256 * 1024;
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.setsockopt(
+            sockets[1],
+            std.posix.SOL.SOCKET,
+            std.posix.SO.RCVBUF,
+            &buffer_bytes,
+            @sizeOf(c_int),
+        ),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.setsockopt(
+            sockets[0],
+            std.posix.SOL.SOCKET,
+            std.posix.SO.SNDBUF,
+            &buffer_bytes,
+            @sizeOf(c_int),
+        ),
+    );
+
+    var harness = Harness{ .device = device };
+    var client = Client{
+        .control = -1,
+        .packets = sockets[0],
+        .mac = .{ 2, 0, 0, 0, 0, 1 },
+        .sink = .{
+            .reserve = callback.Handler1(Harness, usize, ?ReceiveLease, Harness.reserve).bind(&harness),
+            .commit = callback.Handler1(Harness, ReceiveLease, void, Harness.commit).bind(&harness),
+            .cancel = callback.Handler1(Harness, ReceiveLease, void, Harness.cancel).bind(&harness),
+            .reserve_batch = callback.Handler2(Harness, usize, []ReceiveLease, usize, Harness.reserveBatch).bind(&harness),
+            .commit_batch = callback.Handler1(Harness, []const ReceiveLease, void, Harness.commitBatch).bind(&harness),
+            .cancel_batch = callback.Handler1(Harness, []const ReceiveLease, void, Harness.cancelBatch).bind(&harness),
+        },
+    };
+
+    // Enqueue 12 valid frames interleaved with 2 invalid frames (too short & too long).
+    var buf = [_]u8{0} ** (protocol.frame_bytes_max + 2);
+    for (0..12) |i| {
+        if (i == 3) {
+            try std.testing.expectEqual(@as(isize, 13), std.c.send(sockets[1], &buf, 13, 0));
+        }
+        if (i == 7) {
+            try std.testing.expectEqual(
+                @as(isize, @intCast(buf.len)),
+                std.c.send(sockets[1], &buf, buf.len, 0),
+            );
+        }
+        buf[0] = @intCast(i + 1);
+        try std.testing.expectEqual(@as(isize, 64), std.c.send(sockets[1], &buf, 64, 0));
+    }
+
+    const drained = client.receiveBatch();
+    try std.testing.expectEqual(@as(usize, 12), drained);
+    try std.testing.expectEqual(@as(usize, 1), harness.reserve_calls);
+    try std.testing.expectEqual(@as(usize, 1), harness.commit_calls);
+    try std.testing.expectEqual(@as(usize, 1), harness.cancel_calls);
+    try std.testing.expectEqual(@as(usize, 12), device.rx_count);
+    try std.testing.expectEqual(@as(usize, 0), device.rx_reserved_count);
+    for (0..12) |i| {
+        try std.testing.expectEqual(@as(u8, @intCast(i + 1)), device.queuedFrame(i)[0]);
+    }
+    try std.testing.expectEqual(@as(usize, 0), counted.allocations);
+}
+
+test "shared send segments oversized HOST_TSO4 IPv4/TCP frames into valid wire MTU frames" {
+    var sockets: [2]c_int = undefined;
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.DGRAM, 0, &sockets),
+    );
+    defer for (sockets) |fd| net.socketClose(fd);
+    const buffer_bytes: c_int = 256 * 1024;
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.setsockopt(
+            sockets[1],
+            std.posix.SOL.SOCKET,
+            std.posix.SO.RCVBUF,
+            &buffer_bytes,
+            @sizeOf(c_int),
+        ),
+    );
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.setsockopt(
+            sockets[0],
+            std.posix.SOL.SOCKET,
+            std.posix.SO.SNDBUF,
+            &buffer_bytes,
+            @sizeOf(c_int),
+        ),
+    );
+
+    const Dummy = struct {
+        fn reserve(_: *@This(), _: usize) ?ReceiveLease {
+            return null;
+        }
+        fn commit(_: *@This(), _: ReceiveLease) void {}
+        fn cancel(_: *@This(), _: ReceiveLease) void {}
+    };
+    var dummy = Dummy{};
+    const mac = [6]u8{ 2, 1, 2, 3, 4, 5 };
+    var client = Client{
+        .control = -1,
+        .packets = sockets[0],
+        .mac = mac,
+        .sink = .{
+            .reserve = callback.Handler1(Dummy, usize, ?ReceiveLease, Dummy.reserve).bind(&dummy),
+            .commit = callback.Handler1(Dummy, ReceiveLease, void, Dummy.commit).bind(&dummy),
+            .cancel = callback.Handler1(Dummy, ReceiveLease, void, Dummy.cancel).bind(&dummy),
+        },
+    };
+
+    // Build a 4000-byte payload IPv4/TCP TSO frame (total 4054 bytes > 1518).
+    var tso: [54 + 4000]u8 = @splat(0);
+    @memcpy(tso[6..12], &mac);
+    std.mem.writeInt(u16, tso[12..14], 0x0800, .big);
+    tso[14] = 0x45;
+    std.mem.writeInt(u16, tso[16..18], 40 + 4000, .big);
+    std.mem.writeInt(u16, tso[18..20], 0x1000, .big); // base IP ID
+    tso[22] = 64;
+    tso[23] = 6; // TCP
+    @memcpy(tso[26..30], &[_]u8{ 192, 168, 64, 9 });
+    @memcpy(tso[30..34], &[_]u8{ 93, 184, 216, 34 });
+    std.mem.writeInt(u16, tso[34..36], 50000, .big);
+    std.mem.writeInt(u16, tso[36..38], 443, .big);
+    std.mem.writeInt(u32, tso[38..42], 100_000, .big); // base seq
+    tso[46] = 5 << 4;
+    tso[47] = 0x99; // CWR | ACK | PSH | FIN
+    for (tso[54..], 0..) |*b, i| b.* = @truncate(i *% 13 +% 7);
+
+    client.send(&tso);
+
+    // Source IP must have been observed.
+    try std.testing.expectEqual(@as(u32, 0xc0a84009), client.ipv4.load(.acquire));
+
+    // Expect 3 segments: 1460 + 1460 + 1080 = 4000 bytes.
+    const expected_payloads = [_]usize{ 1460, 1460, 1080 };
+    var rx_buf: [protocol.frame_bytes_max]u8 = undefined;
+    var reassembled: [4000]u8 = undefined;
+    var off: usize = 0;
+
+    for (expected_payloads, 0..) |exp_len, idx| {
+        const n = std.c.recv(sockets[1], &rx_buf, rx_buf.len, std.posix.MSG.DONTWAIT);
+        try std.testing.expectEqual(@as(isize, @intCast(54 + exp_len)), n);
+        const seg = rx_buf[0..@intCast(n)];
+        try std.testing.expectEqual(@as(u16, 0), checksumOnesComplement(seg[14..34], 0));
+        try std.testing.expectEqual(
+            @as(u16, 0),
+            tcpV4Checksum(seg[26..30].*, seg[30..34].*, seg[34..]),
+        );
+        try std.testing.expectEqual(
+            @as(u16, 0x1000) +% @as(u16, @intCast(idx)),
+            std.mem.readInt(u16, seg[18..20], .big),
+        );
+        try std.testing.expectEqual(
+            @as(u32, 100_000) +% @as(u32, @intCast(off)),
+            std.mem.readInt(u32, seg[38..42], .big),
+        );
+        const flags = seg[47];
+        // CWR only on first segment; PSH|FIN only on final segment.
+        try std.testing.expectEqual(idx == 0, (flags & 0x80) != 0);
+        try std.testing.expectEqual(idx == 2, (flags & 0x09) == 0x09);
+        @memcpy(reassembled[off..][0..exp_len], seg[54..]);
+        off += exp_len;
+    }
+    try std.testing.expectEqualSlices(u8, tso[54..], &reassembled);
+    // No extra datagrams left on socket.
+    try std.testing.expect(std.c.recv(sockets[1], &rx_buf, rx_buf.len, std.posix.MSG.DONTWAIT) < 0);
+}
+
+test "shared send segments 1515..1518B non-VLAN IPv4/TCP frames into wire MTU frames" {
+    var sockets: [2]c_int = undefined;
+    try std.testing.expectEqual(
+        @as(c_int, 0),
+        std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.DGRAM, 0, &sockets),
+    );
+    defer for (sockets) |fd| net.socketClose(fd);
+
+    const Dummy = struct {
+        fn reserve(_: *@This(), _: usize) ?ReceiveLease {
+            return null;
+        }
+        fn commit(_: *@This(), _: ReceiveLease) void {}
+        fn cancel(_: *@This(), _: ReceiveLease) void {}
+    };
+    var dummy = Dummy{};
+    const mac = [6]u8{ 2, 1, 2, 3, 4, 5 };
+    var client = Client{
+        .control = -1,
+        .packets = sockets[0],
+        .mac = mac,
+        .sink = .{
+            .reserve = callback.Handler1(Dummy, usize, ?ReceiveLease, Dummy.reserve).bind(&dummy),
+            .commit = callback.Handler1(Dummy, ReceiveLease, void, Dummy.commit).bind(&dummy),
+            .cancel = callback.Handler1(Dummy, ReceiveLease, void, Dummy.cancel).bind(&dummy),
+        },
+    };
+
+    // Build a 1516-byte untagged IPv4/TCP frame (54B headers + 1462B payload).
+    var tso: [54 + 1462]u8 = @splat(0);
+    @memcpy(tso[6..12], &mac);
+    std.mem.writeInt(u16, tso[12..14], 0x0800, .big);
+    tso[14] = 0x45;
+    std.mem.writeInt(u16, tso[16..18], 40 + 1462, .big);
+    std.mem.writeInt(u16, tso[18..20], 0x2000, .big);
+    tso[22] = 64;
+    tso[23] = 6;
+    @memcpy(tso[26..30], &[_]u8{ 192, 168, 64, 11 });
+    @memcpy(tso[30..34], &[_]u8{ 93, 184, 216, 34 });
+    std.mem.writeInt(u16, tso[34..36], 51000, .big);
+    std.mem.writeInt(u16, tso[36..38], 443, .big);
+    std.mem.writeInt(u32, tso[38..42], 50_000, .big);
+    tso[46] = 5 << 4;
+    tso[47] = 0x18; // PSH | ACK
+    for (tso[54..], 0..) |*b, i| b.* = @truncate(i *% 29 +% 3);
+
+    client.send(&tso);
+
+    var rx_buf: [protocol.frame_bytes_max]u8 = undefined;
+    var reassembled: [1462]u8 = undefined;
+    var off: usize = 0;
+    for ([_]usize{ 1460, 2 }) |exp_len| {
+        const n = std.c.recv(sockets[1], &rx_buf, rx_buf.len, std.posix.MSG.DONTWAIT);
+        try std.testing.expectEqual(@as(isize, @intCast(54 + exp_len)), n);
+        const seg = rx_buf[0..@intCast(n)];
+        try std.testing.expect(seg.len <= 1514);
+        try std.testing.expectEqual(@as(u16, 0), checksumOnesComplement(seg[14..34], 0));
+        try std.testing.expectEqual(
+            @as(u16, 0),
+            tcpV4Checksum(seg[26..30].*, seg[30..34].*, seg[34..]),
+        );
+        @memcpy(reassembled[off..][0..exp_len], seg[54..]);
+        off += exp_len;
+    }
+    try std.testing.expectEqualSlices(u8, tso[54..], &reassembled);
+    try std.testing.expect(std.c.recv(sockets[1], &rx_buf, rx_buf.len, std.posix.MSG.DONTWAIT) < 0);
 }
