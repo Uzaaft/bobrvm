@@ -76,6 +76,28 @@ public final class VMSurfaceView: NSView {
         }
     }
 
+    /// When non-nil, an AI agent is actively controlling the VM and direct human input
+    /// into this canvas is blocked until dismissed via "Take Control".
+    public var agentMaskMessage: String? {
+        didSet {
+            guard oldValue != agentMaskMessage else { return }
+            if isInputBlocked {
+                if window?.firstResponder === self {
+                    window?.makeFirstResponder(nil)
+                }
+                surface?.setFocus(false)
+            } else if oldValue != nil, let window, window.isKeyWindow {
+                _ = window.makeFirstResponder(self)
+                surface?.setFocus(true)
+            }
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    public var isInputBlocked: Bool {
+        agentMaskMessage != nil
+    }
+
     public var onRefreshRateChange: ((Int) -> Void)?
     public var onSurfaceReady: ((Surface?) -> Void)?
     public var onTelemetry: ((_ fps: Int, _ frameTimeUs: Int, _ refreshHz: Int) -> Void)? {
@@ -440,7 +462,7 @@ public final class VMSurfaceView: NSView {
 
     public override func resetCursorRects() {
         super.resetCursorRects()
-        guard surface != nil else { return }
+        guard surface != nil, !isInputBlocked else { return }
         addCursorRect(bounds, cursor: Self.guestCursor)
     }
 
@@ -545,9 +567,10 @@ public final class VMSurfaceView: NSView {
 
     // MARK: - First Responder
 
-    public override var acceptsFirstResponder: Bool { true }
+    public override var acceptsFirstResponder: Bool { !isInputBlocked }
 
     public override func becomeFirstResponder() -> Bool {
+        guard !isInputBlocked else { return false }
         surface?.setFocus(true)
         return super.becomeFirstResponder()
     }
@@ -560,6 +583,7 @@ public final class VMSurfaceView: NSView {
     // MARK: - Keyboard Input
 
     public override func keyDown(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         let keyEvent = KeyEvent(
             keycode: UInt32(event.keyCode),
             modifiers: UInt32(event.modifierFlags.rawValue),
@@ -569,6 +593,7 @@ public final class VMSurfaceView: NSView {
     }
 
     public override func keyUp(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         let keyEvent = KeyEvent(
             keycode: UInt32(event.keyCode),
             modifiers: UInt32(event.modifierFlags.rawValue),
@@ -578,6 +603,7 @@ public final class VMSurfaceView: NSView {
     }
 
     public override func flagsChanged(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         let keyEvent = KeyEvent(
             keycode: UInt32(event.keyCode),
             modifiers: UInt32(event.modifierFlags.rawValue),
@@ -590,55 +616,67 @@ public final class VMSurfaceView: NSView {
     // MARK: - Mouse Input
 
     public override func mouseDown(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         window?.makeFirstResponder(self)
         sendMousePosition(event)
         surface?.sendMouseButton(.left, pressed: true)
     }
 
     public override func mouseUp(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         surface?.sendMouseButton(.left, pressed: false)
     }
 
     public override func rightMouseDown(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         sendMousePosition(event)
         surface?.sendMouseButton(.right, pressed: true)
     }
 
     public override func rightMouseUp(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         surface?.sendMouseButton(.right, pressed: false)
     }
 
     public override func otherMouseDown(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         sendMousePosition(event)
         surface?.sendMouseButton(.middle, pressed: true)
     }
 
     public override func otherMouseUp(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         surface?.sendMouseButton(.middle, pressed: false)
     }
 
     private func sendMousePosition(_ event: NSEvent) {
+        guard !isInputBlocked else { return }
         let location = convert(event.locationInWindow, from: nil)
         surface?.sendMousePos(x: location.x, y: bounds.height - location.y)
     }
 
     public override func mouseMoved(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         sendMousePosition(event)
     }
 
     public override func mouseDragged(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         sendMousePosition(event)
     }
 
     public override func rightMouseDragged(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         mouseDragged(with: event)
     }
 
     public override func otherMouseDragged(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         mouseDragged(with: event)
     }
 
     public override func scrollWheel(with event: NSEvent) {
+        guard !isInputBlocked else { return }
         if event.phase == .ended || event.phase == .cancelled
             || event.momentumPhase == .ended
         {
@@ -672,6 +710,460 @@ public final class VMSurfaceView: NSView {
     }
 }
 
+// MARK: - Agent Control Mask Preferences & Overlay
+
+public enum AgentMaskPreferences {
+    public static let didChangeNotification = Notification.Name(
+        "bobrvm.agentMaskPreferencesDidChange"
+    )
+    public static let vmIDUserInfoKey = "vmID"
+    public static let enabledUserInfoKey = "enabled"
+
+    public static func key(for vmID: UUID) -> String {
+        "bobrvm.vm.\(vmID.uuidString).showAgentControlMask"
+    }
+
+    public static func showsControlMask(for vmID: UUID) -> Bool {
+        let defaults = UserDefaults.standard
+        let storageKey = key(for: vmID)
+        guard defaults.object(forKey: storageKey) != nil else { return true }
+        return defaults.bool(forKey: storageKey)
+    }
+
+    public static func setShowsControlMask(_ enabled: Bool, for vmID: UUID) {
+        UserDefaults.standard.set(enabled, forKey: key(for: vmID))
+        NotificationCenter.default.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: [
+                vmIDUserInfoKey: vmID,
+                enabledUserInfoKey: enabled,
+            ]
+        )
+    }
+}
+
+/// Placed ahead of a `VZVirtualMachineView` in subview order so AppKit's
+/// forward `NSWindow.performKeyEquivalent(with:)` traversal is intercepted
+/// before Command shortcuts can reach the guest display view.
+public final class AgentMaskShortcutInterceptorView: NSView {
+    public var isBlockingInput: Bool = true
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isBlockingInput {
+            if AgentMaskInputShieldView.isAllowedHostShortcut(event) {
+                _ = NSApp?.mainMenu?.performKeyEquivalent(with: event)
+            }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+public struct AgentMaskShortcutInterceptorRepresentable: NSViewRepresentable {
+    public var isBlocking: Bool
+
+    public init(isBlocking: Bool = true) {
+        self.isBlocking = isBlocking
+    }
+
+    public func makeNSView(context: Context) -> AgentMaskShortcutInterceptorView {
+        let view = AgentMaskShortcutInterceptorView(frame: .zero)
+        view.isBlockingInput = isBlocking
+        return view
+    }
+
+    public func updateNSView(_ nsView: AgentMaskShortcutInterceptorView, context: Context) {
+        nsView.isBlockingInput = isBlocking
+    }
+}
+
+/// AppKit input-absorbing shield overlaid over Virtualization (`VZVirtualMachineView`)
+/// displays while the Agent Control Mask is active. Resigns first responder from the
+/// underlying display view, claims first responder itself, swallows keyboard, shortcut,
+/// and pointer events so nothing leaks to the guest, and restores prior focus on dismiss.
+public final class AgentMaskInputShieldView: NSView {
+    private var windowKeyObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var localEventMonitor: Any?
+    private weak var previousFirstResponder: NSResponder?
+    private var allowedMouseDragButtons: Set<Int> = []
+    private var swallowedMouseDragButtons: Set<Int> = []
+
+    static func isAllowedHostShortcut(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown else { return false }
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            .subtracting([.capsLock, .numericPad, .function])
+        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
+        if modifiers == .command {
+            switch key {
+            case "q", "w", "h", "m", ",":
+                return true
+            default:
+                return false
+            }
+        }
+        if modifiers == [.command, .option], key == "h" {
+            return true
+        }
+        return false
+    }
+
+    public var isBlockingInput: Bool = true {
+        didSet {
+            guard oldValue != isBlockingInput else { return }
+            updateEventMonitor()
+            updateFirstResponderClaim()
+        }
+    }
+
+    deinit {
+        if let observer = windowKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+        }
+    }
+
+    public override var acceptsFirstResponder: Bool { isBlockingInput }
+
+    public override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        removeWindowKeyObserver()
+        removeEventMonitor()
+        if newWindow == nil, let currentWindow = window {
+            restorePreviousFirstResponder(in: currentWindow)
+        }
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installWindowKeyObserver()
+        updateEventMonitor()
+        updateFirstResponderClaim()
+    }
+
+    public override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isBlockingInput else { return nil }
+        let localPoint = superview?.convert(point, to: self) ?? point
+        return bounds.contains(localPoint) ? self : nil
+    }
+
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isBlockingInput {
+            if Self.isAllowedHostShortcut(event) {
+                _ = NSApp?.mainMenu?.performKeyEquivalent(with: event)
+            }
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    public func claimFirstResponderIfNeeded() {
+        updateEventMonitor()
+        updateFirstResponderClaim()
+    }
+
+    private func installWindowKeyObserver() {
+        removeWindowKeyObserver()
+        guard let window else { return }
+        windowKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.updateFirstResponderClaim()
+            }
+        }
+    }
+
+    private func removeWindowKeyObserver() {
+        if let observer = windowKeyObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowKeyObserver = nil
+        }
+    }
+
+    private func updateEventMonitor() {
+        guard isBlockingInput, window != nil else {
+            removeEventMonitor()
+            return
+        }
+        guard localEventMonitor == nil else { return }
+        let mask: NSEvent.EventTypeMask = [
+            .keyDown, .keyUp, .flagsChanged, .mouseMoved,
+            .leftMouseDown, .rightMouseDown, .otherMouseDown,
+            .leftMouseDragged, .rightMouseDragged, .otherMouseDragged,
+            .leftMouseUp, .rightMouseUp, .otherMouseUp,
+            .scrollWheel,
+        ]
+        localEventMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            let shouldSwallow = MainActor.assumeIsolated {
+                self?.shouldSwallowLocalEvent(event) ?? false
+            }
+            return shouldSwallow ? nil : event
+        }
+    }
+
+    private func removeEventMonitor() {
+        if let monitor = localEventMonitor {
+            NSEvent.removeMonitor(monitor)
+            localEventMonitor = nil
+        }
+        allowedMouseDragButtons.removeAll()
+        swallowedMouseDragButtons.removeAll()
+    }
+
+    private static func mouseButtonKey(for event: NSEvent) -> Int {
+        switch event.type {
+        case .leftMouseDown, .leftMouseDragged, .leftMouseUp:
+            return 0
+        case .rightMouseDown, .rightMouseDragged, .rightMouseUp:
+            return 1
+        default:
+            return max(2, event.buttonNumber)
+        }
+    }
+
+    private func isInteractiveOverlayHit(_ event: NSEvent, in targetWindow: NSWindow) -> Bool {
+        guard let contentView = targetWindow.contentView,
+            let hitView = contentView.hitTest(event.locationInWindow)
+        else {
+            return false
+        }
+        return hitView !== self && !hitView.isDescendant(of: self)
+    }
+
+    private func shouldSwallowLocalEvent(_ event: NSEvent) -> Bool {
+        guard isBlockingInput, let targetWindow = window, event.window === targetWindow else {
+            return false
+        }
+        switch event.type {
+        case .keyDown:
+            return !Self.isAllowedHostShortcut(event)
+        case .keyUp, .flagsChanged:
+            return true
+        case .mouseMoved, .scrollWheel:
+            let localPoint = convert(event.locationInWindow, from: nil)
+            guard bounds.contains(localPoint) else {
+                return false
+            }
+            if event.type == .mouseMoved {
+                return true
+            }
+            return !isInteractiveOverlayHit(event, in: targetWindow)
+        case .leftMouseDown, .rightMouseDown, .otherMouseDown:
+            let buttonKey = Self.mouseButtonKey(for: event)
+            swallowedMouseDragButtons.remove(buttonKey)
+            let localPoint = convert(event.locationInWindow, from: nil)
+            if !bounds.contains(localPoint) || isInteractiveOverlayHit(event, in: targetWindow) {
+                allowedMouseDragButtons.insert(buttonKey)
+                return false
+            }
+            allowedMouseDragButtons.remove(buttonKey)
+            swallowedMouseDragButtons.insert(buttonKey)
+            return true
+        case .leftMouseDragged, .rightMouseDragged, .otherMouseDragged:
+            let buttonKey = Self.mouseButtonKey(for: event)
+            if allowedMouseDragButtons.contains(buttonKey) {
+                return false
+            }
+            let localPoint = convert(event.locationInWindow, from: nil)
+            if swallowedMouseDragButtons.contains(buttonKey) || bounds.contains(localPoint) {
+                swallowedMouseDragButtons.insert(buttonKey)
+                return true
+            }
+            return false
+        case .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            let buttonKey = Self.mouseButtonKey(for: event)
+            if allowedMouseDragButtons.remove(buttonKey) != nil {
+                return false
+            }
+            let wasSwallowed = swallowedMouseDragButtons.remove(buttonKey) != nil
+            let localPoint = convert(event.locationInWindow, from: nil)
+            return wasSwallowed || bounds.contains(localPoint)
+        default:
+            return false
+        }
+    }
+
+    private func updateFirstResponderClaim() {
+        guard let window else { return }
+        if isBlockingInput {
+            if window.firstResponder !== self {
+                if previousFirstResponder == nil,
+                    let current = window.firstResponder,
+                    current !== window
+                {
+                    previousFirstResponder = current
+                }
+                window.makeFirstResponder(nil)
+                _ = window.makeFirstResponder(self)
+            }
+        } else {
+            restorePreviousFirstResponder(in: window)
+        }
+    }
+
+    private func shouldRestorePreviousFirstResponder(in currentWindow: NSWindow) -> Bool {
+        guard let current = currentWindow.firstResponder else { return true }
+        if current === self || current === currentWindow {
+            return true
+        }
+        if let responderView = current as? NSView {
+            if responderView.window !== currentWindow || responderView.isDescendant(of: self) {
+                return true
+            }
+            let shieldRect = convert(bounds, to: nil)
+            let responderRect = responderView.convert(responderView.bounds, to: nil)
+            if !shieldRect.isEmpty && shieldRect.intersects(responderRect) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func restorePreviousFirstResponder(in currentWindow: NSWindow) {
+        let prior = previousFirstResponder
+        previousFirstResponder = nil
+        guard shouldRestorePreviousFirstResponder(in: currentWindow) else { return }
+        if let prior, prior !== self {
+            if let priorView = prior as? NSView {
+                if priorView.window === currentWindow {
+                    _ = currentWindow.makeFirstResponder(priorView)
+                    return
+                }
+            } else {
+                _ = currentWindow.makeFirstResponder(prior)
+                return
+            }
+        }
+        if currentWindow.firstResponder === self {
+            currentWindow.makeFirstResponder(nil)
+        }
+    }
+
+    public override func keyDown(with event: NSEvent) {}
+    public override func keyUp(with event: NSEvent) {}
+    public override func flagsChanged(with event: NSEvent) {}
+    public override func mouseDown(with event: NSEvent) {
+        updateFirstResponderClaim()
+    }
+    public override func mouseUp(with event: NSEvent) {}
+    public override func rightMouseDown(with event: NSEvent) {
+        updateFirstResponderClaim()
+    }
+    public override func rightMouseUp(with event: NSEvent) {}
+    public override func otherMouseDown(with event: NSEvent) {
+        updateFirstResponderClaim()
+    }
+    public override func otherMouseUp(with event: NSEvent) {}
+    public override func mouseDragged(with event: NSEvent) {}
+    public override func rightMouseDragged(with event: NSEvent) {}
+    public override func otherMouseDragged(with event: NSEvent) {}
+    public override func mouseMoved(with event: NSEvent) {}
+    public override func scrollWheel(with event: NSEvent) {}
+}
+
+public struct AgentMaskInputShieldRepresentable: NSViewRepresentable {
+    public var isBlocking: Bool
+
+    public init(isBlocking: Bool = true) {
+        self.isBlocking = isBlocking
+    }
+
+    public func makeNSView(context: Context) -> AgentMaskInputShieldView {
+        let view = AgentMaskInputShieldView(frame: .zero)
+        view.isBlockingInput = isBlocking
+        return view
+    }
+
+    public func updateNSView(_ nsView: AgentMaskInputShieldView, context: Context) {
+        nsView.isBlockingInput = isBlocking
+        if isBlocking {
+            nsView.claimFirstResponderIfNeeded()
+        }
+    }
+}
+
+/// Translucent Liquid Glass overlay + dimmed accent border displayed over a VM canvas
+/// while an AI agent has control, absorbing accidental clicks with a 1-click Take Control escape.
+public struct AgentControlMaskOverlay: View {
+    public let message: String
+    public let onTakeControl: () -> Void
+
+    public init(message: String, onTakeControl: @escaping () -> Void) {
+        self.message = message
+        self.onTakeControl = onTakeControl
+    }
+
+    public var body: some View {
+        ZStack(alignment: .top) {
+            Color.black.opacity(0.16)
+                .contentShape(Rectangle())
+                .onTapGesture {}
+
+            Rectangle()
+                .strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.purple.opacity(0.75),
+                            Color.indigo.opacity(0.65),
+                            Color.blue.opacity(0.65),
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 3
+                )
+                .allowsHitTesting(false)
+
+            HStack(spacing: 12) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.purple)
+                    .frame(width: 28, height: 28)
+                    .background(Color.purple.opacity(0.16), in: Circle())
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(message)
+                        .font(.callout.weight(.semibold))
+                        .lineLimit(1)
+                    Text("Display input is locked to prevent accidental clicks")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Button(action: onTakeControl) {
+                    Label("Take Control", systemImage: "hand.raised.fill")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .fixedSize()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.white.opacity(0.22), lineWidth: 1)
+            }
+            .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
+            .padding(.top, 16)
+            .padding(.horizontal, 16)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Agent control mask active: \(message)")
+    }
+}
+
 // MARK: - SwiftUI Representable
 
 public struct VMSurfaceRepresentable: NSViewRepresentable {
@@ -680,6 +1172,7 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
     public var throttleInBackground: Bool
     public var fixedDisplaySize: CGSize?
     public var fixedDisplayScale: CGFloat?
+    public var agentMaskMessage: String?
     public var onRefreshRateChange: ((Int) -> Void)?
     public var onSurfaceReady: ((Surface?) -> Void)?
     public var onTelemetry: ((_ fps: Int, _ frameTimeUs: Int, _ refreshHz: Int) -> Void)?
@@ -690,6 +1183,7 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
         throttleInBackground: Bool = false,
         fixedDisplaySize: CGSize? = nil,
         fixedDisplayScale: CGFloat? = nil,
+        agentMaskMessage: String? = nil,
         onRefreshRateChange: ((Int) -> Void)? = nil,
         onSurfaceReady: ((Surface?) -> Void)? = nil,
         onTelemetry: ((_ fps: Int, _ frameTimeUs: Int, _ refreshHz: Int) -> Void)? = nil
@@ -699,6 +1193,7 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
         self.throttleInBackground = throttleInBackground
         self.fixedDisplaySize = fixedDisplaySize
         self.fixedDisplayScale = fixedDisplayScale
+        self.agentMaskMessage = agentMaskMessage
         self.onRefreshRateChange = onRefreshRateChange
         self.onSurfaceReady = onSurfaceReady
         self.onTelemetry = onTelemetry
@@ -741,6 +1236,7 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
         view.throttleInBackground = throttleInBackground
         view.fixedDisplaySize = fixedDisplaySize
         view.fixedDisplayScale = fixedDisplayScale
+        view.agentMaskMessage = agentMaskMessage
     }
 
     public static func dismantleNSView(_ nsView: VMSurfaceView, coordinator: Void) {

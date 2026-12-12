@@ -495,13 +495,28 @@ struct VMDetailView: View {
 
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var agentMaskMessage: String?
+    @State private var agentControlMaskEnabled = true
 
     @State private var errorTitle = ""
     @State private var errorMessage: String?
 
+    private var effectiveAgentMaskMessage: String? {
+        guard agentControlMaskEnabled, vmInstance.state != .stopped else { return nil }
+        return agentMaskMessage
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
             display
+
+            if let maskMessage = effectiveAgentMaskMessage {
+                AgentControlMaskOverlay(message: maskMessage) {
+                    agentMaskMessage = nil
+                    showToast("You now have control")
+                }
+                .transition(.opacity)
+            }
 
             if let toastMessage {
                 HStack(spacing: 8) {
@@ -523,6 +538,24 @@ struct VMDetailView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        .animation(.easeInOut(duration: 0.2), value: effectiveAgentMaskMessage)
+        .onAppear {
+            syncAgentMaskPreference()
+        }
+        .onChange(of: vmInstance.id) { _, _ in
+            agentMaskMessage = nil
+            syncAgentMaskPreference()
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(for: AgentMaskPreferences.didChangeNotification)
+        ) { notification in
+            if let changedID = notification.userInfo?[AgentMaskPreferences.vmIDUserInfoKey]
+                as? UUID,
+                changedID == vmInstance.id
+            {
+                syncAgentMaskPreference()
+            }
+        }
         .toolbar {
             if vmInstance.state != .stopped {
                 ToolbarItemGroup(placement: .automatic) {
@@ -566,6 +599,7 @@ struct VMDetailView: View {
                 currentFPS = 0
                 frameTimeUs = 0
                 activeSurface = nil
+                agentMaskMessage = nil
             }
         }
     }
@@ -577,13 +611,33 @@ struct VMDetailView: View {
                 vmInstance.guestSystem == .macOS,
                 let machine = vmInstance.runtimeMacVM
             {
-                MacVirtualMachineView(machine: machine)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ZStack {
+                    if effectiveAgentMaskMessage != nil {
+                        AgentMaskShortcutInterceptorRepresentable(isBlocking: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    MacVirtualMachineView(machine: machine)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if effectiveAgentMaskMessage != nil {
+                        AgentMaskInputShieldRepresentable(isBlocking: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
             } else if vmInstance.backend == .virtualization,
                 let machine = vmInstance.runtimeLinuxVZVM
             {
-                LinuxVirtualMachineView(machine: machine)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ZStack {
+                    if effectiveAgentMaskMessage != nil {
+                        AgentMaskShortcutInterceptorRepresentable(isBlocking: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                    LinuxVirtualMachineView(machine: machine)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    if effectiveAgentMaskMessage != nil {
+                        AgentMaskInputShieldRepresentable(isBlocking: true)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
             } else {
                 VMSurfaceRepresentable(
                     vmInstance: vmInstance,
@@ -591,6 +645,7 @@ struct VMDetailView: View {
                     throttleInBackground: vmInstance.throttleBackgroundFps,
                     fixedDisplaySize: vmInstance.displaySizingMode.fixedSize,
                     fixedDisplayScale: vmInstance.displaySizingMode.fixedScale,
+                    agentMaskMessage: effectiveAgentMaskMessage,
                     onRefreshRateChange: { hz in
                         hostRefreshHz = hz
                     },
@@ -842,6 +897,8 @@ struct VMDetailView: View {
 
         if vmInstance.state == .running && vmInstance.backend == .hypervisor {
             guestToolsMenu
+        } else if vmInstance.state == .running {
+            agentToolsMenu
         }
     }
 
@@ -1061,10 +1118,68 @@ struct VMDetailView: View {
                 sendFileToGuest()
             }
             .disabled(!vmInstance.guestToolsStatus.supportsFileTransfer)
+            Divider()
+            agentMaskMenuItems
         } label: {
             Label("Guest Tools", systemImage: "wrench.and.screwdriver")
         }
-        .help("Guest integration tools")
+        .help("Guest integration tools and AI agent controls")
+    }
+
+    private var agentToolsMenu: some View {
+        Menu {
+            agentMaskMenuItems
+        } label: {
+            Label(
+                "AI Agent",
+                systemImage: effectiveAgentMaskMessage == nil ? "sparkles" : "lock.shield.fill"
+            )
+        }
+        .help("AI agent control mask and MCP command")
+    }
+
+    @ViewBuilder
+    private var agentMaskMenuItems: some View {
+        Button(
+            effectiveAgentMaskMessage == nil ? "Agent Lock Mask" : "Disable Agent Lock Mask",
+            systemImage: effectiveAgentMaskMessage == nil ? "lock.shield" : "lock.open"
+        ) {
+            toggleAgentLockMask()
+        }
+        .disabled(!agentControlMaskEnabled)
+        Button("Copy MCP Command", systemImage: "sparkles") {
+            copyScopedMCPCommand()
+        }
+    }
+
+    private func syncAgentMaskPreference() {
+        let enabled = AgentMaskPreferences.showsControlMask(for: vmInstance.id)
+        agentControlMaskEnabled = enabled
+        if !enabled {
+            agentMaskMessage = nil
+        }
+    }
+
+    private func toggleAgentLockMask() {
+        guard agentControlMaskEnabled else {
+            agentMaskMessage = nil
+            return
+        }
+        if agentMaskMessage == nil {
+            agentMaskMessage = "AI Agent Controlling \(vmInstance.name)"
+        } else {
+            agentMaskMessage = nil
+            showToast("You now have control")
+        }
+    }
+
+    private func copyScopedMCPCommand() {
+        let installer = MCPClientInstaller()
+        let scope = MCPServerScope.vm(id: vmInstance.id, name: vmInstance.name)
+        let command = scope.cliCommand(binaryPath: installer.resolveCLIBinaryPath())
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+        showToast("Copied scoped MCP command")
     }
 
     private func applyFPSLimit(_ limit: Int) {
