@@ -43,6 +43,8 @@ docker_enabled: bool = false,
 docker_vsock: bool = false,
 /// Derived project socket path. This is never accepted from bobrvm.toml.
 docker_socket_path: ?[]const u8 = null,
+/// Control socket path for live VM management (screenshots, input, QGA, snapshots).
+control_socket_path: ?[]const u8 = null,
 /// Suspend an empty shared Docker host. Set only by `docker-host`.
 docker_idle_sleep: bool = false,
 enable_snd: bool = false,
@@ -71,6 +73,11 @@ suspend_path: ?[]const u8 = null,
 provision_steps: []const []const u8 = &.{},
 
 pub const MAX_FORWARDS = 8;
+pub const MAX_NAME_BYTES: usize = 128;
+pub const MAX_CONTROL_SOCKET_PATH_BYTES: usize = @min(
+    104,
+    @sizeOf(@FieldType(std.posix.sockaddr.un, "path")),
+);
 
 pub const PortForward = struct {
     host_port: u16 = 0,
@@ -85,6 +92,54 @@ pub const ParseError = error{
 };
 
 pub fn parseArgs(args: *std.process.Args.Iterator) (Allocator.Error || ParseError)!Config {
+    return parseArgsGeneric(args);
+}
+
+/// Return whether `arg` is a Config CLI option that consumes the following token as its value.
+pub fn optionTakesValue(arg: []const u8) bool {
+    const value_flags = std.StaticStringMap(void).initComptime(.{
+        .{ "--memory", {} },
+        .{ "-m", {} },
+        .{ "--cpus", {} },
+        .{ "-c", {} },
+        .{ "--firmware", {} },
+        .{ "--vars", {} },
+        .{ "--disk", {} },
+        .{ "-d", {} },
+        .{ "--disk2", {} },
+        .{ "--kernel", {} },
+        .{ "-k", {} },
+        .{ "--initrd", {} },
+        .{ "-i", {} },
+        .{ "--cmdline", {} },
+        .{ "--network", {} },
+        .{ "--share", {} },
+        .{ "--restore", {} },
+        .{ "--suspend-to", {} },
+        .{ "--forward", {} },
+        .{ "--display", {} },
+        .{ "--gpu-memory", {} },
+        .{ "--control-socket", {} },
+    });
+    return value_flags.has(arg);
+}
+
+pub fn parseArgsSlice(argv: []const []const u8) (Allocator.Error || ParseError)!Config {
+    const SliceIter = struct {
+        items: []const []const u8,
+        index: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.index >= self.items.len) return null;
+            const item = self.items[self.index];
+            self.index += 1;
+            return item;
+        }
+    };
+    var iter = SliceIter{ .items = argv };
+    return parseArgsGeneric(&iter);
+}
+
+fn parseArgsGeneric(args: anytype) (Allocator.Error || ParseError)!Config {
     var config = Config{};
 
     while (args.next()) |arg| {
@@ -243,6 +298,19 @@ pub fn parseArgs(args: *std.process.Args.Iterator) (Allocator.Error || ParseErro
                 log.err("invalid GPU memory value: {s}", .{val});
                 return ParseError.InvalidArgument;
             };
+        } else if (std.mem.eql(u8, arg, "--control-socket")) {
+            const val = args.next() orelse {
+                log.err("--control-socket requires a path", .{});
+                return ParseError.InvalidArgument;
+            };
+            if (val.len == 0 or
+                val.len >= MAX_CONTROL_SOCKET_PATH_BYTES or
+                std.mem.indexOfScalar(u8, val, 0) != null)
+            {
+                log.err("invalid --control-socket path length: {d}", .{val.len});
+                return ParseError.InvalidArgument;
+            }
+            config.control_socket_path = val;
         } else {
             log.warn("unknown argument: {s}", .{arg});
             return ParseError.InvalidArgument;
@@ -268,6 +336,15 @@ pub fn validate(self: *const Config) ParseError!void {
         return ParseError.InvalidArgument;
     }
     if (self.kitty_display and !self.enable_gpu) return ParseError.InvalidArgument;
+    if (self.control_socket_path) |sock_path| {
+        if (sock_path.len == 0 or
+            sock_path.len >= MAX_CONTROL_SOCKET_PATH_BYTES or
+            std.mem.indexOfScalar(u8, sock_path, 0) != null)
+        {
+            log.warn("invalid control_socket_path (len={d})", .{sock_path.len});
+            return ParseError.InvalidArgument;
+        }
+    }
     const memory_bytes = std.math.mul(u64, self.memory_mb, 1024 * 1024) catch {
         return ParseError.InvalidArgument;
     };
@@ -394,12 +471,17 @@ pub fn save(self: *const Config, alloc: Allocator) !void {
     temporary_exists = false;
 }
 
-fn validateName(name: []const u8) ParseError!void {
-    const suffix = ".json";
-
+pub fn validateName(name: []const u8) ParseError!void {
     if (name.len == 0) return error.MissingName;
-    if (name.len > std.Io.Dir.max_name_bytes - suffix.len) return error.InvalidName;
-    if (std.mem.indexOfAny(u8, name, "/\x00") != null) return error.InvalidName;
+    if (name.len > MAX_NAME_BYTES) return error.InvalidName;
+    if (!std.unicode.utf8ValidateSlice(name)) return error.InvalidName;
+    if (name[0] == '-' or name[0] == '.') return error.InvalidName;
+    if (std.mem.indexOf(u8, name, "..") != null) return error.InvalidName;
+    for (name) |ch| {
+        if (ch < 0x20 or ch == 0x7f or ch == '/' or ch == '\\' or ch == ':') {
+            return error.InvalidName;
+        }
+    }
 }
 
 pub const LoadedConfig = struct {
@@ -480,6 +562,7 @@ pub fn listAll(alloc: Allocator) ![][]const u8 {
         if (!std.mem.endsWith(u8, entry.name, ".json")) continue;
 
         const name = entry.name[0 .. entry.name.len - 5];
+        validateName(name) catch continue;
         try names.append(alloc, try alloc.dupe(u8, name));
     }
 
@@ -487,6 +570,10 @@ pub fn listAll(alloc: Allocator) ![][]const u8 {
 }
 
 pub fn printOptions() void {
+    printOptionsTo(std.posix.STDOUT_FILENO);
+}
+
+pub fn printOptionsTo(fd: std.posix.fd_t) void {
     const help =
         \\VM Configuration Options:
         \\  -m, --memory <MB>     RAM size in MB (default: 512)
@@ -520,9 +607,10 @@ pub fn printOptions() void {
         \\                        command (Ctrl-B z)
         \\  --display <WxH>       Initial display resolution (default: 1280x800)
         \\  --gpu-memory <MB>    Graphics memory budget (default: 512)
+        \\  --control-socket <p>  Unix control socket path for live VM control
         \\
     ;
-    _ = std.c.write(std.posix.STDOUT_FILENO, help.ptr, help.len);
+    _ = std.c.write(fd, help.ptr, help.len);
 }
 
 test "persisted config uses shared GPU memory validation" {
@@ -535,8 +623,11 @@ test "persisted config uses shared GPU memory validation" {
 
 test "config paths reject names outside the VM directory" {
     const invalid_names = [_][]const u8{
+        ".",
+        "..",
         "../escape",
         "nested/vm",
+        "nested\\vm",
         "/absolute",
     };
 
@@ -561,7 +652,7 @@ test "config paths enforce filename boundaries" {
         getConfigPath(std.testing.allocator, "nul\x00name"),
     );
 
-    const name_bytes_max = std.Io.Dir.max_name_bytes - ".json".len;
+    const name_bytes_max = MAX_NAME_BYTES;
     var name: [name_bytes_max + 1]u8 = @splat('a');
     const path = try getConfigPath(std.testing.allocator, name[0..name_bytes_max]);
     defer std.testing.allocator.free(path);
@@ -631,4 +722,57 @@ test "CLI rejects unknown arguments" {
     var args = (std.process.Args{ .vector = &argv }).iterate();
 
     try std.testing.expectError(error.InvalidArgument, parseArgs(&args));
+}
+
+test "validateName enforces strict unified rules across CLI and ctl" {
+    try std.testing.expectEqual(@as(usize, 128), MAX_NAME_BYTES);
+    try std.testing.expectError(error.MissingName, validateName(""));
+
+    const invalid = [_][]const u8{
+        "my..vm",
+        "...",
+        "a:b",
+        ".dotvm",
+        "-bad",
+        "bad\nname",
+        "bad\tname",
+        "bad\x7fname",
+        "nul\x00name",
+        "a/b",
+        "a\\b",
+        "vm\xff",
+        "a" ** 129,
+    };
+    for (invalid) |name| {
+        try std.testing.expectError(error.InvalidName, validateName(name));
+    }
+
+    const valid = [_][]const u8{
+        "devbox",
+        "my-vm",
+        "my_vm",
+        "my.vm",
+        "Ubuntu 24.04",
+        "a" ** 128,
+    };
+    for (valid) |name| {
+        try validateName(name);
+    }
+}
+
+test "validate rejects empty, oversized, and NUL control_socket_path" {
+    const empty_sock = Config{ .control_socket_path = "" };
+    try std.testing.expectError(error.InvalidArgument, empty_sock.validate());
+
+    const too_long = Config{ .control_socket_path = "a" ** 104 };
+    try std.testing.expectError(error.InvalidArgument, too_long.validate());
+
+    const nul_sock = Config{ .control_socket_path = "/tmp/bad\x00.sock" };
+    try std.testing.expectError(error.InvalidArgument, nul_sock.validate());
+
+    const valid_sock = Config{ .control_socket_path = "/tmp/ok.sock" };
+    try valid_sock.validate();
+
+    const null_sock = Config{ .control_socket_path = null };
+    try null_sock.validate();
 }

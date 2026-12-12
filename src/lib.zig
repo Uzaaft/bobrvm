@@ -93,6 +93,12 @@ test {
     _ = @import("cli/docker_readiness.zig");
     _ = @import("cli/docker_launcher.zig");
     _ = @import("cli/install_cli.zig");
+    _ = @import("cli/start.zig");
+    _ = @import("cli/up.zig");
+    _ = @import("cli/fork.zig");
+    _ = @import("cli/list.zig");
+    _ = @import("cli/delete.zig");
+    _ = @import("cli/create.zig");
     _ = @import("compat/file.zig");
     _ = @import("compat/net.zig");
     _ = @import("compat/thread.zig");

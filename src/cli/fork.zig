@@ -19,6 +19,19 @@ const log = std.log.scoped(.cli);
 // zig 0.16's std.c lacks this on macOS; same workaround as virtio/rng.
 extern "c" fn getentropy(buf: [*]u8, len: usize) c_int;
 
+pub const Options = struct {
+    ready_marker: ?[]const u8 = null,
+    isolate_host: bool = false,
+    fork_name: ?[]const u8 = null,
+    json: bool = false,
+};
+
+pub const JsonOutput = struct {
+    status: []const u8,
+    name: []const u8,
+    isolated: bool,
+};
+
 /// A prepared disposable clone: a private directory holding the cloned
 /// warm image and disks, plus a config pointing at them. Delete `dir`
 /// when the clone exits.
@@ -94,32 +107,37 @@ pub fn deleteTree(path: []const u8) void {
     };
 }
 
-pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
-    var ready_marker: ?[]const u8 = null;
-    var isolate_host = false;
-    var fork_name: ?[]const u8 = null;
+pub fn parseArgs(args: anytype) !?Options {
+    var opts = Options{};
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printHelp();
-            return;
+            return null;
         } else if (std.mem.eql(u8, arg, "--fork-name")) {
             const name = args.next() orelse return error.InvalidArgument;
             if (name.len != 32) return error.InvalidArgument;
             for (name) |byte| if (!std.ascii.isHex(byte)) return error.InvalidArgument;
-            fork_name = name;
-            continue;
+            opts.fork_name = name;
         } else if (std.mem.eql(u8, arg, "--isolate-host")) {
-            isolate_host = true;
-            continue;
+            opts.isolate_host = true;
         } else if (std.mem.eql(u8, arg, "--ready-marker")) {
             const marker = args.next() orelse return error.InvalidArgument;
             if (marker.len == 0 or marker.len > 128) return error.InvalidArgument;
-            ready_marker = marker;
-            continue;
+            opts.ready_marker = marker;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            opts.json = true;
+        } else {
+            log.warn("unknown argument: {s}", .{arg});
+            return error.InvalidArgument;
         }
-        log.err("unknown argument: {s}", .{arg});
-        return error.InvalidArgument;
     }
+    return opts;
+}
+
+pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
+    const opts = (try parseArgs(args)) orelse {
+        printHelp();
+        return;
+    };
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -135,9 +153,9 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
     };
     const proj = try project.load(arena, root);
 
-    var clone = try prepare(arena, &proj, fork_name);
-    clone.config.isolate_host = isolate_host;
-    if (isolate_host) {
+    var clone = try prepare(arena, &proj, opts.fork_name);
+    clone.config.isolate_host = opts.isolate_host;
+    if (opts.isolate_host) {
         clone.config.docker_enabled = false;
         clone.config.docker_socket_path = null;
     }
@@ -146,12 +164,33 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
     log.info("fork: {s} — disposable clone of the warm state (Ctrl-] to quit)", .{
         clone.config.name,
     });
-    try runner.runWithReadyMarker(alloc, &clone.config, ready_marker);
+    try runner.runWithOptions(alloc, &clone.config, buildRunOptions(opts));
+
+    if (opts.json) {
+        const encoded = try formatJson(arena, .{
+            .status = "exited",
+            .name = clone.config.name,
+            .isolated = opts.isolate_host,
+        });
+        _ = std.c.write(std.posix.STDOUT_FILENO, encoded.ptr, encoded.len);
+        _ = std.c.write(std.posix.STDOUT_FILENO, "\n", 1);
+    }
+}
+
+fn buildRunOptions(opts: Options) runner.RunOptions {
+    return .{
+        .ready_marker = opts.ready_marker,
+        .console_to_stderr = opts.json,
+    };
+}
+
+pub fn formatJson(alloc: Allocator, output: JsonOutput) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, output, .{});
 }
 
 fn printHelp() void {
     const help =
-        \\Usage: bobrvm fork
+        \\Usage: bobrvm fork [--isolate-host] [--json]
         \\
         \\Run a disposable clone of the project's warm state. The clone
         \\resumes from a copy-on-write copy of the warm image and of any
@@ -159,9 +198,54 @@ fn printHelp() void {
         \\clone's state is deleted when it exits. Requires warm state
         \\(run bobrvm up, then quit with Ctrl-B z).
         \\
+        \\Options:
+        \\  --isolate-host   Deny host network and 9p shared folder access
+        \\  --json           Emit machine-readable JSON status on exit
+        \\
         \\Host port forwards are dropped in forks so several can run
         \\concurrently.
         \\
     ;
     _ = std.c.write(std.posix.STDOUT_FILENO, help.ptr, help.len);
+}
+
+test "fork: parseArgs handles --json and --isolate-host" {
+    const SliceIter = struct {
+        items: []const []const u8,
+        idx: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.idx >= self.items.len) return null;
+            defer self.idx += 1;
+            return self.items[self.idx];
+        }
+    };
+
+    var it = SliceIter{ .items = &.{ "--isolate-host", "--json" } };
+    const opts = (try parseArgs(&it)).?;
+    try std.testing.expect(opts.isolate_host);
+    try std.testing.expect(opts.json);
+}
+
+test "fork: formatJson emits valid JSON" {
+    const alloc = std.testing.allocator;
+    const json = try formatJson(alloc, .{
+        .status = "exited",
+        .name = "webapp",
+        .isolated = true,
+    });
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice(JsonOutput, alloc, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("exited", parsed.value.status);
+    try std.testing.expect(parsed.value.isolated);
+}
+
+test "fork: buildRunOptions routes console and ready marker to stderr under --json" {
+    const json_opts = buildRunOptions(.{ .ready_marker = "READY\n", .json = true });
+    try std.testing.expect(json_opts.console_to_stderr);
+    try std.testing.expectEqualStrings("READY\n", json_opts.ready_marker.?);
+
+    const plain_opts = buildRunOptions(.{ .ready_marker = "READY\n", .json = false });
+    try std.testing.expect(!plain_opts.console_to_stderr);
+    try std.testing.expectEqualStrings("READY\n", plain_opts.ready_marker.?);
 }
