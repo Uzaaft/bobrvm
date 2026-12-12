@@ -94,7 +94,7 @@ struct DebugBuildWarningView: View {
                     .textSelection(.enabled)
                     .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary, in: .rect(cornerRadius: 8))
+                    .background(.quaternary, in: .rect(cornerRadius: 10))
             }
             .padding(16)
             .frame(width: 340)
@@ -124,31 +124,6 @@ struct ContentView: View {
             detail
         }
         .navigationSplitViewStyle(.balanced)
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Menu {
-                    // Inline, not the default menu style: a nested picker would
-                    // put the orders behind a "Sort by" submenu, and the menu
-                    // holds nothing they need to be distinguished from.
-                    Picker("Sort by", selection: $sortOrder) {
-                        ForEach(VMSortOrder.allCases) { option in
-                            Text(option.menuDescription).tag(option)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                } label: {
-                    Label("Sort by \(sortOrder.displayName)", systemImage: "arrow.up.arrow.down")
-                }
-                .help("Sort virtual machines by \(sortOrder.displayName.lowercased())")
-
-                Button {
-                    vmManager.showingCreateVM = true
-                } label: {
-                    Label("New Virtual Machine", systemImage: "plus")
-                }
-                .help("Create a virtual machine (Command-N)")
-            }
-        }
         .sheet(isPresented: $vmManager.showingCreateVM) {
             CreateVMView()
         }
@@ -204,7 +179,7 @@ struct ContentView: View {
         VMLibraryHomeView(
             searchText: searchText,
             selectedVMID: $libraryVMSelection,
-            sortOrder: sortOrder,
+            sortOrder: $sortOrder,
             showDetails: { selection = .virtualMachine($0.id) },
             delete: { vmToDelete = $0 }
         )
@@ -296,7 +271,6 @@ struct VMListView: View {
         }
         return sortOrder.sorted(matches)
     }
-
 }
 
 struct VMContextMenu: View {
@@ -317,6 +291,7 @@ struct VMContextMenu: View {
                         Label("Start", systemImage: "play.fill")
                     }
                     .keyboardShortcut("r", modifiers: .command)
+                    .disabled(vmInstance.isDiskMissing)
 
                 case .running:
                     Button {
@@ -335,8 +310,7 @@ struct VMContextMenu: View {
                     Divider()
 
                     Button {
-                        vmInstance.stop()
-                        start()
+                        restart()
                     } label: {
                         Label("Restart", systemImage: "arrow.clockwise")
                     }
@@ -358,6 +332,14 @@ struct VMContextMenu: View {
             }
 
             Section {
+                if vmInstance.backend == .hypervisor && vmInstance.guestSystem != .macOS {
+                    Button {
+                        openWindow(id: "vm-console", value: vmInstance.id)
+                    } label: {
+                        Label("Open Console", systemImage: "terminal")
+                    }
+                }
+
                 Button {
                     onEdit()
                 } label: {
@@ -369,7 +351,11 @@ struct VMContextMenu: View {
                 } label: {
                     Label("Duplicate", systemImage: "plus.square.on.square")
                 }
-                .disabled(vmInstance.state == .running || vmInstance.guestSystem == .macOS)
+                .disabled(
+                    vmInstance.state != .stopped
+                        || vmInstance.guestSystem == .macOS
+                        || vmInstance.isDiskMissing
+                )
             }
 
             Section {
@@ -377,7 +363,7 @@ struct VMContextMenu: View {
                     ISOMediaActions(vmInstance: vmInstance)
                 }
 
-                if let diskPath = vmInstance.config.diskPath {
+                if let diskPath = vmInstance.config.diskPath, !vmInstance.isDiskMissing {
                     Button {
                         showInFinder(path: diskPath)
                     } label: {
@@ -404,18 +390,8 @@ struct VMContextMenu: View {
 
     private func duplicateVM() {
         guard vmInstance.guestSystem != .macOS else { return }
-        let newName = "\(vmInstance.name) (Copy)"
-        var newConfig = vmInstance.config
-        newConfig.networkMAC = VMConfig().networkMAC
         do {
-            try vmManager.createVM(
-                name: newName,
-                config: newConfig,
-                isoPath: vmInstance.isoPath,
-                retinaEnabled: vmInstance.retinaEnabled,
-                guestSystem: vmInstance.guestSystem,
-                backend: vmInstance.backend
-            )
+            _ = try vmManager.duplicateVM(vmInstance)
         } catch {
             presentNativeError(error, title: "Could Not Duplicate Virtual Machine")
         }
@@ -427,6 +403,19 @@ struct VMContextMenu: View {
             openWindow(id: "vm-display", value: vmInstance.id)
         } catch {
             presentNativeError(error, title: "Could Not Start Virtual Machine")
+        }
+    }
+
+    private func restart() {
+        let vm = vmInstance
+        Task { @MainActor in
+            do {
+                if try await vmManager.restartVM(vm) {
+                    openWindow(id: "vm-display", value: vm.id)
+                }
+            } catch {
+                presentNativeError(error, title: "Could Not Restart Virtual Machine")
+            }
         }
     }
 
@@ -442,7 +431,7 @@ struct VMContextMenu: View {
         .appendingPathComponent("Bobrvm")
         .appendingPathComponent("configs")
 
-        if let configDir = configDir {
+        if let configDir {
             let configFile = configDir.appendingPathComponent("\(vmInstance.id.uuidString).json")
             if FileManager.default.fileExists(atPath: configFile.path) {
                 NSWorkspace.shared.activateFileViewerSelecting([configFile])
@@ -468,7 +457,12 @@ struct VMListRow: View {
 
             Spacer(minLength: 8)
 
-            if vmInstance.state != .stopped {
+            if vmInstance.isDiskMissing {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help("Disk image not found")
+            } else if vmInstance.state != .stopped {
                 Circle()
                     .fill(vmInstance.state.presentationColor)
                     .frame(width: 7, height: 7)
@@ -485,43 +479,95 @@ struct VMListRow: View {
 
 struct VMDetailView: View {
     @ObservedObject var vmInstance: VMInstance
+    @EnvironmentObject private var vmManager: VMManager
+    @Environment(\.openWindow) private var openWindow
+
     @State private var showingSettings = false
+    @State private var showingFPSPopover = false
+    @State private var showingNetworkPopover = false
+    @State private var showingSharedFolderPopover = false
+    @State private var showingSnapshotsPopover = false
+
+    @State private var currentFPS: Int = 0
+    @State private var frameTimeUs: Int = 0
+    @State private var hostRefreshHz: Int = 60
+    @State private var activeSurface: Surface?
+
+    @State private var toastMessage: String?
+    @State private var toastDismissTask: Task<Void, Never>?
+
     @State private var errorTitle = ""
     @State private var errorMessage: String?
 
     var body: some View {
-        display
-            .toolbar {
-                ToolbarItemGroup(placement: .automatic) {
-                    Button {
-                        showingSettings = true
-                    } label: {
-                        Label("Settings", systemImage: "gearshape")
-                    }
-                    .help("Virtual machine settings")
+        ZStack(alignment: .top) {
+            display
 
-                    if vmInstance.guestSystem != .macOS {
-                        Menu {
-                            ISOMediaActions(vmInstance: vmInstance)
-                        } label: {
-                            Label("CD/DVD", systemImage: "opticaldisc")
-                        }
-                        .help(isoHelp)
-                    }
+            if let toastMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Text(toastMessage)
+                        .font(.callout.weight(.medium))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
+                }
+                .shadow(color: .black.opacity(0.22), radius: 10, y: 4)
+                .padding(.top, 14)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: toastMessage)
+        .toolbar {
+            if vmInstance.state != .stopped {
+                ToolbarItemGroup(placement: .automatic) {
+                    fpsToolbarPill
                 }
                 ToolbarSpacer(.fixed)
-                ToolbarItemGroup(placement: .primaryAction) {
-                    lifecycleControls
+            }
+
+            ToolbarItemGroup(placement: .automatic) {
+                deviceToolbarCluster
+            }
+
+            if vmInstance.supportsSnapshots {
+                ToolbarSpacer(.fixed)
+                ToolbarItemGroup(placement: .automatic) {
+                    snapshotsToolbarButton
                 }
             }
-            .sheet(isPresented: $showingSettings) {
-                EditVMView(vmInstance: vmInstance)
+
+            ToolbarSpacer(.fixed)
+            ToolbarItemGroup(placement: .primaryAction) {
+                lifecycleControls
+                Button {
+                    showingSettings = true
+                } label: {
+                    Label("Settings", systemImage: "gearshape")
+                }
+                .help("Virtual machine settings")
             }
-            .alert(errorTitle, isPresented: errorPresented) {
-                Button("OK") { errorMessage = nil }
-            } message: {
-                Text(errorMessage ?? "An unknown error occurred.")
+        }
+        .sheet(isPresented: $showingSettings) {
+            EditVMView(vmInstance: vmInstance)
+        }
+        .alert(errorTitle, isPresented: errorPresented) {
+            Button("OK") { errorMessage = nil }
+        } message: {
+            Text(errorMessage ?? "An unknown error occurred.")
+        }
+        .onChange(of: vmInstance.state) { _, newState in
+            if newState == .stopped {
+                currentFPS = 0
+                frameTimeUs = 0
+                activeSurface = nil
             }
+        }
     }
 
     @ViewBuilder
@@ -539,25 +585,415 @@ struct VMDetailView: View {
                 LinuxVirtualMachineView(machine: machine)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                VMSurfaceRepresentable(vmInstance: vmInstance)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VMSurfaceRepresentable(
+                    vmInstance: vmInstance,
+                    fpsLimit: vmInstance.fpsLimit,
+                    throttleInBackground: vmInstance.throttleBackgroundFps,
+                    fixedDisplaySize: vmInstance.displaySizingMode.fixedSize,
+                    fixedDisplayScale: vmInstance.displaySizingMode.fixedScale,
+                    onRefreshRateChange: { hz in
+                        hostRefreshHz = hz
+                    },
+                    onSurfaceReady: { surface in
+                        activeSurface = surface
+                    },
+                    onTelemetry: { fps, ftUs, hz in
+                        currentFPS = fps
+                        frameTimeUs = ftUs
+                        hostRefreshHz = hz
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {
             ContentUnavailableView {
                 Label {
                     Text(vmInstance.name)
                 } icon: {
-                    vmInstance.guestSystem.presentationImage
+                    GuestSystemIcon(system: vmInstance.guestSystem, size: 52)
                 }
             } description: {
-                Text("Start this virtual machine to open its display.")
+                Text(
+                    vmInstance.isDiskMissing
+                        ? "The configured disk image could not be found."
+                        : "Start this virtual machine to open its display."
+                )
             } actions: {
                 Button(action: start) {
                     Label("Start", systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
+                .disabled(vmInstance.isDiskMissing)
             }
+        }
+    }
+
+    private var fpsToolbarPill: some View {
+        Button {
+            showingFPSPopover.toggle()
+        } label: {
+            VStack(spacing: -2) {
+                Text("\(currentFPS)")
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .monospacedDigit()
+                Text("fps")
+                    .font(.system(size: 7.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+            .frame(minWidth: 28, minHeight: 22)
+        }
+        .help(fpsPillHelp)
+        .popover(isPresented: $showingFPSPopover, arrowEdge: .bottom) {
+            fpsDisplayPopover
+        }
+    }
+
+    static func fpsPopoverOptions(hostRefreshHz: Int, currentLimit: Int) -> [Int] {
+        var options = VMSurfaceView.fpsLimitOptions(for: hostRefreshHz)
+        if currentLimit > 0 && !options.contains(currentLimit) {
+            options.append(currentLimit)
+            options.sort(by: >)
+        }
+        return [0] + options
+    }
+
+    private var fpsDisplayPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("\(currentFPS) fps")
+                            .font(.title3.weight(.semibold))
+                            .monospacedDigit()
+                        if frameTimeUs > 0 {
+                            Text(String(format: "%.1f ms", Double(frameTimeUs) / 1000.0))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    HStack(spacing: 5) {
+                        Image(
+                            systemName: vmInstance.backend == .hypervisor
+                                ? "bolt.fill" : "apple.logo"
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(vmInstance.backend == .hypervisor ? .green : .secondary)
+                        Text(
+                            vmInstance.backend == .hypervisor
+                                ? "Metal · OpenGL 4.3 / Vulkan"
+                                : "Apple Virtualization"
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 10)
+                Text("\(hostRefreshHz) Hz")
+                    .font(.caption2.weight(.medium))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(.quaternary, in: Capsule())
+            }
+
+            if vmInstance.backend == .hypervisor {
+                Divider()
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Frame Rate Limit")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    let options = Self.fpsPopoverOptions(
+                        hostRefreshHz: hostRefreshHz,
+                        currentLimit: vmInstance.fpsLimit
+                    )
+                    VStack(spacing: 2) {
+                        ForEach(options, id: \.self) { limit in
+                            Button {
+                                applyFPSLimit(limit)
+                            } label: {
+                                HStack {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.semibold))
+                                        .opacity(vmInstance.fpsLimit == limit ? 1 : 0)
+                                        .frame(width: 14)
+                                    Text(limit == 0 ? "Off (Uncapped)" : "\(limit) fps")
+                                        .monospacedDigit()
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(
+                                    vmInstance.fpsLimit == limit
+                                        ? Color.accentColor.opacity(0.15) : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Toggle(
+                        "Throttle in Background",
+                        isOn: Binding(
+                            get: { vmInstance.throttleBackgroundFps },
+                            set: { applyThrottleBackground($0) }
+                        )
+                    )
+                    .padding(.top, 4)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Display")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+
+                    Picker(
+                        "Display Mode",
+                        selection: Binding(
+                            get: { vmInstance.displaySizingMode },
+                            set: { applyDisplaySizingMode($0) }
+                        )
+                    ) {
+                        Text("Match Window").tag(DisplaySizingMode.matchWindow)
+                        Divider()
+                        ForEach(DisplaySizingMode.presets) { preset in
+                            Text(preset.displayName).tag(preset.mode)
+                        }
+                    }
+                    .pickerStyle(.menu)
+
+                    Toggle(
+                        "Retina Resolution",
+                        isOn: Binding(
+                            get: { vmInstance.retinaEnabled },
+                            set: { applyRetina($0) }
+                        )
+                    )
+                }
+            }
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+
+    @ViewBuilder
+    private var deviceToolbarCluster: some View {
+        if vmInstance.backend == .hypervisor && vmInstance.guestSystem != .macOS {
+            Button {
+                openWindow(id: "vm-console", value: vmInstance.id)
+            } label: {
+                Label("Console", systemImage: "terminal")
+            }
+            .help("Open interactive serial console (Shift-Command-C)")
+        }
+
+        if vmInstance.backend == .hypervisor && vmInstance.state == .running {
+            Button {
+                captureScreenshot()
+            } label: {
+                Label("Screenshot", systemImage: "camera.viewfinder")
+            }
+            .disabled((activeSurface ?? vmInstance.surface) == nil)
+            .help("Capture screenshot to Desktop and clipboard")
+        }
+
+        Button {
+            showingNetworkPopover.toggle()
+        } label: {
+            Label(
+                "Network",
+                systemImage: vmInstance.config.networkEnabled ? "globe" : "network.slash"
+            )
+        }
+        .help("Network status and SSH")
+        .popover(isPresented: $showingNetworkPopover, arrowEdge: .bottom) {
+            networkPopover
+        }
+
+        if vmInstance.guestSystem != .macOS {
+            Button {
+                showingSharedFolderPopover.toggle()
+            } label: {
+                Label("Shared Folders", systemImage: "folder")
+            }
+            .help("Shared folders")
+            .popover(isPresented: $showingSharedFolderPopover, arrowEdge: .bottom) {
+                sharedFoldersPopover
+            }
+
+            Menu {
+                if let isoPath = vmInstance.isoPath {
+                    Text(URL(fileURLWithPath: isoPath).lastPathComponent)
+                    Divider()
+                }
+                ISOMediaActions(vmInstance: vmInstance)
+            } label: {
+                Label("CD/DVD", systemImage: "opticaldisc")
+            }
+            .help(isoHelp)
+        }
+
+        if vmInstance.state == .running && vmInstance.backend == .hypervisor {
+            guestToolsMenu
+        }
+    }
+
+    private var networkPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Network", systemImage: "globe")
+                    .font(.headline)
+                Spacer()
+                Text(vmInstance.config.networkEnabled ? "Connected" : "Disabled")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(vmInstance.config.networkEnabled ? .green : .secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.quaternary, in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Mode")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(networkModeLabel)
+                }
+                if vmInstance.config.sharedNetworking && vmInstance.backend == .hypervisor {
+                    HStack {
+                        Text("Guest IP")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(vmInstance.guestIPv4 ?? "Waiting…")
+                            .monospacedDigit()
+                            .textSelection(.enabled)
+                    }
+                }
+            }
+            .font(.callout)
+
+            if let ip = vmInstance.guestIPv4 {
+                Divider()
+                HStack(spacing: 8) {
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(ip, forType: .string)
+                        showToast("Copied \(ip)")
+                    } label: {
+                        Label("Copy IP", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+
+                    if vmInstance.sshPort != 0 && vmInstance.ssh.validUsername {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(
+                                vmInstance.sshCommand,
+                                forType: .string
+                            )
+                            showToast("Copied SSH command")
+                        } label: {
+                            Label("Copy SSH", systemImage: "terminal")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            } else if vmInstance.sshPort != 0 && vmInstance.ssh.validUsername {
+                Divider()
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(vmInstance.sshCommand, forType: .string)
+                    showToast("Copied SSH command")
+                } label: {
+                    Label("Copy SSH Command", systemImage: "terminal")
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+        .padding(16)
+        .frame(width: 280)
+    }
+
+    private var sharedFoldersPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Shared Folders", systemImage: "folder")
+                .font(.headline)
+
+            if vmInstance.backend != .hypervisor {
+                Text("Shared folders require the Bobrvm Hypervisor backend.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else if let path = vmInstance.config.sharedFolderPath, !path.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text(URL(fileURLWithPath: path).lastPathComponent)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(vmInstance.config.sharedFolderReadOnly ? "Read-only" : "Read & Write")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(.quaternary, in: Capsule())
+                    }
+                    Text(path)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .truncationMode(.middle)
+                    HStack(spacing: 8) {
+                        Button("Reveal in Finder", systemImage: "folder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([
+                                URL(fileURLWithPath: path)
+                            ])
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+                }
+                .padding(10)
+                .background(
+                    Color.primary.opacity(0.04),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+            } else {
+                Text("No shared folder configured for this virtual machine.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            Button("Configure in Settings…", systemImage: "gearshape") {
+                showingSharedFolderPopover = false
+                showingSettings = true
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(16)
+        .frame(width: 290)
+    }
+
+    private var snapshotsToolbarButton: some View {
+        Button {
+            showingSnapshotsPopover.toggle()
+        } label: {
+            Label("Snapshots", systemImage: "clock.arrow.circlepath")
+        }
+        .help("Snapshots")
+        .popover(isPresented: $showingSnapshotsPopover, arrowEdge: .bottom) {
+            VMSnapshotsPopoverContent(vmInstance: vmInstance)
+                .environmentObject(vmManager)
         }
     }
 
@@ -568,6 +1004,7 @@ struct VMDetailView: View {
             Button(action: start) {
                 Label("Start", systemImage: "play.fill")
             }
+            .disabled(vmInstance.isDiskMissing)
             .help("Start virtual machine")
         case .running:
             Button {
@@ -582,9 +1019,6 @@ struct VMDetailView: View {
                 Label("Stop", systemImage: "stop.fill")
             }
             .help("Stop virtual machine")
-            if vmInstance.backend == .hypervisor {
-                guestToolsMenu
-            }
         case .paused:
             Button {
                 vmInstance.resume()
@@ -614,22 +1048,12 @@ struct VMDetailView: View {
             }
             .disabled(!vmInstance.isGuestManagementReady)
             Divider()
-            Button(
-                "Synchronize Time",
-                systemImage: "clock.arrow.trianglehead.2.counterclockwise.rotate.90"
-            ) {
+            Button("Synchronize Time", systemImage: "clock.arrow.circlepath") {
                 vmInstance.synchronizeGuestTime()
             }
             .disabled(!vmInstance.isGuestManagementReady)
             Button("Trim Filesystems", systemImage: "scissors") {
                 vmInstance.trimGuestFilesystems()
-            }
-            .disabled(!vmInstance.isGuestManagementReady)
-            Button("Create Snapshot…", systemImage: "camera") {
-                createSnapshot(quiesced: false)
-            }
-            Button("Create Quiesced Snapshot…", systemImage: "camera.badge.ellipsis") {
-                createSnapshot(quiesced: true)
             }
             .disabled(!vmInstance.isGuestManagementReady)
             Divider()
@@ -643,6 +1067,105 @@ struct VMDetailView: View {
         .help("Guest integration tools")
     }
 
+    private func applyFPSLimit(_ limit: Int) {
+        do {
+            try vmManager.updateDisplayPerformance(vmInstance, fpsLimit: limit)
+        } catch {
+            showError(title: "Could Not Update Frame Rate Limit", error: error)
+        }
+    }
+
+    private func applyThrottleBackground(_ enabled: Bool) {
+        do {
+            try vmManager.updateDisplayPerformance(vmInstance, throttleBackgroundFps: enabled)
+        } catch {
+            showError(title: "Could Not Update Background Throttle", error: error)
+        }
+    }
+
+    private func applyDisplaySizingMode(_ mode: DisplaySizingMode) {
+        do {
+            try vmManager.updateDisplayPerformance(vmInstance, displaySizingMode: mode)
+        } catch {
+            showError(title: "Could Not Update Display Mode", error: error)
+        }
+    }
+
+    private func applyRetina(_ enabled: Bool) {
+        do {
+            try vmManager.updateDisplayPerformance(vmInstance, retinaEnabled: enabled)
+        } catch {
+            showError(title: "Could Not Update Retina Setting", error: error)
+        }
+    }
+
+    static func uniqueScreenshotURL(
+        vmName: String,
+        in directory: URL,
+        date: Date = Date()
+    ) -> URL {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd-HHmmss-SSS"
+        let safeName = DiskManager.safeFilename(vmName)
+        let baseName = "Bobrvm-\(safeName)-\(formatter.string(from: date))"
+        let fm = FileManager.default
+        var candidate = directory.appendingPathComponent("\(baseName).png")
+        var suffix = 2
+        while fm.fileExists(atPath: candidate.path) {
+            candidate = directory.appendingPathComponent("\(baseName)-\(suffix).png")
+            suffix += 1
+        }
+        return candidate
+    }
+
+    private func captureScreenshot() {
+        guard let surface = activeSurface ?? vmInstance.surface,
+            let cgImage = surface.captureScreenshot()
+        else {
+            showError(
+                title: "Screenshot Unavailable",
+                error: BobrvmError.invalidState
+            )
+            return
+        }
+
+        let bitmap = NSBitmapImageRep(cgImage: cgImage)
+        guard let pngData = bitmap.representation(using: .png, properties: [:]) else {
+            return
+        }
+
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first
+        if let desktop {
+            let destination = Self.uniqueScreenshotURL(vmName: vmInstance.name, in: desktop)
+            do {
+                try pngData.write(to: destination, options: .atomic)
+            } catch {
+                showError(title: "Could Not Save Screenshot", error: error)
+                return
+            }
+        }
+
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setData(pngData, forType: .png)
+        if let nsImage = NSImage(data: pngData) {
+            pasteboard.writeObjects([nsImage])
+        }
+
+        showToast("Screenshot saved to Desktop & copied")
+    }
+
+    private func showToast(_ message: String) {
+        toastDismissTask?.cancel()
+        toastMessage = message
+        toastDismissTask = Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            toastMessage = nil
+        }
+    }
+
     private func sendFileToGuest() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
@@ -652,21 +1175,6 @@ struct VMDetailView: View {
             try vmInstance.sendFileToGuest(file)
         } catch {
             showError(title: "Could Not Send File", error: error)
-        }
-    }
-
-    private func createSnapshot(quiesced: Bool) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let directory = panel.url else { return }
-        Task {
-            do {
-                try await vmInstance.snapshot(to: directory, quiesced: quiesced)
-            } catch {
-                showError(title: "Could Not Create Snapshot", error: error)
-            }
         }
     }
 
@@ -688,6 +1196,19 @@ struct VMDetailView: View {
     private func showError(title: String, error: Error) {
         errorTitle = title
         errorMessage = error.localizedDescription
+    }
+
+    private var fpsPillHelp: String {
+        if vmInstance.fpsLimit > 0 {
+            return "\(currentFPS) fps (capped at \(vmInstance.fpsLimit) fps)"
+        }
+        return "\(currentFPS) fps · Frame rate and display options"
+    }
+
+    private var networkModeLabel: String {
+        if !vmInstance.config.networkEnabled { return "Disabled" }
+        if vmInstance.backend == .virtualization { return "Apple NAT" }
+        return vmInstance.config.sharedNetworking ? "Shared Network" : "User NAT"
     }
 
     private var guestToolsDescription: String {
@@ -716,7 +1237,7 @@ struct ISOMediaActions: View {
             Button {
                 attachISO()
             } label: {
-                Label("Attach ISO…", systemImage: "opticaldisc.badge.plus")
+                Label("Attach ISO…", systemImage: "opticaldisc")
             }
             .disabled(vmInstance.state != .stopped)
 
@@ -835,21 +1356,49 @@ struct VMConsoleWindowView: View {
 
 struct ConsoleView: View {
     @ObservedObject var vm: VM
+    @State private var copiedOutput = false
 
     var body: some View {
         TerminalConsoleView(
             initialOutput: vm.consoleOutputData,
-            events: vm.consoleEventPublisher
+            events: vm.consoleEventPublisher,
+            onInput: { data in
+                try? vm.writeConsole(data)
+            },
+            onResize: { columns, rows in
+                try? vm.resizeConsole(columns: columns, rows: rows)
+            }
         )
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    copyConsoleOutput()
+                } label: {
+                    Label(
+                        copiedOutput ? "Copied" : "Copy Output",
+                        systemImage: copiedOutput ? "checkmark" : "doc.on.doc"
+                    )
+                }
+                .help("Copy console output to clipboard")
+
                 Button(role: .destructive) {
                     vm.clearConsoleOutput()
                 } label: {
                     Label("Clear Console", systemImage: "trash")
                 }
-                .help("Clear console")
+                .help("Clear console (Command-K)")
             }
+        }
+    }
+
+    private func copyConsoleOutput() {
+        let text = String(decoding: vm.consoleOutputData, as: UTF8.self)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        copiedOutput = true
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            copiedOutput = false
         }
     }
 }
