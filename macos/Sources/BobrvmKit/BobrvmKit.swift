@@ -3,6 +3,11 @@ import Combine
 import Foundation
 import Metal
 import QuartzCore
+import os
+
+#if canImport(Virtualization)
+    import Virtualization
+#endif
 
 // MARK: - Error Types
 
@@ -374,6 +379,8 @@ public final class App {
     private var handle: bobrvm_app_t?
     private var runtimeConfig: bobrvm_runtime_config_s
     private var vms: [VM] = []
+    private var vmsByHandle: [UnsafeMutableRawPointer: VM] = [:]
+    private let clipboardCache = OSAllocatedUnfairLock<ContiguousArray<CChar>?>(initialState: nil)
 
     public weak var delegate: BobrvmAppDelegate?
 
@@ -405,10 +412,9 @@ public final class App {
         runtimeConfig.read_clipboard = { userdata, outText in
             guard let userdata = userdata, let outText = outText else { return false }
             let app = Unmanaged<App>.fromOpaque(userdata).takeUnretainedValue()
-            guard let text = app.delegate?.appReadClipboard(app) else { return false }
-            let cString = strdup(text)
+            guard let cString = app.copyCachedClipboardCString() else { return false }
             outText.pointee = cString
-            return cString != nil
+            return true
         }
         runtimeConfig.write_clipboard = { userdata, text in
             guard let userdata = userdata, let text = text else { return }
@@ -426,16 +432,27 @@ public final class App {
         runtimeConfig.gpu_frame_ready = { userdata in
             guard let userdata = userdata else { return }
             let app = Unmanaged<App>.fromOpaque(userdata).takeUnretainedValue()
-            app.delegate?.appGPUFrameReady(app)
+            DispatchQueue.main.async {
+                app.delegate?.appGPUFrameReady(app)
+            }
         }
         runtimeConfig.console_output = { userdata, vmHandle, data, len in
             guard let userdata = userdata, let vmHandle, let data = data, len > 0 else { return }
             let app = Unmanaged<App>.fromOpaque(userdata).takeUnretainedValue()
             let output = Data(bytes: data, count: len)
-            DispatchQueue.main.async {
-                guard let vm = app.vms.first(where: { $0.matches(vmHandle) }) else { return }
-                vm.appendConsoleOutput(output)
-                app.delegate?.app(app, vm: vm, didReceiveConsoleOutput: output)
+            let sendableHandle = SendableVMHandle(value: vmHandle)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let vm = app.vmsByHandle[sendableHandle.value] else { return }
+                    vm.appendConsoleOutput(output)
+                    app.delegate?.app(app, vm: vm, didReceiveConsoleOutput: output)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    guard let vm = app.vmsByHandle[sendableHandle.value] else { return }
+                    vm.appendConsoleOutput(output)
+                    app.delegate?.app(app, vm: vm, didReceiveConsoleOutput: output)
+                }
             }
         }
         runtimeConfig.request_authentication = {
@@ -445,8 +462,9 @@ public final class App {
             else { return }
             let app = Unmanaged<App>.fromOpaque(userdata).takeUnretainedValue()
             let usernameValue = String(cString: username)
+            let sendableHandle = SendableVMHandle(value: vmHandle)
             DispatchQueue.main.async {
-                guard let vm = app.vms.first(where: { $0.matches(vmHandle) }) else { return }
+                guard let vm = app.vmsByHandle[sendableHandle.value] else { return }
                 guard vm.state == .running else {
                     vm.completeTouchID(requestID: requestID, result: .cancelled)
                     return
@@ -467,8 +485,9 @@ public final class App {
         runtimeConfig.cancel_authentication = { userdata, vmHandle, requestID in
             guard let userdata, let vmHandle else { return }
             let app = Unmanaged<App>.fromOpaque(userdata).takeUnretainedValue()
+            let sendableHandle = SendableVMHandle(value: vmHandle)
             DispatchQueue.main.async {
-                guard let vm = app.vms.first(where: { $0.matches(vmHandle) }) else { return }
+                guard let vm = app.vmsByHandle[sendableHandle.value] else { return }
                 app.delegate?.app(app, vm: vm, didCancelTouchIDRequest: requestID)
             }
         }
@@ -483,6 +502,28 @@ public final class App {
         if let h = handle {
             bobrvm_app_destroy(h)
         }
+    }
+
+    /// Snapshot the host clipboard string on `@MainActor`. This is the sole
+    /// host-to-guest clipboard read contract: the vCPU thread's `read_clipboard`
+    /// callback reads the cached UTF-8 bytes in O(1) without touching
+    /// `NSPasteboard` off-main.
+    public func updateCachedClipboard(_ text: String?) {
+        let utf8Buffer: ContiguousArray<CChar>? = text.map { $0.utf8CString }
+        clipboardCache.withLock { $0 = utf8Buffer }
+    }
+
+    private nonisolated func copyCachedClipboardCString() -> UnsafeMutablePointer<CChar>? {
+        let snapshot: ContiguousArray<CChar>? = clipboardCache.withLock { $0 }
+        guard let snapshot, !snapshot.isEmpty else { return nil }
+        let count = snapshot.count
+        guard let raw = malloc(count) else { return nil }
+        let destination = raw.assumingMemoryBound(to: CChar.self)
+        snapshot.withUnsafeBufferPointer { source in
+            guard let base = source.baseAddress else { return }
+            memcpy(destination, base, count)
+        }
+        return destination
     }
 
     public func tick() {
@@ -502,7 +543,7 @@ public final class App {
             throw BobrvmError.invalidArgument
         }
 
-        let vm = try config.withCConfig { cfgPtr in
+        let (vmHandle, vm) = try config.withCConfig { cfgPtr in
             let validationCode = bobrvm_vm_config_validate(cfgPtr)
             guard validationCode.rawValue == BOBRVM_OK.rawValue else {
                 throw BobrvmError(code: Int32(validationCode.rawValue))
@@ -510,14 +551,18 @@ public final class App {
             guard let vmHandle = bobrvm_vm_new(appHandle, cfgPtr) else {
                 throw BobrvmError.vmCreateFailed
             }
-            return VM(handle: vmHandle, app: self, forwardCount: config.portForwards.count)
+            return (vmHandle, VM(handle: vmHandle, app: self, forwardCount: config.portForwards.count))
         }
 
         vms.append(vm)
+        vmsByHandle[vmHandle] = vm
         return vm
     }
 
-    func removeVM(_ vm: VM) {
+    func removeVM(_ vm: VM, handle: bobrvm_vm_t?) {
+        if let handle {
+            vmsByHandle.removeValue(forKey: handle)
+        }
         vms.removeAll { $0 === vm }
     }
 
@@ -536,7 +581,6 @@ public final class App {
 public protocol BobrvmAppDelegate: AnyObject {
     func app(_ app: App, didRequestTitleChange title: String)
     func appDidRequestClose(_ app: App)
-    func appReadClipboard(_ app: App) -> String?
     func app(_ app: App, didRequestWriteClipboard text: String)
     func appGPUFrameReady(_ app: App)
     func app(_ app: App, vm: VM, didReceiveConsoleOutput data: Data)
@@ -554,7 +598,6 @@ public protocol BobrvmAppDelegate: AnyObject {
 extension BobrvmAppDelegate {
     public func app(_ app: App, didRequestTitleChange title: String) {}
     public func appDidRequestClose(_ app: App) {}
-    public func appReadClipboard(_ app: App) -> String? { nil }
     public func app(_ app: App, didRequestWriteClipboard text: String) {}
     public func appGPUFrameReady(_ app: App) {}
     public func app(_ app: App, vm: VM, didReceiveConsoleOutput data: Data) {}
@@ -848,11 +891,12 @@ public final class VM: ObservableObject {
         if let app {
             app.delegate?.app(app, didInvalidateTouchIDRequestsFor: self)
         }
+        let removedHandle = handle
         if let h = handle {
             bobrvm_vm_destroy(h)
             handle = nil
         }
-        app?.removeVM(self)
+        app?.removeVM(self, handle: removedHandle)
     }
 
     private func beginStop() -> SendableVMHandle? {
@@ -1028,8 +1072,16 @@ public final class VZLinuxVM: ObservableObject {
         return Unmanaged<NSView>.fromOpaque(pointer).takeUnretainedValue()
     }
 
+    private static let maxPendingTargetPolls = 100 // 5 s at 50 ms cadence
+
     private var handle: bobrvm_vz_vm_t?
     private var stateTimer: DispatchSourceTimer?
+    private var pendingTargetState: VMState?
+    private var pendingTargetPollCount = 0
+    #if canImport(Virtualization)
+        private var stopDelegate: VZStopDelegate?
+        private weak var observedVirtualMachine: VZVirtualMachine?
+    #endif
 
     public init(config: VZLinuxVMConfig) throws {
         handle = try config.withCConfig { pointer in
@@ -1038,10 +1090,14 @@ public final class VZLinuxVM: ObservableObject {
             }
             return handle
         }
+        installStopDelegate()
     }
 
     deinit {
         stateTimer?.cancel()
+        #if canImport(Virtualization)
+            observedVirtualMachine?.delegate = nil
+        #endif
         if let handle { bobrvm_vz_vm_destroy(handle) }
     }
 
@@ -1051,36 +1107,78 @@ public final class VZLinuxVM: ObservableObject {
         guard code.rawValue == BOBRVM_OK.rawValue else {
             throw BobrvmError(code: Int32(code.rawValue))
         }
-        state = .running
+        if state != .running { state = .running }
+        pendingTargetState = .running
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
     public func stop() {
         guard let handle else { return }
         bobrvm_vz_vm_stop(handle)
+        pendingTargetState = .stopped
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
     public func pause() {
         guard let handle else { return }
         bobrvm_vz_vm_pause(handle)
+        pendingTargetState = .paused
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
     public func resume() {
         guard let handle else { return }
         bobrvm_vz_vm_resume(handle)
+        pendingTargetState = .running
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
     public func destroy() {
-        stateTimer?.cancel()
-        stateTimer = nil
+        pendingTargetState = nil
+        pendingTargetPollCount = 0
+        stopStatePolling()
+        #if canImport(Virtualization)
+            observedVirtualMachine?.delegate = nil
+            observedVirtualMachine = nil
+            stopDelegate = nil
+        #endif
         if let handle {
             bobrvm_vz_vm_destroy(handle)
             self.handle = nil
         }
-        state = .stopped
+        if state != .stopped { state = .stopped }
+    }
+
+    private func installStopDelegate() {
+        #if canImport(Virtualization)
+            guard let view = displayView as? VZVirtualMachineView,
+                let vm = view.virtualMachine
+            else { return }
+            let delegate = VZStopDelegate { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pendingTargetState = nil
+                    self.pendingTargetPollCount = 0
+                    self.stopStatePolling()
+                    if self.state != .stopped { self.state = .stopped }
+                }
+            }
+            vm.delegate = delegate
+            stopDelegate = delegate
+            observedVirtualMachine = vm
+        #endif
+    }
+
+    private var hasStopDelegate: Bool {
+        #if canImport(Virtualization)
+            return stopDelegate != nil
+        #else
+            return false
+        #endif
     }
 
     private func beginStatePolling() {
@@ -1094,17 +1192,45 @@ public final class VZLinuxVM: ObservableObject {
         timer.resume()
     }
 
+    private func stopStatePolling() {
+        stateTimer?.cancel()
+        stateTimer = nil
+    }
+
+    private func finishPollIfSettled(current: VMState) {
+        guard let target = pendingTargetState else {
+            pendingTargetPollCount = 0
+            if hasStopDelegate { stopStatePolling() }
+            return
+        }
+        if target == current {
+            pendingTargetState = nil
+            pendingTargetPollCount = 0
+            if hasStopDelegate { stopStatePolling() }
+            return
+        }
+        pendingTargetPollCount += 1
+        if pendingTargetPollCount >= Self.maxPendingTargetPolls {
+            pendingTargetState = nil
+            pendingTargetPollCount = 0
+            if hasStopDelegate { stopStatePolling() }
+        }
+    }
+
     private func pollState() {
         guard let handle else { return }
         switch bobrvm_vz_vm_state(handle) {
         case BOBRVM_VM_STATE_RUNNING:
-            state = .running
+            if state != .running { state = .running }
+            finishPollIfSettled(current: .running)
         case BOBRVM_VM_STATE_PAUSED:
-            state = .paused
+            if state != .paused { state = .paused }
+            finishPollIfSettled(current: .paused)
         case BOBRVM_VM_STATE_STOPPED, BOBRVM_VM_STATE_FAILED:
-            state = .stopped
-            stateTimer?.cancel()
-            stateTimer = nil
+            if state != .stopped { state = .stopped }
+            pendingTargetState = nil
+            pendingTargetPollCount = 0
+            stopStatePolling()
         default:
             break
         }
@@ -1184,8 +1310,16 @@ public final class MacVM: ObservableObject {
         return Unmanaged<NSView>.fromOpaque(pointer).takeUnretainedValue()
     }
 
+    private static let maxPendingTargetPolls = 100 // 5 s at 50 ms cadence
+
     private var handle: bobrvm_macos_vm_t?
     private var stateTimer: DispatchSourceTimer?
+    private var pendingTargetState: VMState?
+    private var pendingTargetPollCount = 0
+    #if canImport(Virtualization)
+        private var stopDelegate: VZStopDelegate?
+        private weak var observedVirtualMachine: VZVirtualMachine?
+    #endif
 
     public init(config: MacVMConfig) throws {
         handle = try config.withCConfig { pointer in
@@ -1194,10 +1328,14 @@ public final class MacVM: ObservableObject {
             }
             return handle
         }
+        installStopDelegate()
     }
 
     deinit {
         stateTimer?.cancel()
+        #if canImport(Virtualization)
+            observedVirtualMachine?.delegate = nil
+        #endif
         if let handle { bobrvm_macos_vm_destroy(handle) }
     }
 
@@ -1207,25 +1345,33 @@ public final class MacVM: ObservableObject {
         guard code.rawValue == BOBRVM_OK.rawValue else {
             throw BobrvmError(code: Int32(code.rawValue))
         }
-        state = .running
+        if state != .running { state = .running }
+        pendingTargetState = .running
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
     public func stop() {
         guard let handle else { return }
         bobrvm_macos_vm_stop(handle)
+        pendingTargetState = .stopped
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
     public func pause() {
         guard let handle else { return }
         bobrvm_macos_vm_pause(handle)
+        pendingTargetState = .paused
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
     public func resume() {
         guard let handle else { return }
         bobrvm_macos_vm_resume(handle)
+        pendingTargetState = .running
+        pendingTargetPollCount = 0
         beginStatePolling()
     }
 
@@ -1256,13 +1402,47 @@ public final class MacVM: ObservableObject {
     }
 
     public func destroy() {
-        stateTimer?.cancel()
-        stateTimer = nil
+        pendingTargetState = nil
+        pendingTargetPollCount = 0
+        stopStatePolling()
+        #if canImport(Virtualization)
+            observedVirtualMachine?.delegate = nil
+            observedVirtualMachine = nil
+            stopDelegate = nil
+        #endif
         if let handle {
             bobrvm_macos_vm_destroy(handle)
             self.handle = nil
         }
-        state = .stopped
+        if state != .stopped { state = .stopped }
+    }
+
+    private func installStopDelegate() {
+        #if canImport(Virtualization)
+            guard let view = displayView as? VZVirtualMachineView,
+                let vm = view.virtualMachine
+            else { return }
+            let delegate = VZStopDelegate { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pendingTargetState = nil
+                    self.pendingTargetPollCount = 0
+                    self.stopStatePolling()
+                    if self.state != .stopped { self.state = .stopped }
+                }
+            }
+            vm.delegate = delegate
+            stopDelegate = delegate
+            observedVirtualMachine = vm
+        #endif
+    }
+
+    private var hasStopDelegate: Bool {
+        #if canImport(Virtualization)
+            return stopDelegate != nil
+        #else
+            return false
+        #endif
     }
 
     private func beginStatePolling() {
@@ -1276,22 +1456,71 @@ public final class MacVM: ObservableObject {
         timer.resume()
     }
 
+    private func stopStatePolling() {
+        stateTimer?.cancel()
+        stateTimer = nil
+    }
+
+    private func finishPollIfSettled(current: VMState) {
+        guard let target = pendingTargetState else {
+            pendingTargetPollCount = 0
+            if hasStopDelegate { stopStatePolling() }
+            return
+        }
+        if target == current {
+            pendingTargetState = nil
+            pendingTargetPollCount = 0
+            if hasStopDelegate { stopStatePolling() }
+            return
+        }
+        pendingTargetPollCount += 1
+        if pendingTargetPollCount >= Self.maxPendingTargetPolls {
+            pendingTargetState = nil
+            pendingTargetPollCount = 0
+            if hasStopDelegate { stopStatePolling() }
+        }
+    }
+
     private func pollState() {
         guard let handle else { return }
         switch bobrvm_macos_vm_state(handle) {
         case BOBRVM_VM_STATE_RUNNING:
             if state != .running { state = .running }
+            finishPollIfSettled(current: .running)
         case BOBRVM_VM_STATE_PAUSED:
             if state != .paused { state = .paused }
+            finishPollIfSettled(current: .paused)
         case BOBRVM_VM_STATE_STOPPED, BOBRVM_VM_STATE_FAILED:
             if state != .stopped { state = .stopped }
-            stateTimer?.cancel()
-            stateTimer = nil
+            pendingTargetState = nil
+            pendingTargetPollCount = 0
+            stopStatePolling()
         default:
             break
         }
     }
 }
+
+#if canImport(Virtualization)
+    private final class VZStopDelegate: NSObject, VZVirtualMachineDelegate {
+        private let onStop: @Sendable () -> Void
+
+        init(onStop: @escaping @Sendable () -> Void) {
+            self.onStop = onStop
+        }
+
+        func guestDidStop(_ virtualMachine: VZVirtualMachine) {
+            _ = virtualMachine
+            onStop()
+        }
+
+        func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
+            _ = virtualMachine
+            _ = error
+            onStop()
+        }
+    }
+#endif
 
 private final class MacInstallContinuation: @unchecked Sendable {
     let value: CheckedContinuation<Void, Error>
