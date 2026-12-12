@@ -714,6 +714,8 @@ pub const Machine = struct {
 
     pub fn deinit(self: *Machine) void {
         self.stop();
+        self.uart.flushTx();
+        if (self.console) |console| console.flushTx();
         self.mmio_devices = .{null} ** VIRTIO_SLOT_COUNT;
         if (self.acpi_blobs) |*blobs| blobs.deinit(self.alloc);
         self.acpi_blobs = null;
@@ -2358,16 +2360,15 @@ pub const Machine = struct {
                             try self.handleMmio(vcpu, exit_info);
                         },
                         .wf_trapped => {
-                            // Poll flagged host queues and flush any buffered UART output
-                            // before parking in WFI.
+                            // Poll flagged host queues and flush any buffered UART/console
+                            // output before parking in WFI.
                             if (cpu_id == 0) {
                                 self.pollHostDevices();
-                                if (@hasDecl(virtio.Uart, "flushTx")) {
-                                    self.machine_lock.lockUncancelable(global.io());
-                                    self.uart.flushTx();
-                                    self.machine_lock.unlock(global.io());
-                                }
                             }
+                            self.machine_lock.lockUncancelable(global.io());
+                            self.uart.flushTx();
+                            if (self.console) |console| console.flushTx();
+                            self.machine_lock.unlock(global.io());
                             try vcpu.advancePC(exit_info);
                             // Publish WFI state with seq_cst, then re-check lock-free
                             // GIC/host flags before sleeping on wake_pipe.
@@ -2796,6 +2797,8 @@ pub const Machine = struct {
             // PSCI_SYSTEM_OFF
             0x84000008 => blk: {
                 log.info("PSCI SYSTEM_OFF", .{});
+                self.uart.flushTx();
+                if (self.console) |console| console.flushTx();
                 self.running.store(false, .release);
                 self.wakeAllVcpus();
                 break :blk 0;
@@ -2804,6 +2807,8 @@ pub const Machine = struct {
             // PSCI_SYSTEM_RESET
             0x84000009 => blk: {
                 log.info("PSCI SYSTEM_RESET", .{});
+                self.uart.flushTx();
+                if (self.console) |console| console.flushTx();
                 self.dumpRamOnReset();
                 self.reset_requested.store(true, .release);
                 self.running.store(false, .release);

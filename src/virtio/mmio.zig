@@ -404,6 +404,11 @@ pub const Transport = struct {
     pub fn isReady(self: *Transport) bool {
         return self.status.driver_ok and self.status.features_ok;
     }
+
+    /// Features both advertised by the device and acknowledged by the driver.
+    pub fn negotiatedFeatures(self: *const Transport) u64 {
+        return self.device_features & self.driver_features;
+    }
 };
 
 test "Transport init and magic" {

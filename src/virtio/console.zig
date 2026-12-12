@@ -75,6 +75,11 @@ const InputBuffer = struct {
     storage: [input_buffer_max]u8 = undefined,
     head: usize = 0,
     count: usize = 0,
+    has_data: std.atomic.Value(bool) = .init(false),
+
+    fn hasPending(self: *const InputBuffer) bool {
+        return self.has_data.load(.acquire);
+    }
 
     fn append(self: *InputBuffer, data: []const u8) bool {
         assert(self.head < self.storage.len);
@@ -86,6 +91,7 @@ const InputBuffer = struct {
         @memcpy(self.storage[tail..][0..first_len], data[0..first_len]);
         @memcpy(self.storage[0 .. data.len - first_len], data[first_len..]);
         self.count += data.len;
+        if (self.count > 0) self.has_data.store(true, .release);
 
         assert(self.count <= self.storage.len);
         return true;
@@ -109,7 +115,10 @@ const InputBuffer = struct {
         assert(self.count <= self.storage.len);
         self.head = (self.head + count) % self.storage.len;
         self.count -= count;
-        if (self.count == 0) self.head = 0;
+        if (self.count == 0) {
+            self.head = 0;
+            self.has_data.store(false, .release);
+        }
     }
 
     pub fn firstSlice(self: *const InputBuffer) []const u8 {
@@ -131,6 +140,7 @@ const InputBuffer = struct {
         if (data.len > self.storage.len) return false;
         self.head = 0;
         self.count = 0;
+        self.has_data.store(false, .release);
         return self.append(data);
     }
 };
@@ -162,6 +172,10 @@ pub const Console = struct {
     /// Output buffer (guest → host).
     output_buffer: std.ArrayListUnmanaged(u8),
 
+    /// Coalesce buffer for byte-at-a-time EMERG_WRITE config writes.
+    emerg_buf: [EMERG_BUF_SIZE]u8 = undefined,
+    emerg_len: usize = 0,
+
     /// Input buffer (host → guest). Guarded by input_mutex: the host
     /// input thread appends, the vCPU thread drains.
     input_buffer: InputBuffer,
@@ -184,6 +198,7 @@ pub const Console = struct {
     pub const Error = Allocator.Error;
     pub const QUEUE_SIZE: u16 = 128;
     pub const INPUT_BUFFER_MAX: usize = input_buffer_max;
+    pub const EMERG_BUF_SIZE: usize = 4096;
 
     const AllocationLayout = struct {
         ports_offset: usize,
@@ -236,7 +251,8 @@ pub const Console = struct {
     pub fn init(alloc: Allocator, port_names: []const []const u8) Error!*Console {
         // VIRTIO_F_VERSION_1 (bit 32) is required for modern virtio-mmio
         const virtio_version_1: u64 = 1 << 32;
-        var features = Features.SIZE | Features.EMERG_WRITE | virtio_version_1;
+        var features = Features.SIZE | Features.EMERG_WRITE |
+            ring.Features.RING_COMMON | virtio_version_1;
         const multiport = port_names.len > 0;
         if (multiport) features |= Features.MULTIPORT;
         const layout = allocationLayout(port_names.len);
@@ -286,6 +302,7 @@ pub const Console = struct {
     }
 
     pub fn deinit(self: *Console) void {
+        self.flushTx();
         self.ctrl_pending.deinit(self.alloc);
         self.output_buffer.deinit(self.alloc);
 
@@ -293,6 +310,16 @@ pub const Console = struct {
         const allocation_len = allocationLayout(self.ports.len).size;
         const allocation_ptr: [*]align(@alignOf(Console)) u8 = @ptrCast(self);
         alloc.free(allocation_ptr[0..allocation_len]);
+    }
+
+    /// Flush any buffered `emerg_wr` bytes to the host output callback.
+    pub fn flushTx(self: *Console) void {
+        if (self.emerg_len == 0) return;
+        const len = self.emerg_len;
+        self.emerg_len = 0;
+        if (self.output) |output| {
+            output.call(self.emerg_buf[0..len]);
+        }
     }
 
     /// Attach a guest→host data sink for multiport port `id` (1-based).
@@ -323,6 +350,7 @@ pub const Console = struct {
 
     /// Set output callback (called when guest writes to console).
     pub fn setOutputCallback(self: *Console, output: Output) void {
+        self.flushTx();
         self.output = output;
     }
 
@@ -341,6 +369,7 @@ pub const Console = struct {
 
     /// Reset transport and queue-owned state before another driver takes ownership.
     pub fn reset(self: *Console) void {
+        self.flushTx();
         self.transport.reset();
         self.receive_last_avail = 0;
         self.transmit_last_avail = 0;
@@ -405,11 +434,13 @@ pub const Console = struct {
     }
 
     fn writeConfig(self: *Console, offset: u12, value: u32) void {
-        // Emergency write (single character output)
+        // Emergency write (single character output, buffered to avoid 1 callback/byte).
         if (offset == @offsetOf(Config, "emerg_wr")) {
             const char: u8 = @truncate(value);
-            if (self.output) |output| {
-                output.call(&[_]u8{char});
+            self.emerg_buf[self.emerg_len] = char;
+            self.emerg_len += 1;
+            if (char == '\n' or self.emerg_len == EMERG_BUF_SIZE) {
+                self.flushTx();
             }
         }
     }
@@ -458,26 +489,46 @@ pub const Console = struct {
     fn processControlTx(self: *Console) void {
         const qidx = @intFromEnum(QueueIdx.control_transmit);
         const qc = self.transport.queues[qidx];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        if (qc.num > QUEUE_SIZE) return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
-        const pending = pendingEntries(qc, self.mp_last_avail[qidx], avail_idx) orelse return;
-        var processed: u32 = 0;
-        while (processed < pending) : (processed += 1) {
-            const head = ring.availEntry(qc, self.mp_last_avail[qidx], get_mem) orelse break;
-            if (head >= qc.num) break;
-            const chain = ring.Chain.collect(qc, head, get_mem);
-            if (chain.request(get_mem)) |req| {
-                if (req.len >= @sizeOf(ControlMsg)) {
-                    const msg = std.mem.bytesToValue(ControlMsg, req[0..@sizeOf(ControlMsg)]);
-                    self.handleControlMsg(msg);
-                }
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.mp_last_avail[qidx];
+        var total_processed: u32 = 0;
+
+        outer: while (true) {
+            const pending = view.validPending(last_avail) orelse break;
+            if (pending == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail);
+                if (total_processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail) break;
+                continue;
             }
-            ring.pushUsed(qc, head, 0, get_mem);
-            self.mp_last_avail[qidx] +%= 1;
+            var step: u16 = 0;
+            while (step < pending and total_processed < qc.num) : ({
+                step += 1;
+                total_processed += 1;
+            }) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                if (ring.firstReadable(descs[0..count], memory)) |req| {
+                    if (req.len >= @sizeOf(ControlMsg)) {
+                        const msg = std.mem.bytesToValue(ControlMsg, req[0..@sizeOf(ControlMsg)]);
+                        self.handleControlMsg(msg);
+                    }
+                }
+                view.pushUsed(head, 0);
+                last_avail +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (total_processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
-        if (processed > 0) self.transport.signalUsedBuffer();
+        self.mp_last_avail[qidx] = last_avail;
+        if (view.commitUsed()) self.transport.signalUsedBuffer();
     }
 
     fn handleControlMsg(self: *Console, msg: ControlMsg) void {
@@ -516,183 +567,271 @@ pub const Console = struct {
 
     /// Host→guest control messages (queue 2): one message per buffer.
     fn processControlRx(self: *Console) void {
+        if (self.ctrl_pending.items.len == 0) return;
         const qidx = @intFromEnum(QueueIdx.control_receive);
         const qc = self.transport.queues[qidx];
-        if (!qc.ready or qc.num == 0) return;
-        if (self.ctrl_pending.items.len == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        if (qc.num > QUEUE_SIZE) return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
-        const pending = pendingEntries(qc, self.mp_last_avail[qidx], avail_idx) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.mp_last_avail[qidx];
         var sent: usize = 0;
-        while (sent < pending and sent < self.ctrl_pending.items.len) {
-            const head = ring.availEntry(qc, self.mp_last_avail[qidx], get_mem) orelse break;
-            if (head >= qc.num) break;
-            const chain = ring.Chain.collect(qc, head, get_mem);
-            const resp = chain.response(get_mem) orelse {
-                ring.pushUsed(qc, head, 0, get_mem);
-                self.mp_last_avail[qidx] +%= 1;
+        var total_processed: u32 = 0;
+
+        outer: while (sent < self.ctrl_pending.items.len) {
+            const pending = view.validPending(last_avail) orelse break;
+            if (pending == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail);
+                if (total_processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail) break;
                 continue;
-            };
-            const ctrl = self.ctrl_pending.items[sent];
-            const total = @sizeOf(ControlMsg) + @as(usize, ctrl.payload_len);
-            if (resp.len < total) break;
-            @memcpy(resp[0..@sizeOf(ControlMsg)], std.mem.asBytes(&ctrl.msg));
-            @memcpy(
-                resp[@sizeOf(ControlMsg)..][0..ctrl.payload_len],
-                ctrl.payload[0..ctrl.payload_len],
-            );
-            ring.pushUsed(qc, head, @intCast(total), get_mem);
-            self.mp_last_avail[qidx] +%= 1;
-            sent += 1;
+            }
+            var step: u16 = 0;
+            while (step < pending and sent < self.ctrl_pending.items.len and
+                total_processed < qc.num) : ({
+                step += 1;
+                total_processed += 1;
+            }) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                const resp = ring.firstWritable(descs[0..count], memory) orelse {
+                    view.pushUsed(head, 0);
+                    last_avail +%= 1;
+                    continue;
+                };
+                const ctrl = self.ctrl_pending.items[sent];
+                const total = @sizeOf(ControlMsg) + @as(usize, ctrl.payload_len);
+                if (resp.len < total) break :outer;
+                @memcpy(resp[0..@sizeOf(ControlMsg)], std.mem.asBytes(&ctrl.msg));
+                @memcpy(
+                    resp[@sizeOf(ControlMsg)..][0..ctrl.payload_len],
+                    ctrl.payload[0..ctrl.payload_len],
+                );
+                view.pushUsed(head, @intCast(total));
+                last_avail +%= 1;
+                sent += 1;
+            }
+            if (sent >= self.ctrl_pending.items.len) break;
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (total_processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
+        self.mp_last_avail[qidx] = last_avail;
         if (sent > 0) {
             self.ctrl_pending.replaceRangeAssumeCapacity(0, sent, &.{});
-            self.transport.signalUsedBuffer();
         }
+        view.setAvailEvent(last_avail);
+        if (view.commitUsed()) self.transport.signalUsedBuffer();
     }
+
+    const TxCoalescer = struct {
+        buf: [4096]u8 = undefined,
+        len: usize = 0,
+        sink: ?Output,
+
+        fn write(self: *TxCoalescer, data: []const u8) void {
+            if (data.len == 0) return;
+            const sink = self.sink orelse return;
+            if (data.len >= self.buf.len) {
+                self.flush();
+                sink.call(data);
+                return;
+            }
+            if (self.len + data.len > self.buf.len) {
+                self.flush();
+            }
+            @memcpy(self.buf[self.len..][0..data.len], data);
+            self.len += data.len;
+        }
+
+        fn flush(self: *TxCoalescer) void {
+            if (self.len == 0) return;
+            const len = self.len;
+            self.len = 0;
+            if (self.sink) |sink| sink.call(self.buf[0..len]);
+        }
+    };
 
     /// Guest→host data on multiport port p (1-based).
     fn processPortTx(self: *Console, p: u32) void {
         const qidx = portTxQueue(p);
         if (qidx >= self.transport.queues.len) return;
         const qc = self.transport.queues[qidx];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        if (qc.num > QUEUE_SIZE) return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
         const port = &self.ports[p - 1];
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
-        const pending = pendingEntries(qc, self.mp_last_avail[qidx], avail_idx) orelse return;
-        var processed: u32 = 0;
-        while (processed < pending) : (processed += 1) {
-            const head = ring.availEntry(qc, self.mp_last_avail[qidx], get_mem) orelse break;
-            if (head >= qc.num) break;
-            const chain = ring.Chain.collect(qc, head, get_mem);
-            for (chain.slice()) |desc| {
-                if (desc.isWrite()) continue;
-                const data = get_mem.get(desc.addr, desc.len) orelse continue;
-                if (port.output) |output| output.call(data);
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var coalescer = TxCoalescer{ .sink = port.output };
+        var last_avail = self.mp_last_avail[qidx];
+        var total_processed: u32 = 0;
+
+        outer: while (true) {
+            const pending = view.validPending(last_avail) orelse break;
+            if (pending == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail);
+                if (total_processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail) break;
+                continue;
             }
-            ring.pushUsed(qc, head, 0, get_mem);
-            self.mp_last_avail[qidx] +%= 1;
+            var step: u16 = 0;
+            while (step < pending and total_processed < qc.num) : ({
+                step += 1;
+                total_processed += 1;
+            }) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                for (descs[0..count]) |desc| {
+                    if (desc.isWrite()) continue;
+                    const data = memory.get(desc.addr, desc.len) orelse continue;
+                    coalescer.write(data);
+                }
+                view.pushUsed(head, 0);
+                last_avail +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (total_processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
-        if (processed > 0) self.transport.signalUsedBuffer();
+        coalescer.flush();
+        self.mp_last_avail[qidx] = last_avail;
+        if (view.commitUsed()) self.transport.signalUsedBuffer();
     }
 
     /// Host→guest data on multiport port p (1-based).
     fn processPortRx(self: *Console, p: u32) void {
         const qidx = portRxQueue(p);
         if (qidx >= self.transport.queues.len) return;
-        const qc = self.transport.queues[qidx];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
         const port = &self.ports[p - 1];
         // Flow control: the guest driver discards rx data on ports it
         // hasn't opened. Hold data in the host buffer until PORT_OPEN so
         // nothing sent early is silently lost.
-        if (!port.guest_open) return;
+        if (!port.guest_open or !port.input_buffer.hasPending()) return;
+        const qc = self.transport.queues[qidx];
+        if (qc.num > QUEUE_SIZE) return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
         self.input_mutex.lockUncancelable(global.io());
         defer self.input_mutex.unlock(global.io());
         if (port.input_buffer.count == 0) return;
 
-        const avail_idx = ring.availIdx(qc, get_mem) orelse return;
-        const pending = pendingEntries(qc, self.mp_last_avail[qidx], avail_idx) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.mp_last_avail[qidx];
         var consumed: usize = 0;
         var delivered: u32 = 0;
-        var processed: u16 = 0;
-        while (processed < pending and consumed < port.input_buffer.count) : (processed += 1) {
-            const head = ring.availEntry(qc, self.mp_last_avail[qidx], get_mem) orelse break;
-            if (head >= qc.num) break;
-            const chain = ring.Chain.collect(qc, head, get_mem);
-            var written: u32 = 0;
-            for (chain.slice()) |desc| {
-                if (!desc.isWrite()) continue;
-                const buf = get_mem.get(desc.addr, desc.len) orelse continue;
-                const n = port.input_buffer.copyAt(consumed, buf);
-                if (n == 0) break;
-                consumed += n;
-                written += @intCast(n);
+        var total_processed: u32 = 0;
+
+        outer: while (consumed < port.input_buffer.count) {
+            const pending = view.validPending(last_avail) orelse break;
+            if (pending == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail);
+                if (total_processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail) break;
+                continue;
             }
-            ring.pushUsed(qc, head, written, get_mem);
-            self.mp_last_avail[qidx] +%= 1;
-            delivered += written;
+            var step: u16 = 0;
+            while (step < pending and consumed < port.input_buffer.count and
+                total_processed < qc.num) : ({
+                step += 1;
+                total_processed += 1;
+            }) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                var written: u32 = 0;
+                for (descs[0..count]) |desc| {
+                    if (!desc.isWrite()) continue;
+                    const buf = memory.get(desc.addr, desc.len) orelse continue;
+                    const n = port.input_buffer.copyAt(consumed, buf);
+                    if (n == 0) break;
+                    consumed += n;
+                    written += @intCast(n);
+                }
+                view.pushUsed(head, written);
+                last_avail +%= 1;
+                delivered += written;
+            }
+            if (consumed >= port.input_buffer.count) break;
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (total_processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
+        self.mp_last_avail[qidx] = last_avail;
         if (consumed > 0) port.input_buffer.consume(consumed);
-        if (delivered > 0) self.transport.signalUsedBuffer();
+        view.setAvailEvent(last_avail);
+        if (delivered > 0 and view.commitUsed()) {
+            self.transport.signalUsedBuffer();
+        } else if (delivered == 0) {
+            _ = view.commitUsed();
+        }
     }
 
     fn processReceiveQueue(self: *Console) void {
+        if (!self.input_buffer.hasPending()) return;
         const qc = self.transport.queues[@intFromEnum(QueueIdx.receive)];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        if (qc.num > QUEUE_SIZE) return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
         self.input_mutex.lockUncancelable(global.io());
         defer self.input_mutex.unlock(global.io());
         if (self.input_buffer.count == 0) return;
 
-        const avail_ring = get_mem.get(qc.driver_addr, 6) orelse return;
-        const avail_idx = std.mem.readInt(u16, avail_ring[2..4], .little);
-        const pending = pendingEntries(qc, self.receive_last_avail, avail_idx) orelse return;
-
+        var descs: [QUEUE_SIZE]ring.Desc = undefined;
         var last_avail_idx = self.receive_last_avail;
         var consumed: usize = 0;
         var delivered: u32 = 0;
-        var processed: u16 = 0;
+        var total_processed: u32 = 0;
 
-        while (processed < pending and consumed < self.input_buffer.count) : (processed += 1) {
-            const ring_idx = last_avail_idx % qc.num;
-            const ring_entry = get_mem.get(
-                qc.driver_addr + 4 + @as(u64, ring_idx) * 2,
-                2,
-            ) orelse break;
-            const desc_idx = std.mem.readInt(u16, ring_entry[0..2], .little);
-            if (desc_idx >= qc.num) break;
+        outer: while (consumed < self.input_buffer.count) {
+            const pending = view.validPending(last_avail_idx) orelse break;
+            if (pending == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail_idx);
+                if (total_processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail_idx) break;
+                continue;
+            }
+            var step: u16 = 0;
+            while (step < pending and consumed < self.input_buffer.count and
+                total_processed < qc.num) : ({
+                step += 1;
+                total_processed += 1;
+            }) {
+                const desc_idx = view.availHead(last_avail_idx) orelse break :outer;
+                const count = view.collectChain(desc_idx, &descs);
 
-            // Fill this (device-writable) descriptor chain with input.
-            var written: u32 = 0;
-            var idx = desc_idx;
-            var iterations: u16 = 0;
-            while (iterations < qc.num and consumed < self.input_buffer.count) : (iterations += 1) {
-                if (idx >= qc.num) break;
-                const desc_mem = get_mem.get(
-                    qc.desc_addr + @as(u64, idx) * 16,
-                    16,
-                ) orelse break;
-                const buf_addr = std.mem.readInt(u64, desc_mem[0..8], .little);
-                const buf_len = std.mem.readInt(u32, desc_mem[8..12], .little);
-                const flags = std.mem.readInt(u16, desc_mem[12..14], .little);
-                const next = std.mem.readInt(u16, desc_mem[14..16], .little);
-
-                // Only fill device-writable descriptors (VIRTQ_DESC_F_WRITE).
-                if ((flags & 2) != 0) {
-                    if (get_mem.get(buf_addr, buf_len)) |buf| {
+                // Fill this (device-writable) descriptor chain with input.
+                var written: u32 = 0;
+                for (descs[0..count]) |desc| {
+                    if (consumed >= self.input_buffer.count) break;
+                    if (!desc.isWrite()) continue;
+                    if (memory.get(desc.addr, desc.len)) |buf| {
                         const n = self.input_buffer.copyAt(consumed, buf);
                         consumed += n;
                         written += @intCast(n);
                     }
                 }
 
-                if ((flags & 1) == 0) break; // No VIRTQ_DESC_F_NEXT
-                idx = next;
+                // Report the buffer used, even if written == 0, to keep the
+                // ring consistent with the driver's expectations.
+                view.pushUsed(desc_idx, written);
+                delivered += written;
+                last_avail_idx +%= 1;
             }
-
-            // Report the buffer used, even if written == 0, to keep the
-            // ring consistent with the driver's expectations.
-            const used_ring = get_mem.get(qc.device_addr, 6) orelse break;
-            var used_idx = std.mem.readInt(u16, used_ring[2..4], .little);
-            const used_ring_idx = used_idx % qc.num;
-            const used_entry = get_mem.get(
-                qc.device_addr + 4 + @as(u64, used_ring_idx) * 8,
-                8,
-            ) orelse break;
-            std.mem.writeInt(u32, used_entry[0..4], desc_idx, .little);
-            std.mem.writeInt(u32, used_entry[4..8], written, .little);
-            used_idx +%= 1;
-            std.mem.writeInt(u16, @ptrCast(used_ring[2..4]), used_idx, .little);
-
-            delivered += written;
-            last_avail_idx +%= 1;
+            if (consumed >= self.input_buffer.count) break;
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail_idx);
+            if (total_processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail_idx) break;
         }
 
         self.receive_last_avail = last_avail_idx;
@@ -700,8 +839,11 @@ pub const Console = struct {
         if (consumed > 0) {
             self.input_buffer.consume(consumed);
         }
-        if (delivered > 0) {
+        view.setAvailEvent(last_avail_idx);
+        if (delivered > 0 and view.commitUsed()) {
             self.transport.signalUsedBuffer();
+        } else if (delivered == 0) {
+            _ = view.commitUsed();
         }
     }
 
@@ -758,93 +900,55 @@ pub const Console = struct {
     }
 
     fn processTransmitQueue(self: *Console) void {
+        self.flushTx();
         // Get queue config from transport
         const qc = self.transport.queues[@intFromEnum(QueueIdx.transmit)];
-        if (!qc.ready or qc.num == 0) {
-            return;
-        }
+        if (qc.num > QUEUE_SIZE) return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const get_mem = self.guest_memory orelse return;
-
-        // Read available ring from guest memory
-        const avail_ring = get_mem.get(qc.driver_addr, 6) orelse {
-            log.warn("TX: can't read avail ring at 0x{x}", .{qc.driver_addr});
-            return;
-        };
-        const avail_idx = std.mem.readInt(u16, avail_ring[2..4], .little);
-        const pending = pendingEntries(qc, self.transmit_last_avail, avail_idx) orelse return;
-
-        // Process all available descriptors
+        var descs: [QUEUE_SIZE]ring.Desc = undefined;
+        var coalescer = TxCoalescer{ .sink = self.output };
         var last_avail_idx = self.transmit_last_avail;
-        var processed: u32 = 0;
-        while (processed < pending) : (processed += 1) {
-            const ring_idx = last_avail_idx % qc.num;
-            const ring_entry = get_mem.get(
-                qc.driver_addr + 4 + @as(u64, ring_idx) * 2,
-                2,
-            ) orelse break;
-            const desc_idx = std.mem.readInt(u16, ring_entry[0..2], .little);
-            if (desc_idx >= qc.num) break;
+        var total_processed: u32 = 0;
 
-            // Process this descriptor chain
-            const total_len = self.processDescriptorChainGuest(qc, desc_idx, get_mem);
-
-            // Add to used ring
-            const used_ring = get_mem.get(qc.device_addr, 6) orelse break;
-            var used_idx = std.mem.readInt(u16, used_ring[2..4], .little);
-            const used_ring_idx = used_idx % qc.num;
-            const used_entry = get_mem.get(
-                qc.device_addr + 4 + @as(u64, used_ring_idx) * 8,
-                8,
-            ) orelse break;
-            std.mem.writeInt(u32, used_entry[0..4], desc_idx, .little);
-            std.mem.writeInt(u32, used_entry[4..8], total_len, .little);
-            used_idx +%= 1;
-            std.mem.writeInt(u16, @ptrCast(used_ring[2..4]), used_idx, .little);
-
-            last_avail_idx +%= 1;
+        outer: while (true) {
+            const pending = view.validPending(last_avail_idx) orelse break;
+            if (pending == 0) {
+                if (!view.event_idx) break;
+                view.setAvailEvent(last_avail_idx);
+                if (total_processed >= qc.num) break;
+                if (view.refreshAvailIdx() == last_avail_idx) break;
+                continue;
+            }
+            var step: u16 = 0;
+            while (step < pending and total_processed < qc.num) : ({
+                step += 1;
+                total_processed += 1;
+            }) {
+                const desc_idx = view.availHead(last_avail_idx) orelse break :outer;
+                const count = view.collectChain(desc_idx, &descs);
+                var total_len: u32 = 0;
+                for (descs[0..count]) |desc| {
+                    if (memory.get(desc.addr, desc.len)) |data| {
+                        coalescer.write(data);
+                        total_len += desc.len;
+                    }
+                }
+                view.pushUsed(desc_idx, total_len);
+                last_avail_idx +%= 1;
+            }
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail_idx);
+            if (total_processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail_idx) break;
         }
 
+        coalescer.flush();
         self.transmit_last_avail = last_avail_idx;
-        if (processed > 0) {
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
-    }
-
-    fn processDescriptorChainGuest(
-        self: *Console,
-        qc: mmio.QueueConfig,
-        head: u16,
-        get_mem: GuestMemory,
-    ) u32 {
-        var idx = head;
-        var total_len: u32 = 0;
-        var iterations: u16 = 0;
-
-        // Walk the descriptor chain
-        while (iterations < qc.num) : (iterations += 1) {
-            if (idx >= qc.num) break;
-            // Read descriptor from guest memory (16 bytes each)
-            const desc_mem = get_mem.get(qc.desc_addr + @as(u64, idx) * 16, 16) orelse break;
-            const buf_addr = std.mem.readInt(u64, desc_mem[0..8], .little);
-            const buf_len = std.mem.readInt(u32, desc_mem[8..12], .little);
-            const flags = std.mem.readInt(u16, desc_mem[12..14], .little);
-            const next = std.mem.readInt(u16, desc_mem[14..16], .little);
-
-            // Read data buffer from guest memory
-            if (get_mem.get(buf_addr, buf_len)) |data| {
-                if (self.output) |output| {
-                    output.call(data);
-                }
-                total_len += buf_len;
-            }
-
-            // Check for next descriptor (NEXT flag is bit 0)
-            if ((flags & 1) == 0) break;
-            idx = next;
-        }
-
-        return total_len;
     }
 
     /// Get MMIO base address requirement.
@@ -1123,4 +1227,196 @@ test "Console multiport: handshake announces and names ports" {
     pushTestAvail(P1_TX, 0);
     console.pollTransmit();
     try std.testing.expectEqualStrings("pong", test_port_out.items);
+}
+
+test "Console buffers emerg_wr and coalesces TX descriptors into one callback" {
+    const Capture = struct {
+        callbacks: usize = 0,
+        len: usize = 0,
+        buf: [512]u8 = undefined,
+
+        fn onOut(bytes: []const u8, userdata: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            self.callbacks += 1;
+            @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+        }
+    };
+
+    const console = try Console.init(std.testing.allocator, &.{});
+    defer console.deinit();
+    var cap = Capture{};
+    console.setOutputCallback(Output.initRaw(Capture.onOut, &cap));
+
+    // EMERG_WRITE buffers until '\n' or flushTx().
+    const emerg_off = @intFromEnum(mmio.Reg.config) + @offsetOf(Config, "emerg_wr");
+    for ("boot\n") |ch| console.write(emerg_off, ch);
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    try std.testing.expectEqualStrings("boot\n", cap.buf[0..cap.len]);
+    for ("prompt>") |ch| console.write(emerg_off, ch);
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    console.flushTx();
+    try std.testing.expectEqual(@as(usize, 2), cap.callbacks);
+    try std.testing.expectEqualStrings("boot\nprompt>", cap.buf[0..cap.len]);
+
+    // Four separate TX descriptors in one kick coalesce into 1 callback.
+    cap.callbacks = 0;
+    cap.len = 0;
+    @memset(&TestMem.mem, 0);
+    console.setGuestMemory(TestMem.get);
+    setupTestQueue(console, @intFromEnum(QueueIdx.transmit), 0x1000);
+    const chunks = [_][]const u8{ "one ", "two ", "three ", "four" };
+    for (chunks, 0..) |chunk, i| {
+        const addr: u64 = 0x4000 + @as(u64, i) * 64;
+        @memcpy(TestMem.get(addr, chunk.len).?, chunk);
+        writeTestDesc(0x1000, @intCast(i), addr, @intCast(chunk.len), 0);
+        pushTestAvail(0x1000, @intCast(i));
+    }
+    console.pollTransmit();
+    try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
+    try std.testing.expectEqualStrings("one two three four", cap.buf[0..cap.len]);
+}
+
+test "Console flushes buffered emerg_wr before draining virtio TX queue" {
+    const Capture = struct {
+        len: usize = 0,
+        buf: [128]u8 = undefined,
+
+        fn onOut(bytes: []const u8, userdata: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            @memcpy(self.buf[self.len..][0..bytes.len], bytes);
+            self.len += bytes.len;
+        }
+    };
+
+    const console = try Console.init(std.testing.allocator, &.{});
+    defer console.deinit();
+    var cap = Capture{};
+    console.setOutputCallback(Output.initRaw(Capture.onOut, &cap));
+    @memset(&TestMem.mem, 0);
+    console.setGuestMemory(TestMem.get);
+    setupTestQueue(console, @intFromEnum(QueueIdx.transmit), 0x1000);
+
+    // Partial prompt written via emerg_wr without '\n'.
+    const emerg_off = @intFromEnum(mmio.Reg.config) + @offsetOf(Config, "emerg_wr");
+    for ("early> ") |ch| console.write(emerg_off, ch);
+    try std.testing.expectEqual(@as(usize, 0), cap.len);
+
+    // Virtio TX queue drain must flush emerg_wr first so order is preserved.
+    @memcpy(TestMem.get(0x4000, 6).?, "ready\n");
+    writeTestDesc(0x1000, 0, 0x4000, 6, 0);
+    pushTestAvail(0x1000, 0);
+    console.pollTransmit();
+
+    try std.testing.expectEqualStrings("early> ready\n", cap.buf[0..cap.len]);
+}
+
+test "Console EVENT_IDX RX queues re-check avail.idx after setAvailEvent on concurrent post" {
+    const RaceMem = struct {
+        mem: [64 * 1024]u8 = @splat(0),
+        trigger_addr: u64 = 0,
+        ring_base: u64 = 0,
+        next_buf_addr: u64 = 0,
+        next_buf_len: u32 = 0,
+        posted_concurrent: bool = false,
+        guest_kicked: bool = false,
+
+        fn get(self: *@This(), addr: u64, len: usize) ?[]u8 {
+            if (addr + len > self.mem.len) return null;
+            if (addr == self.trigger_addr and !self.posted_concurrent) {
+                self.posted_concurrent = true;
+                const desc_off: usize = @intCast(self.ring_base + 16);
+                std.mem.writeInt(u64, self.mem[desc_off..][0..8], self.next_buf_addr, .little);
+                std.mem.writeInt(u32, self.mem[desc_off + 8 ..][0..4], self.next_buf_len, .little);
+                std.mem.writeInt(u16, self.mem[desc_off + 12 ..][0..2], ring.Desc.F_WRITE, .little);
+                const avail_off: usize = @intCast(self.ring_base + 0x400);
+                std.mem.writeInt(u16, self.mem[avail_off + 6 ..][0..2], 1, .little); // ring[1] = 1
+                std.mem.writeInt(u16, self.mem[avail_off + 2 ..][0..2], 2, .little); // idx: 1 -> 2
+                // avail_event at used_ring + 4 + num(8) * 8 = ring_base + 0x844.
+                const ae_off: usize = @intCast(self.ring_base + 0x844);
+                const avail_event = std.mem.readInt(u16, self.mem[ae_off..][0..2], .little);
+                self.guest_kicked = ring.needEvent(avail_event, 2, 1);
+            }
+            return self.mem[@intCast(addr)..][0..len];
+        }
+
+        fn initFirstDesc(self: *@This(), base: u64, buf_addr: u64, buf_len: u32) void {
+            const desc_off: usize = @intCast(base);
+            std.mem.writeInt(u64, self.mem[desc_off..][0..8], buf_addr, .little);
+            std.mem.writeInt(u32, self.mem[desc_off + 8 ..][0..4], buf_len, .little);
+            std.mem.writeInt(u16, self.mem[desc_off + 12 ..][0..2], ring.Desc.F_WRITE, .little);
+            const avail_off: usize = @intCast(base + 0x400);
+            std.mem.writeInt(u16, self.mem[avail_off + 4 ..][0..2], 0, .little);
+            std.mem.writeInt(u16, self.mem[avail_off + 2 ..][0..2], 1, .little);
+        }
+
+        fn usedIdx(self: *const @This(), base: u64) u16 {
+            return std.mem.readInt(u16, self.mem[@intCast(base + 0x802)..][0..2], .little);
+        }
+    };
+
+    const console = try Console.init(std.testing.allocator, &.{"port.0"});
+    defer console.deinit();
+
+    // Negotiate EVENT_IDX.
+    console.write(@intFromEnum(mmio.Reg.driver_features_sel), 0);
+    console.write(@intFromEnum(mmio.Reg.driver_features), @truncate(ring.Features.EVENT_IDX));
+
+    var race = RaceMem{};
+    console.setGuestMemory(GuestMemory.bind(RaceMem, &race, RaceMem.get));
+
+    // 1. Primary receiveq (queue 0): 8 bytes queued across two 4-byte buffers.
+    const RX0: u64 = 0x1000;
+    setupTestQueue(console, @intFromEnum(QueueIdx.receive), RX0);
+    race.initFirstDesc(RX0, 0x4000, 4);
+    race.trigger_addr = 0x4000;
+    race.ring_base = RX0;
+    race.next_buf_addr = 0x4010;
+    race.next_buf_len = 4;
+    try console.queueInput("abcdefgh");
+    console.pollReceive();
+    try std.testing.expect(race.posted_concurrent);
+    try std.testing.expect(!race.guest_kicked);
+    try std.testing.expectEqual(@as(usize, 0), console.input_buffer.count);
+    try std.testing.expectEqual(@as(u16, 2), race.usedIdx(RX0));
+    try std.testing.expectEqualStrings("abcd", race.mem[0x4000..0x4004]);
+    try std.testing.expectEqualStrings("efgh", race.mem[0x4010..0x4014]);
+
+    // 2. Control RX (queue 2): 2 control messages across two 64-byte buffers.
+    const CTRL_RX: u64 = 0x2000;
+    setupTestQueue(console, @intFromEnum(QueueIdx.control_receive), CTRL_RX);
+    race.posted_concurrent = false;
+    race.guest_kicked = false;
+    race.initFirstDesc(CTRL_RX, 0x5000, 64);
+    race.trigger_addr = 0x5000;
+    race.ring_base = CTRL_RX;
+    race.next_buf_addr = 0x5040;
+    race.next_buf_len = 64;
+    console.queueCtrl(0, .device_add, 0, &.{});
+    console.queueCtrl(1, .device_add, 0, &.{});
+    console.pollReceive();
+    try std.testing.expect(race.posted_concurrent);
+    try std.testing.expect(!race.guest_kicked);
+    try std.testing.expectEqual(@as(usize, 0), console.ctrl_pending.items.len);
+    try std.testing.expectEqual(@as(u16, 2), race.usedIdx(CTRL_RX));
+
+    // 3. Multiport RX (queue 4): 8 bytes queued across two 4-byte buffers.
+    const PORT_RX: u64 = 0x3000;
+    setupTestQueue(console, 4, PORT_RX);
+    console.ports[0].guest_open = true;
+    race.posted_concurrent = false;
+    race.guest_kicked = false;
+    race.initFirstDesc(PORT_RX, 0x6000, 4);
+    race.trigger_addr = 0x6000;
+    race.ring_base = PORT_RX;
+    race.next_buf_addr = 0x6010;
+    race.next_buf_len = 4;
+    try console.queuePortInput(1, "12345678");
+    console.pollReceive();
+    try std.testing.expect(race.posted_concurrent);
+    try std.testing.expect(!race.guest_kicked);
+    try std.testing.expectEqual(@as(usize, 0), console.ports[0].input_buffer.count);
+    try std.testing.expectEqual(@as(u16, 2), race.usedIdx(PORT_RX));
+    try std.testing.expectEqualStrings("1234", race.mem[0x6000..0x6004]);
+    try std.testing.expectEqualStrings("5678", race.mem[0x6010..0x6014]);
 }

@@ -27,6 +27,16 @@ extern "c" fn madvise(addr: *anyopaque, len: usize, advice: c_int) c_int;
 /// Balloon page shift: pages are always 4 KiB regardless of host page size.
 pub const PFN_SHIFT: u6 = 12;
 pub const BALLOON_PAGE_SIZE: usize = 1 << PFN_SHIFT;
+const PFN_BATCH_MAX: usize = 256;
+
+const AdviseFn = *const fn (ptr: [*]u8, len: usize, ctx: ?*anyopaque) void;
+
+fn osMadviseFree(ptr: [*]u8, len: usize, _: ?*anyopaque) void {
+    const page_size = std.heap.pageSize();
+    if ((@intFromPtr(ptr) & (page_size - 1)) != 0) return;
+    if ((len & (page_size - 1)) != 0 or len == 0) return;
+    _ = madvise(@ptrCast(ptr), len, MADV_FREE);
+}
 
 pub const Balloon = struct {
     alloc: Allocator,
@@ -35,6 +45,17 @@ pub const Balloon = struct {
     /// Per-queue avail cursor: [inflateq, deflateq].
     last_avail: [2]u16,
     config: Config,
+
+    /// Host page size (16 KiB on Apple Silicon, 4 KiB on x86_64/4K Linux).
+    host_page_size: usize,
+    /// When `host_page_size > BALLOON_PAGE_SIZE`, tracks which 4 KiB guest
+    /// sub-pages within each host page are inflated (1 bit per 4 KiB sub-page).
+    /// A host page is passed to `madvise(MADV_FREE)` ONLY once all bits are set.
+    host_page_occupancy: std.AutoHashMap(u32, u16),
+
+    /// Pluggable advise hook (defaults to OS `madvise(MADV_FREE)`).
+    advise_fn: AdviseFn = osMadviseFree,
+    advise_ctx: ?*anyopaque = null,
 
     /// Guest memory accessor.
     guest_memory: ?GuestMemory,
@@ -51,9 +72,17 @@ pub const Balloon = struct {
     pub const Error = Allocator.Error;
 
     pub fn init(alloc: Allocator) Error!*Balloon {
-        // VIRTIO_F_VERSION_1 (bit 32) only; no MUST_TELL_HOST / DEFLATE_ON_OOM
-        // / STATS_VQ, so exactly two queues.
+        return initWithHostPageSize(alloc, std.heap.pageSize());
+    }
+
+    pub fn initWithHostPageSize(alloc: Allocator, host_page_size: usize) Error!*Balloon {
+        assert(host_page_size >= BALLOON_PAGE_SIZE);
+        assert(std.math.isPowerOfTwo(host_page_size));
+        assert(host_page_size / BALLOON_PAGE_SIZE <= 16);
+
+        // VIRTIO_F_VERSION_1 (bit 32) + RING_COMMON (EVENT_IDX | INDIRECT_DESC).
         const virtio_version_1: u64 = 1 << 32;
+        const features = virtio_version_1 | ring.Features.RING_COMMON;
         const balloon = try alloc.create(Balloon);
         errdefer alloc.destroy(balloon);
         balloon.* = .{
@@ -62,10 +91,12 @@ pub const Balloon = struct {
             .transport_queues = undefined,
             .last_avail = .{ 0, 0 },
             .config = .{},
+            .host_page_size = host_page_size,
+            .host_page_occupancy = std.AutoHashMap(u32, u16).init(alloc),
             .guest_memory = null,
         };
 
-        balloon.transport.initEmbedded(5, virtio_version_1, &balloon.transport_queues);
+        balloon.transport.initEmbedded(5, features, &balloon.transport_queues);
         balloon.transport.setNotifyCallback(mmio.bindNotify(Balloon, balloon, handleNotify));
 
         assert(balloon.transport.device_id == 5);
@@ -73,7 +104,17 @@ pub const Balloon = struct {
     }
 
     pub fn deinit(self: *Balloon) void {
+        self.host_page_occupancy.deinit();
         self.alloc.destroy(self);
+    }
+
+    /// Reset device state (clears sub-page occupancy so stale pre-reset inflate
+    /// bits cannot cause `madvise(MADV_FREE)` on live post-reset guest pages).
+    pub fn reset(self: *Balloon) void {
+        self.host_page_occupancy.clearRetainingCapacity();
+        self.last_avail = .{ 0, 0 };
+        self.config.actual = 0;
+        self.transport.reset();
     }
 
     /// Set guest memory accessor.
@@ -109,6 +150,10 @@ pub const Balloon = struct {
             // are ignored.
             return;
         }
+        if (offset == @intFromEnum(mmio.Reg.status) and value == 0) {
+            self.reset();
+            return;
+        }
         self.transport.write(offset, value);
     }
 
@@ -129,55 +174,137 @@ pub const Balloon = struct {
     }
 
     /// Process one balloon queue. `inflate` selects whether posted PFNs are
-    /// handed to the host (madvise MADV_FREE, actual++) or reclaimed by the
-    /// guest (actual--). Purely notify-driven, on the vCPU thread.
+    /// handed to the host (coalesced `madvise(MADV_FREE)`, `actual++`) or
+    /// reclaimed by the guest (`actual--`). Purely notify-driven, on the vCPU thread.
     fn processQueue(self: *Balloon, queue_idx: u8, inflate: bool) void {
         const qc = self.transport.queues[queue_idx];
-        if (!qc.ready or qc.num == 0) return;
-        const get_mem = self.guest_memory orelse return;
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        const avail_idx = ring.availIdxMemory(qc, get_mem) orelse return;
+        var descs: [ring.Chain.MAX_CHAIN]ring.Desc = undefined;
+        var last_avail = self.last_avail[queue_idx];
         var processed: u32 = 0;
 
-        while (self.last_avail[queue_idx] != avail_idx) : (processed += 1) {
-            const head = ring.availEntryMemory(qc, self.last_avail[queue_idx], get_mem) orelse break;
-            const chain = ring.Chain.collectMemory(qc, head, get_mem);
-            for (chain.slice()) |desc| {
-                // PFN arrays are device-readable buffers.
-                if (desc.isWrite()) continue;
-                const buf = get_mem.get(desc.addr, desc.len) orelse continue;
-                self.processPfns(buf, inflate, get_mem);
+        outer: while (true) {
+            while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                for (descs[0..count]) |desc| {
+                    // PFN arrays are device-readable buffers.
+                    if (desc.isWrite()) continue;
+                    const buf = memory.get(desc.addr, desc.len) orelse continue;
+                    self.processPfns(buf, inflate, memory);
+                }
+                // Balloon used entries carry no written length.
+                view.pushUsed(head, 0);
+                last_avail +%= 1;
             }
-            // Balloon used entries carry no written length.
-            ring.pushUsedMemory(qc, head, 0, get_mem);
-            self.last_avail[queue_idx] +%= 1;
+            if (!view.event_idx) break;
+            view.setAvailEvent(last_avail);
+            if (processed >= qc.num) break;
+            if (view.refreshAvailIdx() == last_avail) break;
         }
 
-        if (processed > 0) {
+        self.last_avail[queue_idx] = last_avail;
+        if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
     }
 
-    /// Walk a buffer of little-endian u32 PFNs, applying inflate/deflate.
-    fn processPfns(self: *Balloon, buf: []const u8, inflate: bool, get_mem: GuestMemory) void {
-        const count = buf.len / 4;
+    /// Walk a buffer of little-endian u32 PFNs, tracking sub-page occupancy
+    /// when host pages exceed 4 KiB and coalescing reclaimable host pages into
+    /// minimal contiguous `madvise(MADV_FREE)` calls.
+    fn processPfns(self: *Balloon, buf: []const u8, inflate: bool, memory: GuestMemory) void {
+        const subpages_per_host: u32 = @intCast(self.host_page_size / BALLOON_PAGE_SIZE);
+        const shift: u5 = @intCast(@ctz(subpages_per_host));
+        const subpage_mask: u32 = subpages_per_host - 1;
+        const full_mask: u16 = @intCast((@as(u32, 1) << @intCast(subpages_per_host)) - 1);
+
+        const total_pfns = buf.len / 4;
+        var ready_host_pfns: [PFN_BATCH_MAX]u32 = undefined;
+        var ready_count: usize = 0;
+
         var i: usize = 0;
-        while (i < count) : (i += 1) {
+        while (i < total_pfns) : (i += 1) {
             const pfn = std.mem.readInt(u32, buf[i * 4 ..][0..4], .little);
+            const guest_phys = std.math.mul(u64, pfn, BALLOON_PAGE_SIZE) catch continue;
+            if (memory.get(guest_phys, BALLOON_PAGE_SIZE) == null) continue;
             if (inflate) {
-                const guest_phys = @as(u64, pfn) << PFN_SHIFT;
-                if (get_mem.get(guest_phys, BALLOON_PAGE_SIZE)) |page| {
-                    // Release the physical page back to the OS. Best-effort:
-                    // a failure (e.g. an unaligned host mapping in a test)
-                    // must not disturb the accounting path.
-                    _ = madvise(@ptrCast(page.ptr), BALLOON_PAGE_SIZE, MADV_FREE);
+                if (subpages_per_host == 1) {
+                    self.config.actual +%= 1;
+                    ready_host_pfns[ready_count] = pfn;
+                    ready_count += 1;
+                } else {
+                    const host_pfn = pfn >> shift;
+                    const bit: u16 = @as(u16, 1) << @intCast(pfn & subpage_mask);
+                    const gop = self.host_page_occupancy.getOrPut(host_pfn) catch continue;
+                    self.config.actual +%= 1;
+                    const prev: u16 = if (gop.found_existing) gop.value_ptr.* else 0;
+                    const next: u16 = prev | bit;
+                    gop.value_ptr.* = next;
+                    if (prev != full_mask and next == full_mask) {
+                        ready_host_pfns[ready_count] = host_pfn;
+                        ready_count += 1;
+                    }
                 }
-                self.config.actual +%= 1;
+                if (ready_count == ready_host_pfns.len) {
+                    self.adviseCoalescedHostPages(ready_host_pfns[0..ready_count], memory);
+                    ready_count = 0;
+                }
             } else {
-                // Deflate: the guest reclaims the page; it faults back in
-                // naturally on next access, nothing to un-advise.
+                if (subpages_per_host > 1) {
+                    const host_pfn = pfn >> shift;
+                    const bit: u16 = @as(u16, 1) << @intCast(pfn & subpage_mask);
+                    if (self.host_page_occupancy.getPtr(host_pfn)) |mask_ptr| {
+                        mask_ptr.* &= ~bit;
+                        if (mask_ptr.* == 0) _ = self.host_page_occupancy.remove(host_pfn);
+                    }
+                }
                 if (self.config.actual > 0) self.config.actual -= 1;
             }
+        }
+
+        if (ready_count > 0) {
+            self.adviseCoalescedHostPages(ready_host_pfns[0..ready_count], memory);
+        }
+    }
+
+    fn adviseCoalescedHostPages(
+        self: *const Balloon,
+        host_pfns: []u32,
+        memory: GuestMemory,
+    ) void {
+        if (host_pfns.len == 0) return;
+        if (host_pfns.len > 1) {
+            std.mem.sort(u32, host_pfns, {}, std.sort.asc(u32));
+        }
+
+        const page_bytes: usize = self.host_page_size;
+        var run_ptr: ?[*]u8 = null;
+        var run_len: usize = 0;
+        var last_pfn: u32 = 0;
+        var has_last = false;
+
+        for (host_pfns) |hpfn| {
+            if (has_last and hpfn == last_pfn) continue; // deduplicate
+            last_pfn = hpfn;
+            has_last = true;
+
+            const guest_phys = std.math.mul(u64, hpfn, page_bytes) catch continue;
+            const page = memory.get(guest_phys, page_bytes) orelse continue;
+
+            if (run_ptr) |base| {
+                if (@intFromPtr(base) + run_len == @intFromPtr(page.ptr)) {
+                    run_len += page_bytes;
+                    continue;
+                }
+                self.advise_fn(base, run_len, self.advise_ctx);
+            }
+            run_ptr = page.ptr;
+            run_len = page_bytes;
+        }
+        if (run_ptr) |base| {
+            self.advise_fn(base, run_len, self.advise_ctx);
         }
     }
 
@@ -200,11 +327,14 @@ test "Balloon init and identity" {
     try testing.expectEqual(mmio.MAGIC, balloon.read(@intFromEnum(mmio.Reg.magic)));
     try testing.expectEqual(@as(u32, 5), balloon.read(@intFromEnum(mmio.Reg.device_id)));
 
-    // VIRTIO_F_VERSION_1 (bit 32) advertised, nothing else.
+    // VIRTIO_F_VERSION_1 (bit 32) + RING_COMMON (INDIRECT_DESC | EVENT_IDX).
     balloon.write(@intFromEnum(mmio.Reg.device_features_sel), 1);
     try testing.expectEqual(@as(u32, 1), balloon.read(@intFromEnum(mmio.Reg.device_features)));
     balloon.write(@intFromEnum(mmio.Reg.device_features_sel), 0);
-    try testing.expectEqual(@as(u32, 0), balloon.read(@intFromEnum(mmio.Reg.device_features)));
+    try testing.expectEqual(
+        @as(u32, @truncate(ring.Features.RING_COMMON)),
+        balloon.read(@intFromEnum(mmio.Reg.device_features)),
+    );
 }
 
 test "Balloon config round-trip and setTarget raises config-change" {
@@ -344,4 +474,171 @@ test "Balloon deflate decrements actual" {
     try testing.expectEqual(@as(u32, 1), balloon.config.actual);
     const used_idx = std.mem.readInt(u16, FakeRam.region[0x300..][2..4], .little);
     try testing.expectEqual(@as(u16, 1), used_idx);
+}
+
+test "Balloon 16 KiB host pages advise only when all 4 sub-pages are inflated and coalesce ranges" {
+    const AdviseRecord = struct {
+        ptr: usize,
+        len: usize,
+    };
+    const Recorder = struct {
+        calls: [16]AdviseRecord = undefined,
+        count: usize = 0,
+
+        fn advise(ptr: [*]u8, len: usize, ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.calls[self.count] = .{ .ptr = @intFromPtr(ptr), .len = len };
+            self.count += 1;
+        }
+    };
+
+    const balloon = try Balloon.initWithHostPageSize(testing.allocator, 16 * 1024);
+    defer balloon.deinit();
+
+    var rec = Recorder{};
+    balloon.advise_fn = Recorder.advise;
+    balloon.advise_ctx = &rec;
+
+    // 128 KiB synthetic guest RAM (8 host 16 KiB pages = 32 guest 4 KiB pages).
+    const Ram = struct {
+        var bytes: [128 * 1024]u8 = undefined;
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr + len > bytes.len) return null;
+            return bytes[@intCast(addr)..][0..len];
+        }
+    };
+    const memory = GuestMemory.bindGlobal(Ram.get);
+
+    // Inflating only 3 of 4 sub-pages in host page 1 (PFNs 4, 5, 6) must NOT advise.
+    var pfn_buf: [64]u8 = undefined;
+    for ([_]u32{ 4, 5, 6 }, 0..) |pfn, i| {
+        std.mem.writeInt(u32, pfn_buf[i * 4 ..][0..4], pfn, .little);
+    }
+    balloon.processPfns(pfn_buf[0..12], true, memory);
+    try testing.expectEqual(@as(usize, 0), rec.count);
+    try testing.expectEqual(@as(u32, 3), balloon.config.actual);
+
+    // Completing the 4th sub-page (PFN 7) advises the full 16 KiB host page 1.
+    std.mem.writeInt(u32, pfn_buf[0..4], 7, .little);
+    balloon.processPfns(pfn_buf[0..4], true, memory);
+    try testing.expectEqual(@as(usize, 1), rec.count);
+    try testing.expectEqual(@intFromPtr(&Ram.bytes[16 * 1024]), rec.calls[0].ptr);
+    try testing.expectEqual(@as(usize, 16 * 1024), rec.calls[0].len);
+
+    // Deflate PFN 5 -> removes bit; re-inflating PFN 5 advises host page 1 again.
+    std.mem.writeInt(u32, pfn_buf[0..4], 5, .little);
+    balloon.processPfns(pfn_buf[0..4], false, memory);
+    try testing.expectEqual(@as(u32, 3), balloon.config.actual);
+    balloon.processPfns(pfn_buf[0..4], true, memory);
+    try testing.expectEqual(@as(usize, 2), rec.count);
+
+    // Out-of-order PFNs covering 3 contiguous 16 KiB host pages (host pages 2, 3, 4 = PFNs 8..19)
+    // must coalesce into ONE single 48 KiB advise call!
+    rec.count = 0;
+    const scrambled = [_]u32{ 19, 12, 8, 15, 11, 16, 9, 14, 18, 10, 13, 17 };
+    for (scrambled, 0..) |pfn, i| {
+        std.mem.writeInt(u32, pfn_buf[i * 4 ..][0..4], pfn, .little);
+    }
+    balloon.processPfns(pfn_buf[0 .. scrambled.len * 4], true, memory);
+    try testing.expectEqual(@as(usize, 1), rec.count);
+    try testing.expectEqual(@intFromPtr(&Ram.bytes[32 * 1024]), rec.calls[0].ptr);
+    try testing.expectEqual(@as(usize, 48 * 1024), rec.calls[0].len);
+}
+
+test "Balloon reset clears 16 KiB sub-page occupancy so post-reset single inflate does not advise" {
+    const Recorder = struct {
+        count: usize = 0,
+        fn advise(_: [*]u8, _: usize, ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+        }
+    };
+
+    const balloon = try Balloon.initWithHostPageSize(testing.allocator, 16 * 1024);
+    defer balloon.deinit();
+
+    var rec = Recorder{};
+    balloon.advise_fn = Recorder.advise;
+    balloon.advise_ctx = &rec;
+
+    const Ram = struct {
+        var bytes: [64 * 1024]u8 = undefined;
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr + len > bytes.len) return null;
+            return bytes[@intCast(addr)..][0..len];
+        }
+    };
+    const memory = GuestMemory.bindGlobal(Ram.get);
+
+    // Inflate 3 of 4 sub-pages in host page 1 (PFNs 4, 5, 6).
+    var pfn_buf: [16]u8 = undefined;
+    for ([_]u32{ 4, 5, 6 }, 0..) |pfn, i| {
+        std.mem.writeInt(u32, pfn_buf[i * 4 ..][0..4], pfn, .little);
+    }
+    balloon.processPfns(pfn_buf[0..12], true, memory);
+    try testing.expectEqual(@as(usize, 0), rec.count);
+    try testing.expectEqual(@as(u32, 3), balloon.config.actual);
+
+    // Guest resets device via MMIO status = 0 (reboot / driver reload).
+    balloon.write(@intFromEnum(mmio.Reg.status), 0);
+    try testing.expectEqual(@as(u32, 0), balloon.config.actual);
+    try testing.expectEqual(@as(usize, 0), balloon.host_page_occupancy.count());
+    try testing.expectEqual(@as(u16, 0), balloon.last_avail[0]);
+
+    // Post-reset: inflating PFN 7 alone must NOT trigger madvise on host page 1.
+    std.mem.writeInt(u32, pfn_buf[0..4], 7, .little);
+    balloon.processPfns(pfn_buf[0..4], true, memory);
+    try testing.expectEqual(@as(usize, 0), rec.count);
+    try testing.expectEqual(@as(u32, 1), balloon.config.actual);
+}
+
+test "Balloon ignores out-of-range PFNs without growing host_page_occupancy or actual" {
+    const Recorder = struct {
+        count: usize = 0,
+        fn advise(_: [*]u8, _: usize, ctx: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.count += 1;
+        }
+    };
+
+    const balloon = try Balloon.initWithHostPageSize(testing.allocator, 16 * 1024);
+    defer balloon.deinit();
+
+    var rec = Recorder{};
+    balloon.advise_fn = Recorder.advise;
+    balloon.advise_ctx = &rec;
+
+    // 64 KiB guest RAM: valid 4 KiB PFNs are 0..15.
+    const Ram = struct {
+        var bytes: [64 * 1024]u8 = undefined;
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr + len > bytes.len) return null;
+            return bytes[@intCast(addr)..][0..len];
+        }
+    };
+    const memory = GuestMemory.bindGlobal(Ram.get);
+
+    // Send 1,000 distinct out-of-range PFNs (including maxInt(u32)).
+    var pfn_buf: [1000 * 4]u8 = undefined;
+    for (0..999) |i| {
+        const pfn: u32 = @intCast(1000 + i * 4);
+        std.mem.writeInt(u32, pfn_buf[i * 4 ..][0..4], pfn, .little);
+    }
+    std.mem.writeInt(u32, pfn_buf[999 * 4 ..][0..4], std.math.maxInt(u32), .little);
+
+    balloon.processPfns(&pfn_buf, true, memory);
+    try testing.expectEqual(@as(usize, 0), balloon.host_page_occupancy.count());
+    try testing.expectEqual(@as(u32, 0), balloon.config.actual);
+    try testing.expectEqual(@as(usize, 0), rec.count);
+
+    // Valid PFN still works, and deflating out-of-range PFNs does not decrement actual.
+    var valid_buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &valid_buf, 4, .little);
+    balloon.processPfns(&valid_buf, true, memory);
+    try testing.expectEqual(@as(usize, 1), balloon.host_page_occupancy.count());
+    try testing.expectEqual(@as(u32, 1), balloon.config.actual);
+
+    balloon.processPfns(&pfn_buf, false, memory);
+    try testing.expectEqual(@as(usize, 1), balloon.host_page_occupancy.count());
+    try testing.expectEqual(@as(u32, 1), balloon.config.actual);
 }
