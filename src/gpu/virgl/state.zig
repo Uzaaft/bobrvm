@@ -8,6 +8,7 @@ pub const proto = @import("protocol.zig");
 /// Blend state object (VIRGL_OBJECT_BLEND).
 pub const BlendState = struct {
     handle: u32,
+    gen: u64 = 0,
     independent_blend: bool,
     logicop_enable: bool,
     logicop_func: u8,
@@ -366,6 +367,7 @@ pub const VertexElement = struct {
 /// Vertex elements state object (VIRGL_OBJECT_VERTEX_ELEMENTS).
 pub const VertexElementsState = struct {
     handle: u32,
+    gen: u64 = 0,
     count: u8,
     elements: [16]VertexElement,
 

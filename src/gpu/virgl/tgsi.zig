@@ -51,9 +51,164 @@ pub const Decl = struct {
     semantic_index: u32 = 0,
 };
 
+pub const Op = enum(u8) {
+    end,
+    ret,
+    if_op,
+    uif,
+    else_op,
+    endif,
+    kill,
+    kill_if,
+    mov,
+    add,
+    sub,
+    mul,
+    mad,
+    dp2,
+    dp3,
+    dp4,
+    max,
+    min,
+    rcp,
+    rsq,
+    frc,
+    flr,
+    abs,
+    sqrt,
+    tex,
+    txb,
+    txl,
+    txf,
+    cmp,
+    lrp,
+    slt,
+    sge,
+    seq,
+    sne,
+    pow,
+    ex2,
+    lg2,
+    sin,
+    cos,
+    trunc,
+    round,
+    ssg,
+    ddx,
+    ddy,
+    ceil,
+    xpd,
+    nrm,
+    dst,
+    lit,
+    i2f,
+    u2f,
+    f2i,
+    f2u,
+    ineg,
+    iabs,
+    uadd,
+    umul,
+    umad,
+    ishr,
+    ushr,
+    shl,
+    and_op,
+    or_op,
+    xor_op,
+    not_op,
+    islt,
+    isge,
+    uslt,
+    usge,
+    imax,
+    imin,
+    umax,
+    umin,
+    unsupported,
+};
+
+const op_map = std.StaticStringMap(Op).initComptime(.{
+    .{ "END", .end },
+    .{ "RET", .ret },
+    .{ "IF", .if_op },
+    .{ "UIF", .uif },
+    .{ "ELSE", .else_op },
+    .{ "ENDIF", .endif },
+    .{ "KILL", .kill },
+    .{ "KILL_IF", .kill_if },
+    .{ "MOV", .mov },
+    .{ "ADD", .add },
+    .{ "SUB", .sub },
+    .{ "MUL", .mul },
+    .{ "MAD", .mad },
+    .{ "DP2", .dp2 },
+    .{ "DP3", .dp3 },
+    .{ "DP4", .dp4 },
+    .{ "MAX", .max },
+    .{ "MIN", .min },
+    .{ "RCP", .rcp },
+    .{ "RSQ", .rsq },
+    .{ "FRC", .frc },
+    .{ "FLR", .flr },
+    .{ "ABS", .abs },
+    .{ "SQRT", .sqrt },
+    .{ "TEX", .tex },
+    .{ "TXB", .txb },
+    .{ "TXL", .txl },
+    .{ "TXF", .txf },
+    .{ "CMP", .cmp },
+    .{ "LRP", .lrp },
+    .{ "SLT", .slt },
+    .{ "SGE", .sge },
+    .{ "SEQ", .seq },
+    .{ "SNE", .sne },
+    .{ "POW", .pow },
+    .{ "EX2", .ex2 },
+    .{ "LG2", .lg2 },
+    .{ "SIN", .sin },
+    .{ "COS", .cos },
+    .{ "TRUNC", .trunc },
+    .{ "ROUND", .round },
+    .{ "SSG", .ssg },
+    .{ "DDX", .ddx },
+    .{ "DDY", .ddy },
+    .{ "CEIL", .ceil },
+    .{ "XPD", .xpd },
+    .{ "NRM", .nrm },
+    .{ "DST", .dst },
+    .{ "LIT", .lit },
+    .{ "I2F", .i2f },
+    .{ "U2F", .u2f },
+    .{ "F2I", .f2i },
+    .{ "F2U", .f2u },
+    .{ "INEG", .ineg },
+    .{ "IABS", .iabs },
+    .{ "UADD", .uadd },
+    .{ "UMUL", .umul },
+    .{ "UMAD", .umad },
+    .{ "ISHR", .ishr },
+    .{ "USHR", .ushr },
+    .{ "SHL", .shl },
+    .{ "AND", .and_op },
+    .{ "OR", .or_op },
+    .{ "XOR", .xor_op },
+    .{ "NOT", .not_op },
+    .{ "ISLT", .islt },
+    .{ "ISGE", .isge },
+    .{ "USLT", .uslt },
+    .{ "USGE", .usge },
+    .{ "IMAX", .imax },
+    .{ "IMIN", .imin },
+    .{ "UMAX", .umax },
+    .{ "UMIN", .umin },
+});
+
 pub const Instr = struct {
     op: [16]u8 = [_]u8{0} ** 16,
     op_len: usize = 0,
+    tag: Op = .unsupported,
+    saturate: bool = false,
     dst: ?Operand = null,
     srcs: [4]Operand = undefined,
     nsrc: usize = 0,
@@ -102,6 +257,8 @@ pub const Program = struct {
     ubo_used: u16 = 0,
     /// Semantic of each declared SV[n] system-value register.
     sv_semantic: [MAX_DECLS]Semantic = @splat(.other),
+    /// Index of the OUT[n] register with POSITION semantic (O(1) lookup).
+    pos_out_index: ?u32 = null,
 };
 
 pub const MAX_IMM = 64;
@@ -287,6 +444,7 @@ fn parseDecl(prog: *Program, rest: []const u8) Error!void {
             if (prog.n_out >= MAX_DECLS) return Error.TooManyDecls;
             prog.out_decls[prog.n_out] = decl;
             prog.n_out += 1;
+            if (decl.semantic == .position) prog.pos_out_index = decl.index;
         },
         .system => {
             if (operand.index < MAX_DECLS) prog.sv_semantic[operand.index] = decl.semantic;
@@ -354,6 +512,44 @@ fn trackOperand(prog: *Program, o: Operand) void {
     }
 }
 
+fn supportsSaturate(tag: Op) bool {
+    return switch (tag) {
+        .end,
+        .ret,
+        .if_op,
+        .uif,
+        .else_op,
+        .endif,
+        .kill,
+        .kill_if,
+        .f2i,
+        .f2u,
+        .ineg,
+        .iabs,
+        .uadd,
+        .umul,
+        .umad,
+        .ishr,
+        .ushr,
+        .shl,
+        .and_op,
+        .or_op,
+        .xor_op,
+        .not_op,
+        .islt,
+        .isge,
+        .uslt,
+        .usge,
+        .imax,
+        .imin,
+        .umax,
+        .umin,
+        .unsupported,
+        => false,
+        else => true,
+    };
+}
+
 fn parseInstr(prog: *Program, body: []const u8) Error!void {
     if (prog.n_instr >= MAX_INSTRS) return Error.TooManyInstrs;
 
@@ -365,6 +561,17 @@ fn parseInstr(prog: *Program, body: []const u8) Error!void {
     const n = @min(op.len, instr.op.len);
     @memcpy(instr.op[0..n], op[0..n]);
     instr.op_len = n;
+    if (op_map.get(op)) |tag| {
+        instr.tag = tag;
+    } else if (std.mem.endsWith(u8, op, "_SAT")) {
+        const stripped = op[0 .. op.len - 4];
+        if (op_map.get(stripped)) |tag| {
+            if (supportsSaturate(tag)) {
+                instr.tag = tag;
+                instr.saturate = true;
+            }
+        }
+    }
 
     if (sp < body.len) {
         var operands = std.mem.tokenizeScalar(u8, body[sp..], ',');
@@ -411,6 +618,11 @@ fn app(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, comptime fmt: []const u
     try w.print(alloc, fmt, args);
 }
 
+/// Append a literal slice directly without format-string overhead.
+fn lit(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, s: []const u8) !void {
+    try w.appendSlice(alloc, s);
+}
+
 /// Write the MSL base name (no swizzle/modifiers) for an operand.
 fn appendBase(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program, o: Operand) !void {
     switch (o.file) {
@@ -418,16 +630,10 @@ fn appendBase(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Pro
         .out => {
             if (prog.stage == .fragment) {
                 try app(w, alloc, "out{d}", .{o.index});
+            } else if (prog.pos_out_index != null and prog.pos_out_index.? == o.index) {
+                try lit(w, alloc, "out.position");
             } else {
-                var is_pos = false;
-                for (prog.out_decls[0..prog.n_out]) |d| {
-                    if (d.index == o.index and d.semantic == .position) is_pos = true;
-                }
-                if (is_pos) {
-                    try app(w, alloc, "out.position", .{});
-                } else {
-                    try app(w, alloc, "out.g{d}", .{o.index});
-                }
+                try app(w, alloc, "out.g{d}", .{o.index});
             }
         },
         .temp => try app(w, alloc, "t{d}", .{o.index}),
@@ -440,359 +646,357 @@ fn appendBase(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Pro
         .system => {
             const sem = if (o.index < prog.sv_semantic.len) prog.sv_semantic[o.index] else Semantic.other;
             switch (sem) {
-                .instanceid => try app(w, alloc, "float4(float(vs_iid))", .{}),
-                .vertexid => try app(w, alloc, "float4(float(vs_vid))", .{}),
-                else => try app(w, alloc, "float4(0.0)", .{}),
+                .instanceid => try lit(w, alloc, "float4(float(vs_iid))"),
+                .vertexid => try lit(w, alloc, "float4(float(vs_vid))"),
+                else => try lit(w, alloc, "float4(0.0)"),
             }
         },
-        else => try app(w, alloc, "float4(0.0)", .{}),
+        else => try lit(w, alloc, "float4(0.0)"),
     }
 }
 
 /// Write a source operand as a float4 expression: base.swizzle with
 /// optional abs()/negate applied.
 fn appendSrc(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program, o: Operand) !void {
-    if (o.negate) try app(w, alloc, "(-", .{});
-    if (o.abs_val) try app(w, alloc, "abs(", .{});
+    if (o.negate) try lit(w, alloc, "(-");
+    if (o.abs_val) try lit(w, alloc, "abs(");
     try appendBase(w, alloc, prog, o);
     const s = o.swz4();
-    try app(w, alloc, ".{c}{c}{c}{c}", .{ s[0], s[1], s[2], s[3] });
-    if (o.abs_val) try app(w, alloc, ")", .{});
-    if (o.negate) try app(w, alloc, ")", .{});
+    const dot_swz = [5]u8{ '.', s[0], s[1], s[2], s[3] };
+    try lit(w, alloc, &dot_swz);
+    if (o.abs_val) try lit(w, alloc, ")");
+    if (o.negate) try lit(w, alloc, ")");
 }
 
 /// Write the dst writemask (its swz chars).
 fn appendMask(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, o: Operand) !void {
-    var i: usize = 0;
-    while (i < o.swz_len) : (i += 1) try app(w, alloc, "{c}", .{o.swz[i]});
+    try lit(w, alloc, o.swz[0..o.swz_len]);
 }
 
-fn isSupportedName(op: []const u8) bool {
-    const ops = [_][]const u8{
-        "MOV",   "ADD",  "SUB",  "MUL",  "MAD",  "DP2",  "DP3",  "DP4",
-        "MAX",   "MIN",  "RCP",  "RSQ",  "FRC",  "FLR",  "ABS",  "SQRT",
-        "TEX",   "TXB",  "TXL",  "TXF",  "CMP",  "LRP",  "SLT",  "SGE",
-        "SEQ",   "SNE",  "POW",  "EX2",  "LG2",  "SIN",  "COS",  "TRUNC",
-        "ROUND", "SSG",  "DDX",  "DDY",  "CEIL", "XPD",  "NRM",  "DST",
-        "LIT",   "I2F",  "U2F",  "F2I",  "F2U",  "INEG", "IABS", "UADD",
-        "UMUL",  "UMAD", "ISHR", "USHR", "SHL",  "AND",  "OR",   "XOR",
-        "NOT",   "ISLT", "ISGE", "USLT", "USGE", "IMAX", "IMIN", "UMAX",
-        "UMIN",
+fn requiredSourceCount(tag: Op) u8 {
+    return switch (tag) {
+        .mov, .rcp, .rsq, .frc, .flr, .abs, .sqrt, .ex2, .lg2, .sin, .cos, .trunc, .round, .ssg, .ddx, .ddy, .ceil, .nrm, .lit, .i2f, .u2f, .f2i, .f2u, .ineg, .iabs, .not_op => 1,
+        .mad, .cmp, .lrp, .umad => 3,
+        else => 2,
     };
-    for (ops) |o| if (std.mem.eql(u8, op, o)) return true;
-    return false;
 }
 
-fn requiredSourceCount(op: []const u8) u8 {
-    const unary = [_][]const u8{
-        "MOV", "RCP",   "RSQ",   "FRC",  "FLR",  "ABS", "SQRT", "EX2", "LG2", "SIN",
-        "COS", "TRUNC", "ROUND", "SSG",  "DDX",  "DDY", "CEIL", "NRM", "LIT", "I2F",
-        "U2F", "F2I",   "F2U",   "INEG", "IABS", "NOT",
-    };
-    for (unary) |name| if (std.mem.eql(u8, op, name)) return 1;
-
-    const ternary = [_][]const u8{ "MAD", "CMP", "LRP", "UMAD" };
-    for (ternary) |name| if (std.mem.eql(u8, op, name)) return 3;
-
-    return 2;
-}
-
-/// Emit the float4 right-hand-side expression for a supported opcode.
-/// Metal operator/function for an integer binary TGSI opcode, or null.
-fn intBinOp(op: []const u8) ?[]const u8 {
-    if (std.mem.eql(u8, op, "UADD")) return "+";
-    if (std.mem.eql(u8, op, "UMUL") or std.mem.eql(u8, op, "UMAD")) return "*";
-    if (std.mem.eql(u8, op, "SHL")) return "<<";
-    if (std.mem.eql(u8, op, "ISHR") or std.mem.eql(u8, op, "USHR")) return ">>";
-    if (std.mem.eql(u8, op, "AND")) return "&";
-    if (std.mem.eql(u8, op, "OR")) return "|";
-    if (std.mem.eql(u8, op, "XOR")) return "^";
-    if (std.mem.eql(u8, op, "IMAX") or std.mem.eql(u8, op, "UMAX")) return "max";
-    if (std.mem.eql(u8, op, "IMIN") or std.mem.eql(u8, op, "UMIN")) return "min";
-    return null;
-}
-
-/// Whether an integer binary op operates on signed int4 (vs uint4).
-fn intOpSigned(op: []const u8) bool {
-    return std.mem.eql(u8, op, "ISHR") or std.mem.eql(u8, op, "ISLT") or
-        std.mem.eql(u8, op, "ISGE") or std.mem.eql(u8, op, "IMAX") or
-        std.mem.eql(u8, op, "IMIN");
-}
-
-fn appendRhsNamed(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program, instr: *const Instr, op: []const u8) !void {
+fn appendRhs(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program, instr: *const Instr) !void {
     const s = instr.srcs;
-    // --- integer / bitwise ops (registers reinterpreted via as_type) ---
-    if (std.mem.eql(u8, op, "I2F")) {
-        try app(w, alloc, "float4(as_type<int4>(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "U2F")) {
-        try app(w, alloc, "float4(as_type<uint4>(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "F2I")) {
-        try app(w, alloc, "as_type<float4>(int4(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "F2U")) {
-        try app(w, alloc, "as_type<float4>(uint4(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "INEG")) {
-        try app(w, alloc, "as_type<float4>(-as_type<int4>(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "IABS")) {
-        try app(w, alloc, "as_type<float4>(abs(as_type<int4>(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")))", .{});
-    } else if (std.mem.eql(u8, op, "NOT")) {
-        try app(w, alloc, "as_type<float4>(~as_type<uint4>(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "ISLT") or std.mem.eql(u8, op, "ISGE") or
-        std.mem.eql(u8, op, "USLT") or std.mem.eql(u8, op, "USGE"))
-    {
-        const ty = if (op[0] == 'I') "int4" else "uint4";
-        const cmp: []const u8 = if (std.mem.endsWith(u8, op, "SLT")) "<" else ">=";
-        // true -> 0xFFFFFFFF (int -1), false -> 0, per TGSI integer set-ops.
-        try app(w, alloc, "as_type<float4>(-int4(as_type<{s}>(", .{ty});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ") {s} as_type<{s}>(", .{ cmp, ty });
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ")))", .{});
-    } else if (intBinOp(op)) |mcop| {
-        // dst = as_type<float4>( as_type<T>(s0) OP as_type<T>(s1) ), T per op.
-        const ty = if (intOpSigned(op)) "int4" else "uint4";
-        try app(w, alloc, "as_type<float4>(", .{});
-        if (std.mem.eql(u8, op, "UMAD")) {
-            // s0*s1 + s2 (unsigned).
-            try app(w, alloc, "as_type<uint4>(", .{});
+    switch (instr.tag) {
+        // --- integer / bitwise ops (registers reinterpreted via as_type) ---
+        .i2f => {
+            try lit(w, alloc, "float4(as_type<int4>(");
             try appendSrc(w, alloc, prog, s[0]);
-            try app(w, alloc, ") * as_type<uint4>(", .{});
+            try lit(w, alloc, "))");
+        },
+        .u2f => {
+            try lit(w, alloc, "float4(as_type<uint4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, "))");
+        },
+        .f2i => {
+            try lit(w, alloc, "as_type<float4>(int4(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, "))");
+        },
+        .f2u => {
+            try lit(w, alloc, "as_type<float4>(uint4(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, "))");
+        },
+        .ineg => {
+            try lit(w, alloc, "as_type<float4>(-as_type<int4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, "))");
+        },
+        .iabs => {
+            try lit(w, alloc, "as_type<float4>(abs(as_type<int4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")))");
+        },
+        .not_op => {
+            try lit(w, alloc, "as_type<float4>(~as_type<uint4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, "))");
+        },
+        .islt, .isge, .uslt, .usge => |tag| {
+            const ty = if (tag == .islt or tag == .isge) "int4" else "uint4";
+            const cmp = if (tag == .islt or tag == .uslt) "<" else ">=";
+            // true -> 0xFFFFFFFF (int -1), false -> 0, per TGSI integer set-ops.
+            try app(w, alloc, "as_type<float4>(-int4(as_type<{s}>(", .{ty});
+            try appendSrc(w, alloc, prog, s[0]);
+            try app(w, alloc, ") {s} as_type<{s}>(", .{ cmp, ty });
             try appendSrc(w, alloc, prog, s[1]);
-            try app(w, alloc, ") + as_type<uint4>(", .{});
+            try lit(w, alloc, ")))");
+        },
+        .umad => {
+            try lit(w, alloc, "as_type<float4>(as_type<uint4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ") * as_type<uint4>(");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ") + as_type<uint4>(");
             try appendSrc(w, alloc, prog, s[2]);
-            try app(w, alloc, ")", .{});
-        } else if (!std.mem.eql(u8, mcop, "max") and !std.mem.eql(u8, mcop, "min")) {
-            // binary infix operator (arith/bitwise/shift)
-            try app(w, alloc, "as_type<{s}>(", .{ty});
+            try lit(w, alloc, "))");
+        },
+        .uadd, .umul, .shl, .ishr, .ushr, .and_op, .or_op, .xor_op => |tag| {
+            const ty = if (tag == .ishr) "int4" else "uint4";
+            const mcop = switch (tag) {
+                .uadd => "+",
+                .umul => "*",
+                .shl => "<<",
+                .ishr, .ushr => ">>",
+                .and_op => "&",
+                .or_op => "|",
+                .xor_op => "^",
+                else => unreachable,
+            };
+            try app(w, alloc, "as_type<float4>(as_type<{s}>(", .{ty});
             try appendSrc(w, alloc, prog, s[0]);
             try app(w, alloc, ") {s} as_type<{s}>(", .{ mcop, ty });
             try appendSrc(w, alloc, prog, s[1]);
-            try app(w, alloc, ")", .{});
-        } else {
-            // function-style (max/min)
-            try app(w, alloc, "{s}(as_type<{s}>(", .{ mcop, ty });
+            try lit(w, alloc, "))");
+        },
+        .imax, .imin, .umax, .umin => |tag| {
+            const ty = if (tag == .imax or tag == .imin) "int4" else "uint4";
+            const mcop = if (tag == .imax or tag == .umax) "max" else "min";
+            try app(w, alloc, "as_type<float4>({s}(as_type<{s}>(", .{ mcop, ty });
             try appendSrc(w, alloc, prog, s[0]);
             try app(w, alloc, "), as_type<{s}>(", .{ty});
             try appendSrc(w, alloc, prog, s[1]);
-            try app(w, alloc, "))", .{});
-        }
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "CEIL")) {
-        try app(w, alloc, "ceil(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "XPD")) {
-        // 3-component cross product; w = 1 (TGSI convention).
-        try app(w, alloc, "float4(cross((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xyz, (", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ").xyz), 1.0)", .{});
-    } else if (std.mem.eql(u8, op, "NRM")) {
-        // Normalize the xyz of src0; w = 1.
-        try app(w, alloc, "float4(normalize((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xyz), 1.0)", .{});
-    } else if (std.mem.eql(u8, op, "DST")) {
-        // Distance vector: dst = (1, src0.y*src1.y, src0.z, src1.w).
-        try app(w, alloc, "float4(1.0, (", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").y * (", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ").y, (", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").z, (", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ").w)", .{});
-    } else if (std.mem.eql(u8, op, "LIT")) {
-        // Fixed-function lighting coefficients.
-        // dst = (1, max(src.x,0), (src.x>0 ? pow(max(src.y,0), clamp(src.w)) : 0), 1)
-        try app(w, alloc, "float4(1.0, max((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x, 0.0), ((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x > 0.0 ? pow(max((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").y, 0.0), clamp((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").w, -128.0, 128.0)) : 0.0), 1.0)", .{});
-    } else if (std.mem.eql(u8, op, "CMP")) {
-        // dst = (src0 < 0) ? src1 : src2, per component.
-        try app(w, alloc, "select(", .{});
-        try appendSrc(w, alloc, prog, s[2]);
-        try app(w, alloc, ", ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ", (", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ") < 0.0f)", .{});
-    } else if (std.mem.eql(u8, op, "LRP")) {
-        // dst = src0*src1 + (1-src0)*src2 = mix(src2, src1, src0).
-        try app(w, alloc, "mix(", .{});
-        try appendSrc(w, alloc, prog, s[2]);
-        try app(w, alloc, ", ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ", ", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "SLT") or std.mem.eql(u8, op, "SGE") or
-        std.mem.eql(u8, op, "SEQ") or std.mem.eql(u8, op, "SNE"))
-    {
-        const cmp: []const u8 = if (std.mem.eql(u8, op, "SLT")) "<" else if (std.mem.eql(u8, op, "SGE")) ">=" else if (std.mem.eql(u8, op, "SEQ")) "==" else "!=";
-        try app(w, alloc, "float4((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ") {s} (", .{cmp});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "POW")) {
-        try app(w, alloc, "float4(pow((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x, (", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ").x))", .{});
-    } else if (std.mem.eql(u8, op, "EX2")) {
-        try app(w, alloc, "float4(exp2((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x))", .{});
-    } else if (std.mem.eql(u8, op, "LG2")) {
-        try app(w, alloc, "float4(log2((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x))", .{});
-    } else if (std.mem.eql(u8, op, "SIN")) {
-        try app(w, alloc, "float4(sin((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x))", .{});
-    } else if (std.mem.eql(u8, op, "COS")) {
-        try app(w, alloc, "float4(cos((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x))", .{});
-    } else if (std.mem.eql(u8, op, "TRUNC")) {
-        try app(w, alloc, "trunc(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "ROUND")) {
-        try app(w, alloc, "rint(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "SSG")) {
-        try app(w, alloc, "sign(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "DDX")) {
-        try app(w, alloc, "dfdx(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "DDY")) {
-        try app(w, alloc, "dfdy(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "TEX")) {
-        // dst = tex0.sample(smp0, coord.xy)   (2D targets only for now;
-        // the sampler operand selects the unit — single unit so far.)
-        try app(w, alloc, "tex0.sample(smp0, (", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xy)", .{});
-    } else if (std.mem.eql(u8, op, "TXB")) {
-        // LOD bias in coord.w.
-        try app(w, alloc, "tex0.sample(smp0, (", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xy, bias((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").w))", .{});
-    } else if (std.mem.eql(u8, op, "TXL")) {
-        // Explicit LOD in coord.w.
-        try app(w, alloc, "tex0.sample(smp0, (", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xy, level((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").w))", .{});
-    } else if (std.mem.eql(u8, op, "TXF")) {
-        // texelFetch: integer texel coords in .xy, LOD in .w; no filtering.
-        try app(w, alloc, "tex0.read(uint2(as_type<int4>(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xy), uint(as_type<int4>(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").w))", .{});
-    } else if (std.mem.eql(u8, op, "MOV")) {
-        try appendSrc(w, alloc, prog, s[0]);
-    } else if (std.mem.eql(u8, op, "ADD")) {
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, " + ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-    } else if (std.mem.eql(u8, op, "SUB")) {
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, " - ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-    } else if (std.mem.eql(u8, op, "MUL")) {
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, " * ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-    } else if (std.mem.eql(u8, op, "MAD")) {
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, " * ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, " + ", .{});
-        try appendSrc(w, alloc, prog, s[2]);
-    } else if (std.mem.eql(u8, op, "MAX") or std.mem.eql(u8, op, "MIN")) {
-        try app(w, alloc, "{s}(", .{if (op[1] == 'A') "max" else "min"});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ", ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "DP4")) {
-        try app(w, alloc, "float4(dot(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ", ", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, "))", .{});
-    } else if (std.mem.eql(u8, op, "DP3")) {
-        try app(w, alloc, "float4(dot((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xyz, (", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ").xyz))", .{});
-    } else if (std.mem.eql(u8, op, "DP2")) {
-        try app(w, alloc, "float4(dot((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").xy, (", .{});
-        try appendSrc(w, alloc, prog, s[1]);
-        try app(w, alloc, ").xy))", .{});
-    } else if (std.mem.eql(u8, op, "RCP")) {
-        try app(w, alloc, "float4(1.0/(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x)", .{});
-    } else if (std.mem.eql(u8, op, "RSQ")) {
-        try app(w, alloc, "float4(rsqrt((", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ").x))", .{});
-    } else if (std.mem.eql(u8, op, "SQRT")) {
-        try app(w, alloc, "sqrt(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "FRC")) {
-        try app(w, alloc, "fract(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "FLR")) {
-        try app(w, alloc, "floor(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
-    } else if (std.mem.eql(u8, op, "ABS")) {
-        try app(w, alloc, "abs(", .{});
-        try appendSrc(w, alloc, prog, s[0]);
-        try app(w, alloc, ")", .{});
+            try lit(w, alloc, ")))");
+        },
+        .ceil => {
+            try lit(w, alloc, "ceil(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .xpd => {
+            try lit(w, alloc, "float4(cross((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xyz, (");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ").xyz), 1.0)");
+        },
+        .nrm => {
+            try lit(w, alloc, "float4(normalize((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xyz), 1.0)");
+        },
+        .dst => {
+            try lit(w, alloc, "float4(1.0, (");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").y * (");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ").y, (");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").z, (");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ").w)");
+        },
+        .lit => {
+            try lit(w, alloc, "float4(1.0, max((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x, 0.0), ((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x > 0.0 ? pow(max((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").y, 0.0), clamp((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").w, -128.0, 128.0)) : 0.0), 1.0)");
+        },
+        .cmp => {
+            try lit(w, alloc, "select(");
+            try appendSrc(w, alloc, prog, s[2]);
+            try lit(w, alloc, ", ");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ", (");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ") < 0.0f)");
+        },
+        .lrp => {
+            try lit(w, alloc, "mix(");
+            try appendSrc(w, alloc, prog, s[2]);
+            try lit(w, alloc, ", ");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ", ");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .slt, .sge, .seq, .sne => |tag| {
+            const cmp = switch (tag) {
+                .slt => "<",
+                .sge => ">=",
+                .seq => "==",
+                .sne => "!=",
+                else => unreachable,
+            };
+            try lit(w, alloc, "float4((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try app(w, alloc, ") {s} (", .{cmp});
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, "))");
+        },
+        .pow => {
+            try lit(w, alloc, "float4(pow((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x, (");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ").x))");
+        },
+        .ex2 => {
+            try lit(w, alloc, "float4(exp2((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x))");
+        },
+        .lg2 => {
+            try lit(w, alloc, "float4(log2((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x))");
+        },
+        .sin => {
+            try lit(w, alloc, "float4(sin((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x))");
+        },
+        .cos => {
+            try lit(w, alloc, "float4(cos((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x))");
+        },
+        .trunc => {
+            try lit(w, alloc, "trunc(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .round => {
+            try lit(w, alloc, "rint(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .ssg => {
+            try lit(w, alloc, "sign(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .ddx => {
+            try lit(w, alloc, "dfdx(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .ddy => {
+            try lit(w, alloc, "dfdy(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .tex => {
+            try lit(w, alloc, "tex0.sample(smp0, (");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xy)");
+        },
+        .txb => {
+            try lit(w, alloc, "tex0.sample(smp0, (");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xy, bias((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").w))");
+        },
+        .txl => {
+            try lit(w, alloc, "tex0.sample(smp0, (");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xy, level((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").w))");
+        },
+        .txf => {
+            try lit(w, alloc, "tex0.read(uint2(as_type<int4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xy), uint(as_type<int4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").w))");
+        },
+        .mov => try appendSrc(w, alloc, prog, s[0]),
+        .add => {
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, " + ");
+            try appendSrc(w, alloc, prog, s[1]);
+        },
+        .sub => {
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, " - ");
+            try appendSrc(w, alloc, prog, s[1]);
+        },
+        .mul => {
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, " * ");
+            try appendSrc(w, alloc, prog, s[1]);
+        },
+        .mad => {
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, " * ");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, " + ");
+            try appendSrc(w, alloc, prog, s[2]);
+        },
+        .max, .min => |tag| {
+            try lit(w, alloc, if (tag == .max) "max(" else "min(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ", ");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ")");
+        },
+        .dp4 => {
+            try lit(w, alloc, "float4(dot(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ", ");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, "))");
+        },
+        .dp3 => {
+            try lit(w, alloc, "float4(dot((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xyz, (");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ").xyz))");
+        },
+        .dp2 => {
+            try lit(w, alloc, "float4(dot((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").xy, (");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ").xy))");
+        },
+        .rcp => {
+            try lit(w, alloc, "float4(1.0/(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x)");
+        },
+        .rsq => {
+            try lit(w, alloc, "float4(rsqrt((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ").x))");
+        },
+        .sqrt => {
+            try lit(w, alloc, "sqrt(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .frc => {
+            try lit(w, alloc, "fract(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .flr => {
+            try lit(w, alloc, "floor(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        .abs => {
+            try lit(w, alloc, "abs(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ")");
+        },
+        else => {},
     }
 }
 
@@ -826,7 +1030,8 @@ pub fn emit(alloc: Allocator, prog: *const Program) Error!Msl {
     var w: std.ArrayListUnmanaged(u8) = .empty;
     defer w.deinit(temp_alloc);
 
-    try app(&w, temp_alloc, "#include <metal_stdlib>\nusing namespace metal;\n", .{});
+    try w.ensureTotalCapacity(temp_alloc, 512);
+    try lit(&w, temp_alloc, "#include <metal_stdlib>\nusing namespace metal;\n");
 
     if (prog.stage == .vertex) {
         try emitVertex(&w, temp_alloc, prog);
@@ -842,30 +1047,33 @@ pub fn emit(alloc: Allocator, prog: *const Program) Error!Msl {
 /// UBO dim (CONST[N][..], N>=1). buffer(1) is reserved for the inline
 /// default block, so UBO dim N maps to buffer(1+N).
 fn emitUboParams(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program, need_comma: *bool) !void {
+    var mask = prog.ubo_used >> 1;
     var d: u5 = 1;
-    while (d < 16) : (d += 1) {
-        if (prog.ubo_used & (@as(u16, 1) << @intCast(d)) == 0) continue;
-        if (need_comma.*) try app(w, alloc, ", ", .{});
-        try app(w, alloc, "constant float4* c{d} [[buffer({d})]]", .{ d, d + 1 });
-        need_comma.* = true;
+    while (mask != 0) : (d += 1) {
+        if ((mask & 1) != 0) {
+            if (need_comma.*) try lit(w, alloc, ", ");
+            try app(w, alloc, "constant float4* c{d} [[buffer({d})]]", .{ d, d + 1 });
+            need_comma.* = true;
+        }
+        mask >>= 1;
     }
 }
 
 fn emitVertex(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program) !void {
     const has_in = prog.n_in > 0;
     if (has_in) {
-        try app(w, alloc, "struct VSIn {{\n", .{});
+        try lit(w, alloc, "struct VSIn {\n");
         for (prog.in_decls[0..prog.n_in]) |d| {
             try app(w, alloc, "    float4 a{d} [[attribute({d})]];\n", .{ d.index, d.index });
         }
-        try app(w, alloc, "}};\n", .{});
+        try lit(w, alloc, "};\n");
     }
 
-    try app(w, alloc, "struct VSOut {{\n", .{});
+    try lit(w, alloc, "struct VSOut {\n");
     var has_position = false;
     for (prog.out_decls[0..prog.n_out]) |d| {
         if (d.semantic == .position) {
-            try app(w, alloc, "    float4 position [[position]];\n", .{});
+            try lit(w, alloc, "    float4 position [[position]];\n");
             has_position = true;
         } else {
             // Varying linkage keys on the SEMANTIC index (GENERIC[n]),
@@ -873,33 +1081,33 @@ fn emitVertex(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Pro
             try app(w, alloc, "    float4 g{d} [[user(locn{d})]];\n", .{ d.index, d.semantic_index });
         }
     }
-    if (!has_position) try app(w, alloc, "    float4 position [[position]];\n", .{});
-    try app(w, alloc, "}};\n", .{});
+    if (!has_position) try lit(w, alloc, "    float4 position [[position]];\n");
+    try lit(w, alloc, "};\n");
 
-    try app(w, alloc, "vertex VSOut vs_main(", .{});
+    try lit(w, alloc, "vertex VSOut vs_main(");
     var need_comma = false;
     if (has_in) {
-        try app(w, alloc, "VSIn in [[stage_in]]", .{});
+        try lit(w, alloc, "VSIn in [[stage_in]]");
         need_comma = true;
     }
     if (prog.uses_const) {
-        if (need_comma) try app(w, alloc, ", ", .{});
-        try app(w, alloc, "constant float4* c [[buffer(1)]]", .{});
+        if (need_comma) try lit(w, alloc, ", ");
+        try lit(w, alloc, "constant float4* c [[buffer(1)]]");
         need_comma = true;
     }
     try emitUboParams(w, alloc, prog, &need_comma);
     if (prog.uses_instance_id) {
-        if (need_comma) try app(w, alloc, ", ", .{});
-        try app(w, alloc, "uint vs_iid [[instance_id]]", .{});
+        if (need_comma) try lit(w, alloc, ", ");
+        try lit(w, alloc, "uint vs_iid [[instance_id]]");
         need_comma = true;
     }
     if (prog.uses_vertex_id) {
-        if (need_comma) try app(w, alloc, ", ", .{});
-        try app(w, alloc, "uint vs_vid [[vertex_id]]", .{});
+        if (need_comma) try lit(w, alloc, ", ");
+        try lit(w, alloc, "uint vs_vid [[vertex_id]]");
         need_comma = true;
     }
-    try app(w, alloc, ") {{\n    VSOut out;\n", .{});
-    if (!has_position) try app(w, alloc, "    out.position = float4(0.0,0.0,0.0,1.0);\n", .{});
+    try lit(w, alloc, ") {\n    VSOut out;\n");
+    if (!has_position) try lit(w, alloc, "    out.position = float4(0.0,0.0,0.0,1.0);\n");
     try emitLocals(w, alloc, prog);
     try emitBody(w, alloc, prog);
     // GL framebuffers have their origin at the BOTTOM-left; Metal's is at the
@@ -908,145 +1116,143 @@ fn emitVertex(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Pro
     // Y here — the standard fix for GL-on-Metal — keeps the guest's coordinate
     // system intact for every draw, including renders into FBOs that are later
     // sampled as textures.
-    try app(w, alloc, "    out.position.y = -out.position.y;\n", .{});
-    try app(w, alloc, "    return out;\n}}\n", .{});
+    try lit(w, alloc, "    out.position.y = -out.position.y;\n");
+    try lit(w, alloc, "    return out;\n}\n");
 }
 
 fn emitFragment(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program) !void {
     const has_in = prog.n_in > 0;
     if (has_in) {
-        try app(w, alloc, "struct FSIn {{\n", .{});
+        try lit(w, alloc, "struct FSIn {\n");
         for (prog.in_decls[0..prog.n_in]) |d| {
             try app(w, alloc, "    float4 a{d} [[user(locn{d})]];\n", .{ d.index, d.semantic_index });
         }
-        try app(w, alloc, "}};\n", .{});
+        try lit(w, alloc, "};\n");
     }
 
     // MRT output struct (>1 color output). Single-output keeps float4.
     const mrt = prog.n_out > 1;
     if (mrt) {
-        try app(w, alloc, "struct FSOut {{\n", .{});
+        try lit(w, alloc, "struct FSOut {\n");
         for (prog.out_decls[0..prog.n_out]) |d| {
             try app(w, alloc, "    float4 c{d} [[color({d})]];\n", .{ d.index, d.index });
         }
-        try app(w, alloc, "}};\n", .{});
+        try lit(w, alloc, "};\n");
     }
 
     // Build the parameter list (omit an empty [[stage_in]] — invalid MSL).
     if (mrt) {
-        try app(w, alloc, "fragment FSOut fs_main(", .{});
+        try lit(w, alloc, "fragment FSOut fs_main(");
     } else {
-        try app(w, alloc, "fragment float4 fs_main(", .{});
+        try lit(w, alloc, "fragment float4 fs_main(");
     }
     var need_comma = false;
     if (has_in) {
-        try app(w, alloc, "FSIn in [[stage_in]]", .{});
+        try lit(w, alloc, "FSIn in [[stage_in]]");
         need_comma = true;
     }
     if (prog.uses_const) {
-        if (need_comma) try app(w, alloc, ", ", .{});
-        try app(w, alloc, "constant float4* c [[buffer(1)]]", .{});
+        if (need_comma) try lit(w, alloc, ", ");
+        try lit(w, alloc, "constant float4* c [[buffer(1)]]");
         need_comma = true;
     }
     try emitUboParams(w, alloc, prog, &need_comma);
     if (prog.uses_sampler) {
-        if (need_comma) try app(w, alloc, ", ", .{});
-        try app(w, alloc, "texture2d<float> tex0 [[texture(0)]], sampler smp0 [[sampler(0)]]", .{});
+        if (need_comma) try lit(w, alloc, ", ");
+        try lit(w, alloc, "texture2d<float> tex0 [[texture(0)]], sampler smp0 [[sampler(0)]]");
     }
     // Count fragment color outputs (OUT[n]); >1 => MRT, emit a struct
     // with [[color(n)]] members. ==1 keeps the plain float4 return so the
     // mesa-validated single-target path is byte-identical.
     const n_color = prog.n_out;
     if (n_color > 1) {
-        try app(w, alloc, ") {{\n", .{});
+        try lit(w, alloc, ") {\n");
         var ci: usize = 0;
         while (ci < n_color) : (ci += 1) {
             try app(w, alloc, "    float4 out{d} = float4(0.0,0.0,0.0,1.0);\n", .{prog.out_decls[ci].index});
         }
         try emitLocals(w, alloc, prog);
         try emitBody(w, alloc, prog);
-        try app(w, alloc, "    FSOut fso;\n", .{});
+        try lit(w, alloc, "    FSOut fso;\n");
         ci = 0;
         while (ci < n_color) : (ci += 1) {
             const idx = prog.out_decls[ci].index;
             try app(w, alloc, "    fso.c{d} = out{d};\n", .{ idx, idx });
         }
-        try app(w, alloc, "    return fso;\n}}\n", .{});
+        try lit(w, alloc, "    return fso;\n}\n");
     } else {
-        try app(w, alloc, ") {{\n    float4 out0 = float4(0.0,0.0,0.0,1.0);\n", .{});
+        try lit(w, alloc, ") {\n    float4 out0 = float4(0.0,0.0,0.0,1.0);\n");
         try emitLocals(w, alloc, prog);
         try emitBody(w, alloc, prog);
-        try app(w, alloc, "    return out0;\n}}\n", .{});
+        try lit(w, alloc, "    return out0;\n}\n");
     }
 }
 
 fn emitBody(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Program) !void {
     for (prog.instrs[0..prog.n_instr]) |*instr| {
-        var op = instr.opName();
-        if (std.mem.eql(u8, op, "END") or std.mem.eql(u8, op, "RET")) continue;
-
-        // Control flow and side-effect statements (no dst register).
-        if (std.mem.eql(u8, op, "IF") or std.mem.eql(u8, op, "UIF")) {
-            // The condition is the instruction's first (only) operand,
-            // which the generic parser stores in `dst`.
-            const cond = instr.dst orelse continue;
-            try app(w, alloc, "    if ((", .{});
-            try appendSrc(w, alloc, prog, cond);
-            try app(w, alloc, ").x != 0.0f) {{\n", .{});
-            continue;
-        }
-        if (std.mem.eql(u8, op, "ELSE")) {
-            try app(w, alloc, "    }} else {{\n", .{});
-            continue;
-        }
-        if (std.mem.eql(u8, op, "ENDIF")) {
-            try app(w, alloc, "    }}\n", .{});
-            continue;
-        }
-        if (std.mem.eql(u8, op, "KILL")) {
-            try app(w, alloc, "    discard_fragment();\n", .{});
-            continue;
-        }
-        if (std.mem.eql(u8, op, "KILL_IF")) {
-            // Kill when ANY component of the (first-operand) src is
-            // negative. That operand is stored in `dst` by the parser.
-            const cond = instr.dst orelse continue;
-            try app(w, alloc, "    if (any((", .{});
-            try appendSrc(w, alloc, prog, cond);
-            try app(w, alloc, ") < 0.0f)) discard_fragment();\n", .{});
-            continue;
-        }
-
-        // "_SAT" suffix: clamp the result to [0, 1].
-        var saturate = false;
-        if (std.mem.endsWith(u8, op, "_SAT")) {
-            saturate = true;
-            op = op[0 .. op.len - 4];
+        switch (instr.tag) {
+            .end, .ret => continue,
+            .if_op, .uif => {
+                // The condition is the instruction's first (only) operand,
+                // which the generic parser stores in `dst`.
+                const cond = instr.dst orelse continue;
+                try lit(w, alloc, "    if ((");
+                try appendSrc(w, alloc, prog, cond);
+                try lit(w, alloc, ").x != 0.0f) {\n");
+                continue;
+            },
+            .else_op => {
+                try lit(w, alloc, "    } else {\n");
+                continue;
+            },
+            .endif => {
+                try lit(w, alloc, "    }\n");
+                continue;
+            },
+            .kill => {
+                try lit(w, alloc, "    discard_fragment();\n");
+                continue;
+            },
+            .kill_if => {
+                // Kill when ANY component of the (first-operand) src is
+                // negative. That operand is stored in `dst` by the parser.
+                const cond = instr.dst orelse continue;
+                try lit(w, alloc, "    if (any((");
+                try appendSrc(w, alloc, prog, cond);
+                try lit(w, alloc, ") < 0.0f)) discard_fragment();\n");
+                continue;
+            },
+            else => {},
         }
 
+        const op = instr.opName();
+        const base_op = if (instr.saturate and std.mem.endsWith(u8, op, "_SAT"))
+            op[0 .. op.len - 4]
+        else
+            op;
         const dst = instr.dst orelse {
-            try app(w, alloc, "    // no-dst: {s}\n", .{op});
+            try app(w, alloc, "    // no-dst: {s}\n", .{base_op});
             continue;
         };
-        if (!isSupportedName(op)) {
-            try app(w, alloc, "    // unsupported: {s}\n", .{op});
+        if (instr.tag == .unsupported) {
+            try app(w, alloc, "    // unsupported: {s}\n", .{base_op});
             continue;
         }
-        if (instr.nsrc < requiredSourceCount(op)) return Error.Malformed;
+        if (instr.nsrc < requiredSourceCount(instr.tag)) return Error.Malformed;
         // dst.<mask> = (<rhs>).<mask>;
-        try app(w, alloc, "    ", .{});
+        try lit(w, alloc, "    ");
         try appendBase(w, alloc, prog, dst);
-        try app(w, alloc, ".", .{});
+        try lit(w, alloc, ".");
         try appendMask(w, alloc, dst);
-        if (saturate) {
-            try app(w, alloc, " = saturate(", .{});
+        if (instr.saturate) {
+            try lit(w, alloc, " = saturate(");
         } else {
-            try app(w, alloc, " = (", .{});
+            try lit(w, alloc, " = (");
         }
-        try appendRhsNamed(w, alloc, prog, instr, op);
-        try app(w, alloc, ").", .{});
+        try appendRhs(w, alloc, prog, instr);
+        try lit(w, alloc, ").");
         try appendMask(w, alloc, dst);
-        try app(w, alloc, ";\n", .{});
+        try lit(w, alloc, ";\n");
     }
 }
 
@@ -1178,4 +1384,68 @@ test "emit rejects instructions with missing operands" {
 
 test "parse rejects non-UTF-8 shader text" {
     try std.testing.expectError(error.Malformed, parse("VERT\n\xFF"));
+}
+
+test "parse populates StaticStringMap opcode tags, saturate flag, and pos_out_index" {
+    const src =
+        \\VERT
+        \\DCL IN[0]
+        \\DCL OUT[0], GENERIC[0]
+        \\DCL OUT[1], POSITION
+        \\  0: MOV_SAT OUT[0], IN[0]
+        \\  1: ADD OUT[1], IN[0], IN[0]
+        \\  2: FOOBAR OUT[0], IN[0]
+        \\  3: END
+    ;
+    const prog = try parse(src);
+    try std.testing.expectEqual(@as(?u32, 1), prog.pos_out_index);
+    try std.testing.expectEqual(Op.mov, prog.instrs[0].tag);
+    try std.testing.expect(prog.instrs[0].saturate);
+    try std.testing.expectEqual(Op.add, prog.instrs[1].tag);
+    try std.testing.expect(!prog.instrs[1].saturate);
+    try std.testing.expectEqual(Op.unsupported, prog.instrs[2].tag);
+    try std.testing.expectEqual(Op.end, prog.instrs[3].tag);
+
+    var msl = try emit(std.testing.allocator, &prog);
+    defer msl.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "out.g0.xyzw = saturate(in.a0.xyzw).xyzw;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "out.position.xyzw = (in.a0.xyzw + in.a0.xyzw).xyzw;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "// unsupported: FOOBAR") != null);
+}
+
+test "parse rejects _SAT on non-arithmetic opcodes and guards long unknown opcodes" {
+    const src =
+        \\FRAG
+        \\DCL IN[0], GENERIC[0]
+        \\DCL OUT[0], COLOR
+        \\DCL TEMP[0]
+        \\  0: MOV_SAT OUT[0], IN[0]
+        \\  1: KILL_SAT
+        \\  2: END_SAT
+        \\  3: UADD_SAT TEMP[0], IN[0], IN[0]
+        \\  4: VERY_LONG_UNKNOWN_OP_SAT TEMP[0], IN[0]
+        \\  5: END
+    ;
+    const prog = try parse(src);
+    try std.testing.expectEqual(Op.mov, prog.instrs[0].tag);
+    try std.testing.expect(prog.instrs[0].saturate);
+    try std.testing.expectEqual(Op.unsupported, prog.instrs[1].tag);
+    try std.testing.expect(!prog.instrs[1].saturate);
+    try std.testing.expectEqual(Op.unsupported, prog.instrs[2].tag);
+    try std.testing.expect(!prog.instrs[2].saturate);
+    try std.testing.expectEqual(Op.unsupported, prog.instrs[3].tag);
+    try std.testing.expect(!prog.instrs[3].saturate);
+    try std.testing.expectEqual(Op.unsupported, prog.instrs[4].tag);
+    try std.testing.expect(!prog.instrs[4].saturate);
+    try std.testing.expectEqual(Op.end, prog.instrs[5].tag);
+
+    var msl = try emit(std.testing.allocator, &prog);
+    defer msl.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "out0.xyzw = saturate(in.a0.xyzw).xyzw;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "discard_fragment") == null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "// no-dst: KILL_SAT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "// no-dst: END_SAT") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "// unsupported: UADD_SAT") != null);
+    // Truncated at 16 chars ("VERY_LONG_UNKNOW") must not strip 4 extra bytes.
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "// unsupported: VERY_LONG_UNKNOW\n") != null);
 }

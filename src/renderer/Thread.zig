@@ -3,6 +3,7 @@
 const std = @import("std");
 const assert = @import("../quirks.zig").inlineAssert;
 const metal = @import("../gpu/metal.zig");
+const iosurface = @import("../gpu/iosurface.zig");
 const global = @import("../global.zig");
 
 const log = std.log.scoped(.renderer);
@@ -196,6 +197,7 @@ pub const RenderThread = struct {
 
     pub fn deinit(self: *RenderThread) void {
         self.stop();
+        self.frame_renderer.deinit();
     }
 
     pub fn resize(self: *RenderThread, width: u32, height: u32) void {
@@ -233,7 +235,7 @@ pub const RenderThread = struct {
         self.wakeup.notify();
     }
 
-    /// Request immediate frame draw (called from CVDisplayLink).
+    /// Request immediate frame draw (called from CVDisplayLink or frame callback).
     pub fn requestFrame(self: *RenderThread) void {
         self.frame_requested.store(true, .release);
         self.wakeup.notify();
@@ -289,33 +291,64 @@ pub const RenderThread = struct {
                     if (self.scanout_unlock) |unlock_fn| unlock_fn(self.scanout_userdata);
                     return;
                 }
-                const cursor_info: ?metal.CursorInfo = if (scan.cursor) |c| .{
-                    .data = c.data,
-                    .width = c.width,
-                    .height = c.height,
-                    .hot_x = c.hot_x,
-                    .hot_y = c.hot_y,
-                    .x = c.x,
-                    .y = c.y,
-                    .generation = c.generation,
+
+                const width = scan.width;
+                const height = scan.height;
+                const src_rect = metal.FrameRenderer.SrcRect{
+                    .x = scan.src_x,
+                    .y = scan.src_y,
+                    .full_width = if (scan.full_width != 0) scan.full_width else scan.width,
+                    .full_height = if (scan.full_height != 0) scan.full_height else scan.height,
+                };
+                const generation = scan.generation;
+                const retained_surface = scan.surface;
+
+                var fb_ready = true;
+                if (retained_surface) |surf| {
+                    // Retain the IOSurface so it stays alive after we release
+                    // scanout_mutex — even if the guest unrefs it concurrently.
+                    iosurface.retainRef(surf);
+                } else {
+                    fb_ready = self.frame_renderer.prepareFallbackFramebuffer(
+                        scan.data,
+                        src_rect.full_width,
+                        src_rect.full_height,
+                        generation,
+                    );
+                }
+
+                const cursor_placement: ?metal.CursorPlacement = if (fb_ready) blk: {
+                    const cur = scan.cursor orelse break :blk null;
+                    break :blk self.frame_renderer.prepareCursorTexture(.{
+                        .data = cur.data,
+                        .width = cur.width,
+                        .height = cur.height,
+                        .hot_x = cur.hot_x,
+                        .hot_y = cur.hot_y,
+                        .x = cur.x,
+                        .y = cur.y,
+                        .generation = cur.generation,
+                    });
                 } else null;
-                const ok = self.frame_renderer.renderFramebuffer(
-                    scan.data,
-                    scan.width,
-                    scan.height,
-                    .{
-                        .x = scan.src_x,
-                        .y = scan.src_y,
-                        .full_width = if (scan.full_width != 0) scan.full_width else scan.width,
-                        .full_height = if (scan.full_height != 0) scan.full_height else scan.height,
-                    },
-                    scan.surface,
-                    cursor_info,
-                );
+
+                // Release scanout_mutex BEFORE nextDrawable() / cursor shader
+                // compilation / Metal encoding so CoreAnimation vsync waits
+                // never block guest virtio-gpu commands on the vCPU thread.
                 if (self.scanout_unlock) |unlock_fn| unlock_fn(self.scanout_userdata);
+                defer if (retained_surface) |surf| iosurface.releaseRef(surf);
+
+                if (!fb_ready or width == 0 or height == 0) return;
+
+                const ok = self.frame_renderer.presentPrepared(
+                    width,
+                    height,
+                    src_rect,
+                    retained_surface,
+                    cursor_placement,
+                );
                 if (ok) {
                     self.clear_presented = false;
-                    self.last_generation = scan.generation;
+                    self.last_generation = generation;
                     self.last_cursor_generation = cursor_gen;
                 }
                 return;

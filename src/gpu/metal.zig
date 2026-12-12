@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
+const iosurface = @import("iosurface.zig");
 
 pub const id = *anyopaque;
 pub const SEL = *anyopaque;
@@ -37,20 +38,70 @@ pub fn msgSendId1(target: id, selector: SEL, arg: anytype) ?id {
     return func(target, selector, arg);
 }
 
-pub fn sel(name: [*:0]const u8) SEL {
-    return sel_registerName(name);
+pub fn autoreleasePoolPush() ?*anyopaque {
+    return objc_autoreleasePoolPush();
+}
+
+pub fn autoreleasePoolPop(pool: ?*anyopaque) void {
+    objc_autoreleasePoolPop(pool);
+}
+
+pub fn retainObj(obj: id) void {
+    _ = msgSendId(obj, sel("retain"));
+}
+
+pub fn releaseObj(obj: id) void {
+    msgSendVoid(obj, sel("release"));
+}
+
+fn SelSlot(comptime name: [:0]const u8) type {
+    return struct {
+        const selector_name: [:0]const u8 = name;
+        var cached: std.atomic.Value(?SEL) = std.atomic.Value(?SEL).init(null);
+
+        inline fn get() SEL {
+            if (cached.load(.acquire)) |s| return s;
+            const s = sel_registerName(selector_name.ptr);
+            cached.store(s, .release);
+            return s;
+        }
+    };
+}
+
+fn ClsSlot(comptime name: [:0]const u8) type {
+    return struct {
+        const class_name: [:0]const u8 = name;
+        // 0 = uninitialized, 1 = absent (null), otherwise @intFromPtr(Class).
+        var state: std.atomic.Value(usize) = std.atomic.Value(usize).init(0);
+
+        inline fn get() ?Class {
+            const raw = state.load(.acquire);
+            if (raw != 0) return if (raw == 1) null else @ptrFromInt(raw);
+            const c = objc_getClass(class_name.ptr);
+            state.store(if (c) |p| @intFromPtr(p) else 1, .release);
+            return c;
+        }
+    };
+}
+
+/// Comptime-cached Objective-C selector lookup. Resolves `sel_registerName`
+/// once per distinct selector literal and reuses the immutable `SEL` pointer
+/// via a lock-free atomic load on all subsequent calls.
+pub fn sel(comptime name: [:0]const u8) SEL {
+    return SelSlot(name).get();
 }
 
 /// Create an NSString from a null-terminated UTF-8 C string (autoreleased).
 pub fn nsString(c_str: [*:0]const u8) ?id {
-    const nsstring = objc_getClass("NSString") orelse return null;
+    const nsstring = cls("NSString") orelse return null;
     const s = sel("stringWithUTF8String:");
     const func: *const fn (Class, SEL, [*:0]const u8) callconv(.c) ?id = @ptrCast(&objc_msgSend);
     return func(nsstring, s, c_str);
 }
 
-pub fn cls(name: [*:0]const u8) ?Class {
-    return objc_getClass(name);
+/// Comptime-cached Objective-C class lookup.
+pub fn cls(comptime name: [:0]const u8) ?Class {
+    return ClsSlot(name).get();
 }
 
 /// Metal pixel format.
@@ -165,6 +216,10 @@ pub const MTLScissorRect = extern struct {
 // Metal Wrapper Types
 // =============================================================================
 
+/// Maximum 2D texture dimension supported by Metal (Apple Silicon / macOS GPUs).
+/// Metal aborts with a validation assertion if a texture descriptor exceeds this.
+pub const MAX_TEXTURE_DIM: u32 = 16384;
+
 /// MTLDevice wrapper.
 pub const Device = struct {
     ptr: id,
@@ -212,6 +267,9 @@ pub const Device = struct {
         usage: NSUInteger,
         storage: MTLStorageMode,
     ) ?Texture {
+        if (width == 0 or height == 0 or width > MAX_TEXTURE_DIM or height > MAX_TEXTURE_DIM) {
+            return null;
+        }
         const desc_class = cls("MTLTextureDescriptor") orelse return null;
         const s = sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
         const func: *const fn (Class, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL) callconv(.c) ?id =
@@ -241,6 +299,9 @@ pub const Device = struct {
         surface: *anyopaque,
         usage: NSUInteger,
     ) ?Texture {
+        if (width == 0 or height == 0 or width > MAX_TEXTURE_DIM or height > MAX_TEXTURE_DIM) {
+            return null;
+        }
         const desc_class = cls("MTLTextureDescriptor") orelse return null;
         const s = sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
         const dfunc: *const fn (Class, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL) callconv(.c) ?id =
@@ -653,6 +714,14 @@ pub const CommandBuffer = struct {
         const func: *const fn (id, SEL) callconv(.c) NSUInteger = @ptrCast(&objc_msgSend);
         return @enumFromInt(func(self.ptr, s));
     }
+
+    pub fn retain(self: CommandBuffer) void {
+        retainObj(self.ptr);
+    }
+
+    pub fn release(self: CommandBuffer) void {
+        releaseObj(self.ptr);
+    }
 };
 
 /// MTLRenderPassDescriptor wrapper.
@@ -834,6 +903,14 @@ pub const RenderCommandEncoder = struct {
     pub fn endEncoding(self: RenderCommandEncoder) void {
         msgSendVoid(self.ptr, sel("endEncoding"));
     }
+
+    pub fn retain(self: RenderCommandEncoder) void {
+        retainObj(self.ptr);
+    }
+
+    pub fn release(self: RenderCommandEncoder) void {
+        releaseObj(self.ptr);
+    }
 };
 
 /// MTLBuffer wrapper.
@@ -981,6 +1058,9 @@ pub const Texture = struct {
 
 /// Create a 2D texture on the device.
 pub fn createTexture2D(device: Device, format: MTLPixelFormat, width: u32, height: u32) ?Texture {
+    if (width == 0 or height == 0 or width > MAX_TEXTURE_DIM or height > MAX_TEXTURE_DIM) {
+        return null;
+    }
     const desc_class = cls("MTLTextureDescriptor") orelse return null;
     const s = sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
     const func: *const fn (
@@ -1052,6 +1132,17 @@ pub const CursorInfo = struct {
     generation: u64,
 };
 
+/// Snapshot of cursor geometry for lock-free drawing after the sprite texture
+/// has been uploaded.
+pub const CursorPlacement = struct {
+    width: u32,
+    height: u32,
+    hot_x: u32,
+    hot_y: u32,
+    x: i32,
+    y: i32,
+};
+
 /// Vertex layout matching `cursor_shader_source` below: `float2 position`
 /// (NDC) + `float2 texcoord`.
 const CursorVertex = extern struct {
@@ -1104,23 +1195,28 @@ pub const FrameRenderer = struct {
     fb_texture: ?Texture = null,
     fb_width: u32 = 0,
     fb_height: u32 = 0,
+    fb_last_gen: ?u64 = null,
 
     /// Cached texture aliasing the current scanout IOSurface (zero-copy path).
-    /// Rebuilt when the surface pointer or its size changes.
+    /// Keyed on kernel IOSurfaceID (falling back to pointer when ID == 0) so a
+    /// freed-and-reused address never aliases a stale texture.
     surface_texture: ?Texture = null,
     surface_ref: ?*anyopaque = null,
+    surface_id: u32 = 0,
     surface_width: u32 = 0,
     surface_height: u32 = 0,
 
     /// Hardware cursor rendering: lazily-built pipeline + sampler, plus a
-    /// texture cache for the sprite (re-uploaded only when its generation
-    /// or size changes, not every frame).
+    /// texture cache for the sprite (re-uploaded only when its content hash
+    /// or size changes, not on cursor-only moves).
     cursor_pipeline: ?RenderPipelineState = null,
     cursor_sampler: ?SamplerState = null,
     cursor_texture: ?Texture = null,
     cursor_tex_width: u32 = 0,
     cursor_tex_height: u32 = 0,
-    cursor_last_gen: u64 = std.math.maxInt(u64),
+    cursor_last_gen: ?u64 = null,
+    cursor_data_hash: u64 = 0,
+    cursor_data_valid: bool = false,
 
     /// Initialize with opaque pointers from Swift.
     pub fn init(
@@ -1138,15 +1234,19 @@ pub const FrameRenderer = struct {
     pub fn deinit(self: *FrameRenderer) void {
         if (self.fb_texture) |tex| tex.release();
         self.fb_texture = null;
+        self.fb_last_gen = null;
         if (self.surface_texture) |tex| tex.release();
         self.surface_texture = null;
         self.surface_ref = null;
+        self.surface_id = 0;
         if (self.cursor_pipeline) |p| p.release();
         self.cursor_pipeline = null;
         if (self.cursor_sampler) |s| s.release();
         self.cursor_sampler = null;
         if (self.cursor_texture) |t| t.release();
         self.cursor_texture = null;
+        self.cursor_last_gen = null;
+        self.cursor_data_valid = false;
     }
 
     /// Build the cursor pipeline + sampler on first use. Returns false if
@@ -1158,8 +1258,11 @@ pub const FrameRenderer = struct {
 
         if (self.cursor_pipeline == null) {
             const lib = self.device.newLibraryWithSource(cursor_shader_source) orelse return false;
+            defer lib.release();
             const vs = lib.newFunction("bobrvm_cursor_vertex") orelse return false;
+            defer vs.release();
             const fs = lib.newFunction("bobrvm_cursor_fragment") orelse return false;
+            defer fs.release();
 
             const desc = RenderPipelineDescriptor.create() orelse return false;
             defer desc.release();
@@ -1239,65 +1342,142 @@ pub const FrameRenderer = struct {
         full_height: u32,
     };
 
-    pub fn renderFramebuffer(
+    /// Upload fallback CPU framebuffer pixels into the staging texture while
+    /// the caller holds the scanout lock. Skips `replaceRegion` completely when
+    /// `fb_generation` matches `fb_last_gen` (e.g. cursor-only redraws).
+    pub fn prepareFallbackFramebuffer(
         self: *FrameRenderer,
         data: []const u8,
+        full_width: u32,
+        full_height: u32,
+        fb_generation: u64,
+    ) bool {
+        const needed = @as(usize, full_width) * full_height * 4;
+        if (full_width == 0 or full_height == 0 or data.len < needed) return false;
+
+        if (self.fb_texture == null or self.fb_width != full_width or
+            self.fb_height != full_height)
+        {
+            const pool = objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
+            if (self.fb_texture) |tex| {
+                tex.release();
+                self.fb_texture = null;
+            }
+            self.fb_texture = createTexture2D(self.device, .bgra8Unorm, full_width, full_height) orelse
+                return false;
+            self.fb_width = full_width;
+            self.fb_height = full_height;
+            self.fb_last_gen = null;
+        }
+
+        if (self.fb_last_gen != fb_generation) {
+            self.fb_texture.?.replaceRegion(
+                .{ .size = .{ .width = full_width, .height = full_height } },
+                0,
+                data.ptr,
+                @as(NSUInteger, full_width) * 4,
+            );
+            self.fb_last_gen = fb_generation;
+        }
+        return true;
+    }
+
+    /// Upload cursor sprite pixels while the caller holds the scanout lock,
+    /// returning a lock-free placement snapshot. Skips `replaceRegion` when the
+    /// cursor pixels did not change (e.g. `move_cursor` only updated x/y).
+    pub fn prepareCursorTexture(self: *FrameRenderer, cur: CursorInfo) ?CursorPlacement {
+        if (cur.width == 0 or cur.height == 0) return null;
+        const needed = std.math.mul(usize, @as(usize, cur.width) * 4, cur.height) catch return null;
+        if (cur.data.len < needed) return null;
+
+        if (self.cursor_texture == null or self.cursor_tex_width != cur.width or
+            self.cursor_tex_height != cur.height)
+        {
+            const pool = objc_autoreleasePoolPush();
+            defer objc_autoreleasePoolPop(pool);
+            if (self.cursor_texture) |tex| {
+                tex.release();
+                self.cursor_texture = null;
+            }
+            self.cursor_texture = createTexture2D(self.device, .bgra8Unorm, cur.width, cur.height) orelse return null;
+            self.cursor_tex_width = cur.width;
+            self.cursor_tex_height = cur.height;
+            self.cursor_last_gen = null;
+            self.cursor_data_valid = false;
+        }
+
+        if (self.cursor_last_gen != cur.generation) {
+            const hash = std.hash.Wyhash.hash(0, cur.data[0..needed]);
+            if (!self.cursor_data_valid or hash != self.cursor_data_hash) {
+                self.cursor_texture.?.replaceRegion(
+                    .{ .size = .{ .width = cur.width, .height = cur.height } },
+                    0,
+                    cur.data.ptr,
+                    @as(NSUInteger, cur.width) * 4,
+                );
+                self.cursor_data_hash = hash;
+                self.cursor_data_valid = true;
+            }
+            self.cursor_last_gen = cur.generation;
+        }
+
+        return .{
+            .width = cur.width,
+            .height = cur.height,
+            .hot_x = cur.hot_x,
+            .hot_y = cur.hot_y,
+            .x = cur.x,
+            .y = cur.y,
+        };
+    }
+
+    /// Present a previously prepared framebuffer (either a caller-retained
+    /// `surface` IOSurfaceRef or the already-uploaded `fb_texture`) and
+    /// optional prepared cursor. Designed to run completely OUTSIDE
+    /// `scanout_mutex` so `nextDrawable()` vsync waits and cursor shader
+    /// compilation never stall the vCPU thread.
+    pub fn presentPrepared(
+        self: *FrameRenderer,
         width: u32,
         height: u32,
         src_rect: SrcRect,
         surface: ?*anyopaque,
-        cursor: ?CursorInfo,
+        cursor: ?CursorPlacement,
     ) bool {
         assert(width > 0 and height > 0);
         assert(src_rect.x + width <= src_rect.full_width);
         assert(src_rect.y + height <= src_rect.full_height);
-        // `data` is only consumed by the upload fallback; the zero-copy path
-        // reads pixels straight from `surface`.
-        assert(surface != null or data.len >= @as(usize, src_rect.full_width) * src_rect.full_height * 4);
 
         const pool = objc_autoreleasePoolPush();
         defer objc_autoreleasePoolPop(pool);
 
-        // Resolve the blit source: the shared IOSurface texture (zero-copy) or
-        // the uploaded staging texture (fallback). Textures span the FULL
-        // resource; the blit below selects the visible rect.
         const src_texture: Texture = if (surface) |surf| src: {
-            if (self.surface_texture == null or self.surface_ref != surf or
+            const sid = iosurface.surfaceId(surf);
+            const same_surface = if (sid != 0) self.surface_id == sid else self.surface_ref == surf;
+            if (self.surface_texture == null or !same_surface or
                 self.surface_width != src_rect.full_width or self.surface_height != src_rect.full_height)
             {
-                if (self.surface_texture) |tex| tex.release();
+                if (self.surface_texture) |tex| {
+                    tex.release();
+                    self.surface_texture = null;
+                    self.surface_ref = null;
+                    self.surface_id = 0;
+                }
                 self.surface_texture = self.device.newTextureFromIOSurface(
                     .bgra8Unorm,
                     src_rect.full_width,
                     src_rect.full_height,
                     surf,
-                    MTLTextureUsage.shader_read, // blit source only
+                    MTLTextureUsage.shader_read,
                 ) orelse return false;
                 self.surface_ref = surf;
+                self.surface_id = sid;
                 self.surface_width = src_rect.full_width;
                 self.surface_height = src_rect.full_height;
             }
             break :src self.surface_texture.?;
-        } else src: {
-            // (Re)create the staging texture on size change.
-            if (self.fb_texture == null or self.fb_width != src_rect.full_width or
-                self.fb_height != src_rect.full_height)
-            {
-                if (self.fb_texture) |tex| tex.release();
-                self.fb_texture = createTexture2D(self.device, .bgra8Unorm, src_rect.full_width, src_rect.full_height) orelse
-                    return false;
-                self.fb_width = src_rect.full_width;
-                self.fb_height = src_rect.full_height;
-            }
-            const fb_tex = self.fb_texture.?;
-            fb_tex.replaceRegion(
-                .{ .size = .{ .width = src_rect.full_width, .height = src_rect.full_height } },
-                0,
-                data.ptr,
-                @as(NSUInteger, src_rect.full_width) * 4,
-            );
-            break :src fb_tex;
-        };
+        } else (self.fb_texture orelse return false);
 
         // Keep the drawable pinned to the VISIBLE scanout size. CAMetalLayer
         // recomputes drawableSize from bounds x contentsScale whenever the
@@ -1327,7 +1507,7 @@ pub const FrameRenderer = struct {
         blit.endEncoding();
 
         if (cursor) |cur| {
-            self.drawCursor(cmd_buffer, dst_texture, cur, width, height);
+            self.drawPreparedCursor(cmd_buffer, dst_texture, cur, width, height);
         }
 
         cmd_buffer.presentDrawable(drawable);
@@ -1336,40 +1516,48 @@ pub const FrameRenderer = struct {
         return true;
     }
 
+    pub fn renderFramebuffer(
+        self: *FrameRenderer,
+        data: []const u8,
+        width: u32,
+        height: u32,
+        src_rect: SrcRect,
+        surface: ?*anyopaque,
+        cursor: ?CursorInfo,
+    ) bool {
+        assert(width > 0 and height > 0);
+        assert(src_rect.x + width <= src_rect.full_width);
+        assert(src_rect.y + height <= src_rect.full_height);
+        assert(surface != null or data.len >= @as(usize, src_rect.full_width) * src_rect.full_height * 4);
+
+        if (surface == null) {
+            // Direct callers do not supply a framebuffer generation, so force
+            // an upload by advancing past the cached generation.
+            const next_gen = if (self.fb_last_gen) |g| g +% 1 else 0;
+            if (!self.prepareFallbackFramebuffer(data, src_rect.full_width, src_rect.full_height, next_gen)) {
+                return false;
+            }
+        }
+        const placement: ?CursorPlacement = if (cursor) |cur| self.prepareCursorTexture(cur) else null;
+        return self.presentPrepared(width, height, src_rect, surface, placement);
+    }
+
     /// Composite the hardware cursor on top of the just-blitted drawable, in
     /// a separate render pass (loadAction=.load preserves the blit) since
     /// blit encoders have no compositing/blending capability at all. Any
     /// failure here just skips drawing the cursor for this frame — the base
     /// framebuffer still presents fine either way.
-    fn drawCursor(
+    fn drawPreparedCursor(
         self: *FrameRenderer,
         cmd_buffer: CommandBuffer,
         dst_texture: id,
-        cur: CursorInfo,
+        cur: CursorPlacement,
         fb_width: u32,
         fb_height: u32,
     ) void {
         if (cur.width == 0 or cur.height == 0) return;
+        if (self.cursor_texture == null) return;
         if (!self.ensureCursorPipeline()) return;
-
-        if (self.cursor_texture == null or self.cursor_tex_width != cur.width or
-            self.cursor_tex_height != cur.height)
-        {
-            if (self.cursor_texture) |tex| tex.release();
-            self.cursor_texture = createTexture2D(self.device, .bgra8Unorm, cur.width, cur.height) orelse return;
-            self.cursor_tex_width = cur.width;
-            self.cursor_tex_height = cur.height;
-            self.cursor_last_gen = std.math.maxInt(u64); // force the upload below
-        }
-        if (self.cursor_last_gen != cur.generation) {
-            self.cursor_texture.?.replaceRegion(
-                .{ .size = .{ .width = cur.width, .height = cur.height } },
-                0,
-                cur.data.ptr,
-                @as(NSUInteger, cur.width) * 4,
-            );
-            self.cursor_last_gen = cur.generation;
-        }
 
         // Position in screen pixels, top-left origin (guest convention) ->
         // NDC (center origin, y-up).
@@ -1433,7 +1621,6 @@ test "MTLPixelFormat values" {
 
 test "IOSurface-backed texture aliases CPU writes (zero-copy scanout)" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    const iosurface = @import("iosurface.zig");
     const device = Device.createSystemDefault() orelse return error.SkipZigTest;
 
     const w: u32 = 8;
@@ -1460,4 +1647,110 @@ test "IOSurface-backed texture aliases CPU writes (zero-copy scanout)" {
     var out: [w * h * 4]u8 = undefined;
     tex.getBytes(&out, w * 4, .{ .size = .{ .width = w, .height = h } }, 0);
     try std.testing.expectEqualSlices(u8, px, &out);
+}
+
+test "cached sel and cls return distinct, stable pointers across calls" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const s1 = sel("commandBuffer");
+    const s2 = sel("commandBuffer");
+    const s3 = sel("commit");
+    try std.testing.expectEqual(s1, s2);
+    try std.testing.expect(s1 != s3);
+    const c1 = cls("MTLRenderPassDescriptor");
+    const c2 = cls("MTLRenderPassDescriptor");
+    const c3 = cls("NSString");
+    try std.testing.expect(c1 != null and c3 != null);
+    try std.testing.expectEqual(c1, c2);
+    try std.testing.expect(c1.? != c3.?);
+}
+
+test "FrameRenderer.prepareFallbackFramebuffer uploads when generation is maxInt(u64)" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const device = Device.createSystemDefault() orelse return error.SkipZigTest;
+    defer releaseObj(device.ptr);
+    const queue = device.newCommandQueue() orelse return error.SkipZigTest;
+    defer releaseObj(queue.ptr);
+
+    var fr = FrameRenderer.init(device.ptr, device.ptr, queue.ptr);
+    defer fr.deinit();
+
+    const w: u32 = 8;
+    const h: u32 = 4;
+    var src: [w * h * 4]u8 = undefined;
+    for (0..w * h) |i| {
+        src[i * 4 + 0] = 0x11;
+        src[i * 4 + 1] = 0x22;
+        src[i * 4 + 2] = 0x33;
+        src[i * 4 + 3] = 0xFF;
+    }
+
+    try std.testing.expect(fr.prepareFallbackFramebuffer(&src, w, h, std.math.maxInt(u64)));
+    var out: [w * h * 4]u8 = .{0} ** (w * h * 4);
+    fr.fb_texture.?.getBytes(&out, w * 4, .{ .size = .{ .width = w, .height = h } }, 0);
+    try std.testing.expectEqualSlices(u8, &src, &out);
+
+    // Resizing must reset fb_last_gen to null so maxInt(u64) uploads again.
+    const w2: u32 = 12;
+    var src2: [w2 * h * 4]u8 = undefined;
+    @memset(&src2, 0xA5);
+    try std.testing.expect(fr.prepareFallbackFramebuffer(&src2, w2, h, std.math.maxInt(u64)));
+    var out2: [w2 * h * 4]u8 = .{0} ** (w2 * h * 4);
+    fr.fb_texture.?.getBytes(&out2, w2 * 4, .{ .size = .{ .width = w2, .height = h } }, 0);
+    try std.testing.expectEqualSlices(u8, &src2, &out2);
+}
+
+test "FrameRenderer.prepareCursorTexture uploads when generation is maxInt(u64)" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const device = Device.createSystemDefault() orelse return error.SkipZigTest;
+    defer releaseObj(device.ptr);
+    const queue = device.newCommandQueue() orelse return error.SkipZigTest;
+    defer releaseObj(queue.ptr);
+
+    var fr = FrameRenderer.init(device.ptr, device.ptr, queue.ptr);
+    defer fr.deinit();
+
+    const w: u32 = 8;
+    const h: u32 = 8;
+    var pixels: [w * h * 4]u8 = undefined;
+    for (0..w * h) |i| {
+        pixels[i * 4 + 0] = 0x44;
+        pixels[i * 4 + 1] = 0x55;
+        pixels[i * 4 + 2] = 0x66;
+        pixels[i * 4 + 3] = 0xFF;
+    }
+
+    const placement = fr.prepareCursorTexture(.{
+        .data = &pixels,
+        .width = w,
+        .height = h,
+        .hot_x = 1,
+        .hot_y = 2,
+        .x = 10,
+        .y = 20,
+        .generation = std.math.maxInt(u64),
+    }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(w, placement.width);
+    var out: [w * h * 4]u8 = .{0} ** (w * h * 4);
+    fr.cursor_texture.?.getBytes(&out, w * 4, .{ .size = .{ .width = w, .height = h } }, 0);
+    try std.testing.expectEqualSlices(u8, &pixels, &out);
+
+    // Resizing cursor must reset cursor_last_gen to null so maxInt(u64) uploads again.
+    const w2: u32 = 16;
+    const h2: u32 = 16;
+    var pixels2: [w2 * h2 * 4]u8 = undefined;
+    @memset(&pixels2, 0x7E);
+    const placement2 = fr.prepareCursorTexture(.{
+        .data = &pixels2,
+        .width = w2,
+        .height = h2,
+        .hot_x = 0,
+        .hot_y = 0,
+        .x = 5,
+        .y = 6,
+        .generation = std.math.maxInt(u64),
+    }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(w2, placement2.width);
+    var out2: [w2 * h2 * 4]u8 = .{0} ** (w2 * h2 * 4);
+    fr.cursor_texture.?.getBytes(&out2, w2 * 4, .{ .size = .{ .width = w2, .height = h2 } }, 0);
+    try std.testing.expectEqualSlices(u8, &pixels2, &out2);
 }

@@ -95,12 +95,32 @@ pub const stats = struct {
     pub var submit_aborts: u64 = 0;
     var consts_logged: u32 = 0;
     var draws_traced: u32 = 0;
+    var trace_checked: bool = false;
+    var trace_enabled: bool = false;
+    var dump_checked: bool = false;
+    var dump_dir: ?[*:0]const u8 = null;
+
+    fn traceOn() bool {
+        if (!trace_checked) {
+            trace_checked = true;
+            trace_enabled = std.c.getenv("BOBRVM_GL_TRACE") != null;
+        }
+        return trace_enabled;
+    }
+
+    fn dumpDir() ?[*:0]const u8 {
+        if (!dump_checked) {
+            dump_checked = true;
+            dump_dir = std.c.getenv("BOBRVM_DUMP_SHADERS");
+        }
+        return dump_dir;
+    }
 
     /// Per-draw geometry trace (BOBRVM_GL_TRACE=1): everything needed to
     /// hand-check where a draw's vertices land. This is how wedge-shaped
     /// artifacts get attributed to a specific draw instead of guessed at.
     pub fn traceDraw(cmd: anytype, stride0: u32, offset0: u32, sc: anytype) void {
-        if (std.c.getenv("BOBRVM_GL_TRACE") == null or draws_traced >= 60) return;
+        if (!traceOn() or draws_traced >= 60) return;
         draws_traced += 1;
         log.info("draw[{d}] mode={s} indexed={} start={} count={} inst={} bias={} restart={}/{x} stride0={} off0={} scissor={},{}..{},{}", .{
             draws_traced,      @tagName(cmd.mode),
@@ -163,7 +183,7 @@ pub const stats = struct {
     /// Write a translated shader pair to BOBRVM_DUMP_SHADERS=<dir>, capped so
     /// a long session doesn't fill the disk.
     pub fn dumpShaderPair(vs_tgsi: []const u8, vs_msl: []const u8, fs_tgsi: []const u8, fs_msl: []const u8) void {
-        const dir = std.c.getenv("BOBRVM_DUMP_SHADERS") orelse return;
+        const dir = dumpDir() orelse return;
         if (dump_seq >= 12) return;
         const seq = dump_seq;
         dump_seq += 1;
@@ -283,15 +303,31 @@ pub const PipeBind = struct {
     pub const constant_buffer: u32 = 1 << 6;
 };
 
-/// Identifies a translated-shader pipeline for caching.
+/// Bounded cache caps to prevent guest object spam from exhausting host memory.
+pub const MAX_COMPILED_SHADERS: usize = 512;
+pub const MAX_CACHED_PIPELINES: usize = 1024;
+
+/// Cached compiled Metal shader (or negative cache entry when translation or
+/// Metal compilation failed).
+const ShaderCacheEntry = struct {
+    compiled: ?virgl.renderer.CompiledShader = null,
+    failed: bool = false,
+};
+
+/// Identifies a translated-shader pipeline for caching. Uses per-object
+/// monotonic generations so destroyed/recreated handles never collide, and
+/// includes context ID, active VBO strides, and MRT attachment formats.
 pub const PipelineKey = struct {
-    vs: u32,
-    fs: u32,
-    ve: u32,
+    ctx_id: u32,
+    vs_gen: u64,
+    fs_gen: u64,
+    ve_gen: u64,
+    blend_gen: u64,
     fmt: u32,
+    extra_fmts_hash: u64,
+    vbo_strides_hash: u64,
     has_depth: bool,
-    blend: u32, // bound blend-state handle (0 = none)
-    nr_cbufs: u8, // number of color attachments (MRT)
+    nr_cbufs: u8,
 };
 
 pub const GpuDevice = struct {
@@ -307,9 +343,24 @@ pub const GpuDevice = struct {
     /// Set once we've tried (and possibly failed) to create the renderer,
     /// so we don't retry device creation on every resource.
     renderer_tried: bool = false,
-    /// Cache of pipelines built from translated guest shaders, keyed by the
-    /// bound shader/vertex-layout/target-format combination.
-    pipelines: std.AutoHashMap(PipelineKey, metal.RenderPipelineState) = undefined,
+    /// True while inside `submit()`, so a lazily-created renderer joins the
+    /// active command batch immediately.
+    in_submit: bool = false,
+    /// Device-wide cache of compiled Metal shader functions keyed by exact
+    /// TGSI text (bounded by `MAX_COMPILED_SHADERS`), including negative
+    /// entries for shaders that failed TGSI translation or Metal compilation.
+    shader_cache: std.StringHashMap(ShaderCacheEntry) = undefined,
+    /// Cache of pipelines built from translated guest shaders (bounded by
+    /// `MAX_CACHED_PIPELINES`). A `null` value is a negative cache entry so
+    /// failing shader/state combinations never recompile on subsequent draws.
+    pipelines: std.AutoHashMap(PipelineKey, ?metal.RenderPipelineState) = undefined,
+    /// 1-entry MRU pipeline cache to skip map hashing on consecutive draws
+    /// sharing identical state.
+    last_pipeline_key: ?PipelineKey = null,
+    last_pipeline: ?metal.RenderPipelineState = null,
+    /// Diagnostic counters for unit tests.
+    shader_compile_attempts: u64 = 0,
+    pipeline_build_attempts: u64 = 0,
 
     pub const Error = Allocator.Error || virgl.decoder.DecodeError;
 
@@ -322,21 +373,104 @@ pub const GpuDevice = struct {
             .next_resource_id = 1,
             .renderer = null,
             .renderer_tried = false,
-            .pipelines = std.AutoHashMap(PipelineKey, metal.RenderPipelineState).init(alloc),
+            .in_submit = false,
+            .shader_cache = std.StringHashMap(ShaderCacheEntry).init(alloc),
+            .pipelines = std.AutoHashMap(PipelineKey, ?metal.RenderPipelineState).init(alloc),
+            .last_pipeline_key = null,
+            .last_pipeline = null,
         };
     }
 
     pub fn deinit(self: *GpuDevice) void {
+        if (self.renderer) |*r| r.waitIdle();
         var ctx_iter = self.contexts.valueIterator();
         while (ctx_iter.next()) |ctx| {
             ctx.*.deinit();
         }
         self.contexts.deinit();
         self.resources.deinit();
-        var pit = self.pipelines.valueIterator();
-        while (pit.next()) |p| p.release();
+        self.clearPipelines();
         self.pipelines.deinit();
+        self.clearShaderCache();
+        self.shader_cache.deinit();
         if (self.renderer) |*r| r.deinit();
+    }
+
+    fn clearPipelines(self: *GpuDevice) void {
+        var pit = self.pipelines.valueIterator();
+        while (pit.next()) |maybe_pso| {
+            if (maybe_pso.*) |p| p.release();
+        }
+        self.pipelines.clearRetainingCapacity();
+        self.last_pipeline_key = null;
+        self.last_pipeline = null;
+    }
+
+    fn clearShaderCache(self: *GpuDevice) void {
+        var it = self.shader_cache.iterator();
+        while (it.next()) |entry| {
+            if (entry.value_ptr.compiled) |c| c.release();
+            self.alloc.free(entry.key_ptr.*);
+        }
+        self.shader_cache.clearRetainingCapacity();
+    }
+
+    fn evictContextPipelines(self: *GpuDevice, ctx_id: ContextId) void {
+        if (self.pipelines.count() == 0) return;
+        var to_remove: [64]PipelineKey = undefined;
+        while (true) {
+            var n: usize = 0;
+            var it = self.pipelines.keyIterator();
+            while (it.next()) |k| {
+                if (k.ctx_id == ctx_id) {
+                    to_remove[n] = k.*;
+                    n += 1;
+                    if (n == to_remove.len) break;
+                }
+            }
+            if (n == 0) break;
+            if (self.renderer) |*r| r.waitIdle();
+            for (to_remove[0..n]) |k| {
+                if (self.pipelines.fetchRemove(k)) |removed| {
+                    if (removed.value) |pso| pso.release();
+                }
+            }
+        }
+        if (self.last_pipeline_key) |lk| {
+            if (lk.ctx_id == ctx_id) {
+                self.last_pipeline_key = null;
+                self.last_pipeline = null;
+            }
+        }
+    }
+
+    fn evictShaderPipelines(self: *GpuDevice, ctx_id: ContextId, shader_gen: u64) void {
+        if (shader_gen == 0 or self.pipelines.count() == 0) return;
+        var to_remove: [32]PipelineKey = undefined;
+        while (true) {
+            var n: usize = 0;
+            var it = self.pipelines.keyIterator();
+            while (it.next()) |k| {
+                if (k.ctx_id == ctx_id and (k.vs_gen == shader_gen or k.fs_gen == shader_gen)) {
+                    to_remove[n] = k.*;
+                    n += 1;
+                    if (n == to_remove.len) break;
+                }
+            }
+            if (n == 0) break;
+            if (self.renderer) |*r| r.waitIdle();
+            for (to_remove[0..n]) |k| {
+                if (self.pipelines.fetchRemove(k)) |removed| {
+                    if (removed.value) |pso| pso.release();
+                }
+            }
+        }
+        if (self.last_pipeline_key) |lk| {
+            if (lk.ctx_id == ctx_id and (lk.vs_gen == shader_gen or lk.fs_gen == shader_gen)) {
+                self.last_pipeline_key = null;
+                self.last_pipeline = null;
+            }
+        }
     }
 
     pub fn supportsAcceleration(_: *const GpuDevice) bool {
@@ -350,7 +484,11 @@ pub const GpuDevice = struct {
         if (self.renderer_tried) return null;
         self.renderer_tried = true;
         self.renderer = virgl.Renderer.init(self.alloc) catch return null;
-        return if (self.renderer) |*r| r else null;
+        if (self.renderer) |*r| {
+            if (self.in_submit) r.beginBatch();
+            return r;
+        }
+        return null;
     }
 
     /// Process a virtio-gpu control command.
@@ -382,6 +520,7 @@ pub const GpuDevice = struct {
     /// Destroy a context by guest id.
     pub fn destroyContextId(self: *GpuDevice, id: ContextId) void {
         if (self.contexts.fetchRemove(id)) |entry| {
+            self.evictContextPipelines(id);
             entry.value.deinit();
         }
     }
@@ -399,6 +538,7 @@ pub const GpuDevice = struct {
 
     pub fn removeResource(self: *GpuDevice, handle: ResourceHandle) void {
         _ = self.resources.remove(handle);
+        if (self.renderer) |*r| r.destroyResource(handle);
     }
 
     pub fn attachResource(_: *GpuDevice, _: ContextId, _: ResourceHandle) void {}
@@ -452,17 +592,27 @@ pub const GpuDevice = struct {
 
     /// The CPU-visible contents of a buffer resource's MTLBuffer, for
     /// zero-copy fills (e.g. transfer_to_host_3d copying guest backing pages
-    /// straight into GPU-visible memory). Null if not buffer-backed.
+    /// straight into GPU-visible memory). Synchronizes if the buffer is still
+    /// referenced by in-flight GPU work. Null if not buffer-backed.
     pub fn bufferContents(self: *GpuDevice, handle: ResourceHandle) ?[]u8 {
         const r = if (self.renderer) |*rr| rr else return null;
-        const buf = r.getBuffer(handle) orelse return null;
-        const ptr = buf.contents() orelse return null;
-        return ptr[0..buf.length()];
+        return r.bufferContentsForWrite(handle);
     }
 
-    /// Execute a virgl command buffer for a context.
+    /// Execute a virgl command buffer for a context, batching all clears and
+    /// draws into a single Metal command buffer and minimal render passes.
     pub fn submit(self: *GpuDevice, ctx_id: ContextId, cmd_data: []const u8) Error!void {
         const ctx = self.contexts.get(ctx_id) orelse return;
+        const pool = metal.autoreleasePoolPush();
+        defer metal.autoreleasePoolPop(pool);
+
+        self.in_submit = true;
+        if (self.renderer) |*r| r.beginBatch();
+        defer {
+            if (self.renderer) |*r| r.endBatch();
+            self.in_submit = false;
+        }
+
         // A decode error abandons the REST of the batch, so one unsupported
         // command silently swallows every command behind it (that is how ~60
         // object creations — blend/rasterizer/dsa/vertex_elements — went
@@ -476,10 +626,7 @@ pub const GpuDevice = struct {
     fn destroyContext(self: *GpuDevice, data: []const u8) Error!void {
         if (data.len < 4) return;
         const ctx_id = std.mem.readInt(u32, data[0..4], .little);
-
-        if (self.contexts.fetchRemove(ctx_id)) |entry| {
-            entry.value.deinit();
-        }
+        self.destroyContextId(ctx_id);
     }
 
     fn createResource3D(self: *GpuDevice, data: []const u8) Error!void {
@@ -534,7 +681,7 @@ pub const GpuDevice = struct {
     fn destroyResource(self: *GpuDevice, data: []const u8) Error!void {
         if (data.len < 4) return;
         const handle = std.mem.readInt(u32, data[0..4], .little);
-        _ = self.resources.remove(handle);
+        self.removeResource(handle);
     }
 
     fn submit3D(self: *GpuDevice, data: []const u8) Error!void {
@@ -544,8 +691,7 @@ pub const GpuDevice = struct {
         // const size = std.mem.readInt(u32, data[4..8], .little);
         const cmd_data = data[8..];
 
-        const ctx = self.contexts.get(ctx_id) orelse return;
-        try self.processCommandBuffer(ctx, cmd_data);
+        try self.submit(ctx_id, cmd_data);
     }
 
     /// Process a virgl command buffer.
@@ -654,6 +800,11 @@ pub const GpuDevice = struct {
 
                 .destroy_object => {
                     const handle = try dec.readU32();
+                    if (header.object_type == .shader) {
+                        if (ctx.shaders.get(handle)) |sh| {
+                            self.evictShaderPipelines(ctx.id, sh.gen);
+                        }
+                    }
                     ctx.destroyObject(header.object_type, handle);
                 },
 
@@ -672,16 +823,19 @@ pub const GpuDevice = struct {
 
                 .clear => {
                     const clear_cmd = try virgl.decoder.Clear.decode(&dec, header.length);
-                    // Execute the clear against the bound framebuffer's first
-                    // color target: framebuffer cbuf[0] → surface → resource →
-                    // MTLTexture. Only color clears are handled for now.
                     if (self.ensureRenderer()) |r| {
-                        // Clear every bound color attachment (MRT).
-                        const ncb = @max(ctx.framebuffer.nr_cbufs, 1);
-                        var cbi: usize = 0;
-                        while (cbi < ncb) : (cbi += 1) {
-                            if (self.resolveColorTarget(ctx, cbi)) |res_handle| {
-                                r.clearTarget(res_handle, clear_cmd.color) catch {};
+                        // Honor per-attachment PIPE_CLEAR_COLOR* flags so
+                        // depth-only clears do not overwrite color targets.
+                        const raw_flags: u32 = @bitCast(clear_cmd.flags);
+                        const color_mask: u8 = @truncate((raw_flags >> 2) & 0xff);
+                        const ncb: usize = @min(@max(ctx.framebuffer.nr_cbufs, 1), 8);
+                        if (color_mask != 0) {
+                            var cbi: usize = 0;
+                            while (cbi < ncb) : (cbi += 1) {
+                                if ((color_mask & (@as(u8, 1) << @intCast(cbi))) == 0) continue;
+                                if (self.resolveColorTarget(ctx, cbi)) |res_handle| {
+                                    r.clearTarget(res_handle, clear_cmd.color) catch {};
+                                }
                             }
                         }
                         if (clear_cmd.flags.depth) {
@@ -853,37 +1007,40 @@ pub const GpuDevice = struct {
                                 opts.vertex_start = draw_cmd.start;
                                 opts.vertex_stride = ctx.vbo_strides[0];
                                 // Named UBO bindings (vertex stage 0 + fragment
-                                // stage 1, dims 1..15) → buffer(1+dim).
+                                // stage 1, dims 1..15) → buffer(1+dim), using
+                                // active bitmasks to skip scanning 30 slots.
                                 var ubo_binds: [30]virgl.renderer.UboBind = undefined;
                                 var n_ubo: usize = 0;
-                                for ([_]u8{ 0, 1 }) |stage| {
-                                    var d: usize = 1;
-                                    while (d < 16 and n_ubo < ubo_binds.len) : (d += 1) {
-                                        const h = ctx.ubo_handles[stage][d];
-                                        if (h == 0) continue;
+                                inline for (.{ 0, 1 }) |stage| {
+                                    var mask: u16 = ctx.ubo_mask[stage] & 0xFFFE;
+                                    while (mask != 0 and n_ubo < ubo_binds.len) {
+                                        const d: u4 = @intCast(@ctz(mask));
+                                        mask &= mask - 1;
                                         ubo_binds[n_ubo] = .{
                                             .stage = stage,
-                                            .index = @intCast(d),
-                                            .handle = h,
+                                            .index = d,
+                                            .handle = ctx.ubo_handles[stage][d],
                                             .offset = ctx.ubo_offsets[stage][d],
                                         };
                                         n_ubo += 1;
                                     }
                                 }
                                 opts.ubos = ubo_binds[0..n_ubo];
-                                // Every non-primary vertex-buffer slot the
-                                // guest has bound (multi-buffer / per-instance
-                                // vertex layouts).
+                                // Active vertex-buffer slots via vbo_mask.
                                 var vb_binds: [16]virgl.renderer.VertexBufferBind = undefined;
                                 var n_vb: usize = 0;
-                                for (ctx.vbo_handles[0..], 0..) |vh, slot| {
-                                    if (vh == 0 or n_vb >= vb_binds.len) continue;
-                                    vb_binds[n_vb] = .{
-                                        .slot = @intCast(slot),
-                                        .handle = vh,
-                                        .offset = ctx.vbo_offsets[slot],
-                                    };
-                                    n_vb += 1;
+                                {
+                                    var vmask: u16 = ctx.vbo_mask;
+                                    while (vmask != 0 and n_vb < vb_binds.len) {
+                                        const slot: u4 = @intCast(@ctz(vmask));
+                                        vmask &= vmask - 1;
+                                        vb_binds[n_vb] = .{
+                                            .slot = slot,
+                                            .handle = ctx.vbo_handles[slot],
+                                            .offset = ctx.vbo_offsets[slot],
+                                        };
+                                        n_vb += 1;
+                                    }
                                 }
                                 opts.vertex_buffers = vb_binds[0..n_vb];
                                 // Scissor: virgl gives GL window coords
@@ -1058,6 +1215,78 @@ pub const GpuDevice = struct {
         };
     }
 
+    fn hashActiveVboStrides(ctx: *const Context) u64 {
+        var h = std.hash.Wyhash.init(0);
+        var mask = ctx.vbo_mask;
+        while (mask != 0) {
+            const slot: u4 = @intCast(@ctz(mask));
+            mask &= mask - 1;
+            const entry = [2]u32{ slot, ctx.vbo_strides[slot] };
+            h.update(std.mem.asBytes(&entry));
+        }
+        return h.final();
+    }
+
+    fn hashExtraFormats(extra: []const metal.MTLPixelFormat) u64 {
+        if (extra.len == 0) return 0;
+        var h = std.hash.Wyhash.init(0);
+        for (extra) |f| {
+            const v: u32 = @intCast(@intFromEnum(f));
+            h.update(std.mem.asBytes(&v));
+        }
+        return h.final();
+    }
+
+    /// Look up or compile a TGSI shader into a cached Metal library/function.
+    /// Negative-caches failed compilations so broken or unsupported shaders
+    /// never re-invoke TGSI translation or Metal's compiler on later draws.
+    fn getOrCompileShader(
+        self: *GpuDevice,
+        r: *virgl.Renderer,
+        tgsi_text: []const u8,
+    ) ?metal.Function {
+        if (self.shader_cache.get(tgsi_text)) |entry| {
+            if (entry.failed) return null;
+            return if (entry.compiled) |c| c.func else null;
+        }
+
+        // Bound cache size against malicious guest shader spam.
+        if (self.shader_cache.count() >= MAX_COMPILED_SHADERS) {
+            r.waitIdle();
+            self.clearPipelines();
+            self.clearShaderCache();
+        }
+
+        self.shader_compile_attempts += 1;
+        const owned_key = self.alloc.dupe(u8, tgsi_text) catch return null;
+        errdefer self.alloc.free(owned_key);
+
+        var msl = self.translateShader(tgsi_text) catch |err| {
+            log.warn("shader TGSI translation FAILED: {}", .{err});
+            self.shader_cache.put(owned_key, .{ .failed = true }) catch {
+                self.alloc.free(owned_key);
+            };
+            return null;
+        };
+        defer msl.deinit(self.alloc);
+
+        const entry_name: [*:0]const u8 = if (msl.stage == .vertex) "vs_main" else "fs_main";
+        const compiled = r.compileShaderFunction(msl.source, entry_name) catch |err| {
+            log.warn("shader Metal compile FAILED: {}", .{err});
+            self.shader_cache.put(owned_key, .{ .failed = true }) catch {
+                self.alloc.free(owned_key);
+            };
+            return null;
+        };
+
+        self.shader_cache.put(owned_key, .{ .compiled = compiled, .failed = false }) catch {
+            compiled.release();
+            self.alloc.free(owned_key);
+            return null;
+        };
+        return compiled.func;
+    }
+
     /// Build (or fetch from cache) a real Metal pipeline from the context's
     /// currently bound vertex/fragment shaders and vertex_elements, targeting
     /// `target_handle`'s format. Returns null if anything needed is missing or
@@ -1074,8 +1303,7 @@ pub const GpuDevice = struct {
         // NOTE: niri's vertex shaders DO declare attributes (IN[0]/IN[1] ->
         // [[attribute(0/1)]]), so a pipeline without a vertex descriptor is
         // rejected by Metal. Building one anyway just fails ~145x per frame,
-        // so keep requiring the vertex_elements object and report its absence
-        // — tracking down why the guest never binds one is the open item.
+        // so keep requiring the vertex_elements object and report its absence.
         const ve_h = ctx.bound.vertex_elements orelse
             return stats.noPipeline("no bound vertex_elements (VS uses attributes)");
         const target = r.getTarget(target_handle) orelse return stats.noPipeline("no metal target");
@@ -1092,15 +1320,34 @@ pub const GpuDevice = struct {
         }
 
         const key = PipelineKey{
-            .vs = vs_h,
-            .fs = fs_h,
-            .ve = ve_h,
+            .ctx_id = ctx.id,
+            .vs_gen = ctx.bound_vs_gen,
+            .fs_gen = ctx.bound_fs_gen,
+            .ve_gen = ctx.bound_ve_gen,
+            .blend_gen = ctx.bound_blend_gen,
             .fmt = @intCast(@intFromEnum(target.format)),
+            .extra_fmts_hash = hashExtraFormats(extra_fmt[0..n_extra]),
+            .vbo_strides_hash = hashActiveVboStrides(ctx),
             .has_depth = has_depth,
-            .blend = ctx.bound.blend orelse 0,
             .nr_cbufs = @intCast(1 + n_extra),
         };
-        if (self.pipelines.get(key)) |pso| return pso;
+
+        // 1-entry MRU fast path for consecutive draws with identical state.
+        if (self.last_pipeline_key) |lk| {
+            if (std.meta.eql(lk, key)) return self.last_pipeline;
+        }
+
+        if (self.pipelines.get(key)) |maybe_pso| {
+            self.last_pipeline_key = key;
+            self.last_pipeline = maybe_pso;
+            return maybe_pso;
+        }
+
+        // Bound cache size against guest permutation spam.
+        if (self.pipelines.count() >= MAX_CACHED_PIPELINES) {
+            r.waitIdle();
+            self.clearPipelines();
+        }
 
         const vs = ctx.shaders.get(vs_h) orelse return stats.noPipeline("vs handle not in shader table");
         const fs = ctx.shaders.get(fs_h) orelse return stats.noPipeline("fs handle not in shader table");
@@ -1108,15 +1355,31 @@ pub const GpuDevice = struct {
         const fs_text = fs.tgsi_text orelse return stats.noPipeline("fs has no tgsi text");
         const ve = ctx.vertex_elements.get(ve_h) orelse return stats.noPipeline("ve handle not in table");
 
-        const pso = self.buildTranslatedPipeline(r, vs_text, fs_text, ve, ctx, target.format, has_depth, extra_fmt[0..n_extra]) catch |err| {
+        self.pipeline_build_attempts += 1;
+        const pso_opt: ?metal.RenderPipelineState = self.buildTranslatedPipeline(
+            r,
+            vs_text,
+            fs_text,
+            ve,
+            ctx,
+            target.format,
+            has_depth,
+            extra_fmt[0..n_extra],
+        ) catch |err| blk: {
             log.warn("translated pipeline build FAILED: {}", .{err});
-            return stats.noPipeline("pipeline build error");
+            _ = stats.noPipeline("pipeline build error");
+            break :blk null;
         };
-        self.pipelines.put(key, pso) catch {
-            pso.release();
+
+        // Cache both successes AND failures (null = negative cache entry) so a
+        // failing shader/layout combination never recompiles on every draw.
+        self.pipelines.put(key, pso_opt) catch {
+            if (pso_opt) |p| p.release();
             return null;
         };
-        return pso;
+        self.last_pipeline_key = key;
+        self.last_pipeline = pso_opt;
+        return pso_opt;
     }
 
     fn buildTranslatedPipeline(
@@ -1130,20 +1393,30 @@ pub const GpuDevice = struct {
         has_depth: bool,
         extra_formats: []const metal.MTLPixelFormat,
     ) !metal.RenderPipelineState {
-        var vmsl = try self.translateShader(vs_text);
-        defer vmsl.deinit(self.alloc);
-        var fmsl = try self.translateShader(fs_text);
-        defer fmsl.deinit(self.alloc);
+        // Optional shader pair dump (only when BOBRVM_DUMP_SHADERS is set).
+        if (stats.dumpDir() != null) {
+            if (self.translateShader(vs_text)) |vmsl_tmp| {
+                var vmsl = vmsl_tmp;
+                defer vmsl.deinit(self.alloc);
+                if (self.translateShader(fs_text)) |fmsl_tmp| {
+                    var fmsl = fmsl_tmp;
+                    defer fmsl.deinit(self.alloc);
+                    stats.dumpShaderPair(vs_text, vmsl.source, fs_text, fmsl.source);
+                } else |_| {}
+            } else |_| {}
+        }
 
-        // BOBRVM_DUMP_SHADERS=<dir>: write each translated pair (guest TGSI +
-        // the MSL we generate) so a wrong-pixels bug can be read off the
-        // source instead of guessed at.
-        stats.dumpShaderPair(vs_text, vmsl.source, fs_text, fmsl.source);
+        const vfn = self.getOrCompileShader(r, vs_text) orelse return error.ShaderCompileFailed;
+        // Retain `vfn` locally across the `fs_text` lookup so a shader_cache
+        // eviction during FS compilation cannot free `vfn` before PSO creation.
+        metal.retainObj(vfn.ptr);
+        defer vfn.release();
+        const ffn = self.getOrCompileShader(r, fs_text) orelse return error.ShaderCompileFailed;
+        metal.retainObj(ffn.ptr);
+        defer ffn.release();
 
         // Vertex layout from vertex_elements. Each element names the
-        // vertex-buffer SLOT it reads from and may advance per-instance —
-        // hardcoding slot 0 collapsed a compositor's per-quad attributes onto
-        // the per-vertex buffer, so its quads degenerated to single pixels.
+        // vertex-buffer SLOT it reads from and may advance per-instance.
         var attrs: [16]virgl.Renderer.VertexAttr = undefined;
         var layouts: [16]virgl.Renderer.VertexLayout = undefined;
         var n_layouts: usize = 0;
@@ -1179,11 +1452,9 @@ pub const GpuDevice = struct {
                 n_layouts += 1;
             }
         }
-        return r.buildPipeline(
-            vmsl.source,
-            "vs_main",
-            fmsl.source,
-            "fs_main",
+        return r.buildPipelineFromFunctions(
+            vfn,
+            ffn,
             attrs[0..n],
             layouts[0..n_layouts],
             format,
@@ -2780,6 +3051,241 @@ test "GpuDevice routes a guest clear command stream to Metal" {
     try std.testing.expectApproxEqAbs(@as(f32, 128), @as(f32, @floatFromInt(buf[center + 1])), 2.0); // G ~0.5
     try std.testing.expectApproxEqAbs(@as(f32, 64), @as(f32, @floatFromInt(buf[center + 0])), 2.0); // B ~0.25
     try std.testing.expectEqual(@as(u8, 255), buf[center + 3]); // A
+}
+
+test "GpuDevice caches compiled shaders across blend permutations and negative-caches failures" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gpu = GpuDevice.init(alloc);
+    defer gpu.deinit();
+
+    const rt: u32 = 10;
+    const vbuf: u32 = 30;
+    try gpu.createResourceRecord(.{
+        .handle = rt,
+        .target = .texture_2d,
+        .format = .b8g8r8a8_unorm,
+        .width = 32,
+        .height = 32,
+        .depth = 1,
+        .array_size = 1,
+        .last_level = 0,
+        .nr_samples = 0,
+        .flags = 0,
+        .bind = PipeBind.render_target,
+    });
+    try gpu.createResourceRecord(.{
+        .handle = vbuf,
+        .target = .buffer,
+        .format = .none,
+        .width = 24,
+        .height = 0,
+        .depth = 1,
+        .array_size = 1,
+        .last_level = 0,
+        .nr_samples = 0,
+        .flags = 0,
+        .bind = PipeBind.vertex_buffer,
+    });
+    if (gpu.renderer == null) return error.SkipZigTest;
+
+    const verts = [_][2]f32{ .{ -0.9, -0.9 }, .{ 0.9, -0.9 }, .{ 0.0, 0.9 } };
+    try std.testing.expect(gpu.uploadToBuffer(vbuf, 0, std.mem.sliceAsBytes(&verts)));
+    try gpu.createContextId(1);
+
+    const vs_ok = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n0: MOV OUT[0], IN[0]\n1: END\n";
+    const fs_ok = "FRAG\nDCL OUT[0], COLOR\nIMM[0] FLT32 { 1.0, 0.0, 0.0, 1.0 }\n0: MOV OUT[0], IMM[0]\n1: END\n";
+    // Malformed shader (missing operand) triggers translation failure -> negative cache.
+    const fs_bad = "FRAG\nDCL OUT[0], COLOR\n0: MOV OUT[0]\n1: END\n";
+
+    var storage: [1024]u32 = undefined;
+    var b = TestCommandBuilder{ .buf = &storage };
+    b.shader(50, vs_ok);
+    b.shader(51, fs_ok);
+    b.shader(52, fs_bad);
+    b.cmd(1, 5, 5); // vertex_elements
+    b.w(53);
+    b.w(0);
+    b.w(0);
+    b.w(0);
+    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.cmd(1, 1, 4); // blend state 70 (disabled)
+    b.w(70);
+    b.w(0);
+    b.w(0);
+    b.w(0xf << 27);
+    b.cmd(1, 1, 4); // blend state 71 (enabled)
+    b.w(71);
+    b.w(0);
+    b.w(0);
+    b.w(1 | (0x01 << 4) | (0x01 << 9) | (0x01 << 17) | (0x01 << 22) | (0xf << 27));
+    b.cmd(1, 8, 3); // surface 60
+    b.w(60);
+    b.w(rt);
+    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.cmd(5, 0, 3); // set_framebuffer
+    b.w(1);
+    b.w(0);
+    b.w(60);
+    b.cmd(6, 0, 3); // set_vertex_buffers
+    b.w(8);
+    b.w(0);
+    b.w(vbuf);
+    b.cmd(2, 5, 1); // bind ve
+    b.w(53);
+    b.cmd(31, 0, 2); // bind vs_ok
+    b.w(50);
+    b.w(0);
+    b.cmd(31, 0, 2); // bind fs_ok
+    b.w(51);
+    b.w(0);
+
+    // Draw with blend 70, then blend 71: builds 2 PSOs but compiles VS+FS only ONCE (2 shader compiles).
+    b.cmd(2, 1, 1);
+    b.w(70);
+    b.cmd(8, 0, 12);
+    b.w(0);
+    b.w(3);
+    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    for (0..9) |_| b.w(0);
+
+    b.cmd(2, 1, 1);
+    b.w(71);
+    b.cmd(8, 0, 12);
+    b.w(0);
+    b.w(3);
+    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    for (0..9) |_| b.w(0);
+
+    // Switch to malformed fs_bad and draw 10 times: must attempt compile/build only ONCE!
+    b.cmd(31, 0, 2);
+    b.w(52);
+    b.w(0);
+    for (0..10) |_| {
+        b.cmd(8, 0, 12);
+        b.w(0);
+        b.w(3);
+        b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+        for (0..9) |_| b.w(0);
+    }
+
+    try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
+
+    // 3 unique shaders compiled/attempted (vs_ok, fs_ok, fs_bad), NOT 4 or 22.
+    try std.testing.expectEqual(@as(u64, 3), gpu.shader_compile_attempts);
+    // 3 unique pipeline keys built/attempted (blend70, blend71, bad), NOT 12.
+    try std.testing.expectEqual(@as(u64, 3), gpu.pipeline_build_attempts);
+
+    // Context destruction evicts its pipelines; removeResource releases GPU backing.
+    gpu.destroyContextId(1);
+    try std.testing.expectEqual(@as(usize, 0), gpu.pipelines.count());
+    gpu.removeResource(rt);
+    gpu.removeResource(vbuf);
+    try std.testing.expect(gpu.renderer.?.getTarget(rt) == null);
+    try std.testing.expect(gpu.renderer.?.getBuffer(vbuf) == null);
+}
+
+test "GpuDevice depth-only clear preserves color attachment" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gpu = GpuDevice.init(alloc);
+    defer gpu.deinit();
+
+    const rt: u32 = 10;
+    const zres: u32 = 11;
+    try gpu.createResourceRecord(.{
+        .handle = rt,
+        .target = .texture_2d,
+        .format = .b8g8r8a8_unorm,
+        .width = 16,
+        .height = 16,
+        .depth = 1,
+        .array_size = 1,
+        .last_level = 0,
+        .nr_samples = 0,
+        .flags = 0,
+        .bind = PipeBind.render_target,
+    });
+    try gpu.createResourceRecord(.{
+        .handle = zres,
+        .target = .texture_2d,
+        .format = .none,
+        .width = 16,
+        .height = 16,
+        .depth = 1,
+        .array_size = 1,
+        .last_level = 0,
+        .nr_samples = 0,
+        .flags = 0,
+        .bind = PipeBind.depth_stencil,
+    });
+    if (gpu.renderer == null) return error.SkipZigTest;
+    try gpu.createContextId(1);
+
+    var storage: [128]u32 = undefined;
+    var b = TestCommandBuilder{ .buf = &storage };
+    b.cmd(1, 8, 3); // color surface 60
+    b.w(60);
+    b.w(rt);
+    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.cmd(1, 8, 3); // depth surface 61
+    b.w(61);
+    b.w(zres);
+    b.w(0);
+    b.cmd(5, 0, 3); // set_framebuffer
+    b.w(1);
+    b.w(61);
+    b.w(60);
+    // First: clear color0 to solid RED (flags = color0 = 4).
+    b.cmd(7, 0, 8);
+    b.w(4);
+    b.f(1.0);
+    b.f(0.0);
+    b.f(0.0);
+    b.f(1.0);
+    b.w(0);
+    b.w(0x3FF00000);
+    b.w(0);
+    // Second: clear DEPTH ONLY (flags = depth = 1) with green color payload.
+    // Must NOT overwrite color0 with green!
+    b.cmd(7, 0, 8);
+    b.w(1);
+    b.f(0.0);
+    b.f(1.0);
+    b.f(0.0);
+    b.f(1.0);
+    b.w(0);
+    b.w(0x3FF00000);
+    b.w(0);
+
+    try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
+
+    var px: [16 * 16 * 4]u8 = undefined;
+    try std.testing.expect(gpu.readbackResource(rt, &px));
+    // Must remain RED (BGRA: B<40, G<40, R>200).
+    try std.testing.expect(px[2] > 200 and px[1] < 40 and px[0] < 40);
+}
+
+test "GpuDevice resource_create_3d with stride-overflowing width does not panic" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var gpu = GpuDevice.init(alloc);
+    defer gpu.deinit();
+
+    var res: [44]u8 = .{0} ** 44;
+    std.mem.writeInt(u32, res[0..4], 99, .little);
+    res[4] = @intFromEnum(virgl.context.ResourceTarget.texture_2d);
+    std.mem.writeInt(u32, res[8..12], @intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm), .little);
+    std.mem.writeInt(u32, res[12..16], PipeBind.render_target, .little);
+    std.mem.writeInt(u32, res[16..20], 0x3fff_fffd, .little);
+    std.mem.writeInt(u32, res[20..24], 1, .little);
+    std.mem.writeInt(u32, res[24..28], 1, .little);
+    std.mem.writeInt(u32, res[28..32], 1, .little);
+    try gpu.processCommand(.resource_create_3d, &res);
+
+    if (gpu.renderer) |*r| {
+        try std.testing.expect(r.getTarget(99) == null);
+    }
 }
 
 test {

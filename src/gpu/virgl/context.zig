@@ -50,6 +50,8 @@ pub const ResourceTarget = enum(u8) {
 pub const Shader = struct {
     handle: ObjectHandle,
     shader_type: proto.ShaderType,
+    /// Monotonic generation distinguishing recreated objects at the same handle.
+    gen: u64 = 0,
     /// Owned TGSI text (as dumped by the guest mesa driver), translated to
     /// MSL when a pipeline is built. Null if not captured.
     tgsi_text: ?[]u8 = null,
@@ -146,6 +148,13 @@ pub const Context = struct {
 
     // Current bound state
     bound: BoundState,
+    /// Cached monotonic generations for currently bound pipeline-key objects,
+    /// avoiding hash-map lookups on every draw_vbo.
+    bound_vs_gen: u64 = 0,
+    bound_fs_gen: u64 = 0,
+    bound_ve_gen: u64 = 0,
+    bound_blend_gen: u64 = 0,
+    next_obj_gen: u64 = 1,
     framebuffer: FramebufferState,
     viewports: [16]ViewportState,
     scissors: [16]ScissorState,
@@ -157,6 +166,8 @@ pub const Context = struct {
     vbo_handles: [16]ResourceHandle,
     vbo_strides: [16]u32,
     vbo_offsets: [16]u32,
+    /// Bitmask of non-zero VBO slots (bit `i` set iff `vbo_handles[i] != 0`).
+    vbo_mask: u16 = 0,
 
     // Index buffer
     index_buffer: ResourceHandle,
@@ -171,6 +182,8 @@ pub const Context = struct {
     ubo_handles: [6][16]ResourceHandle,
     ubo_offsets: [6][16]u32,
     ubo_sizes: [6][16]u32,
+    /// Per-stage bitmask of non-zero UBO slots (bit `d` set iff `ubo_handles[s][d] != 0`).
+    ubo_mask: [6]u16 = .{0} ** 6,
 
     // Inline constants (set_constant_buffer): raw little-endian float
     // words per stage (0 = vertex, 1 = fragment; other stages accepted
@@ -244,6 +257,12 @@ pub const Context = struct {
         self.ubo_handles[stage][index] = handle;
         self.ubo_offsets[stage][index] = offset;
         self.ubo_sizes[stage][index] = size;
+        const bit: u16 = @as(u16, 1) << @intCast(index);
+        if (handle != 0) {
+            self.ubo_mask[stage] |= bit;
+        } else {
+            self.ubo_mask[stage] &= ~bit;
+        }
     }
 
     /// Record a sampler view (texture binding descriptor).
@@ -288,9 +307,19 @@ pub const Context = struct {
     // Object Creation
     // =========================================================================
 
+    fn allocGen(self: *Context) u64 {
+        const g = self.next_obj_gen;
+        self.next_obj_gen += 1;
+        return g;
+    }
+
     pub fn createBlendState(self: *Context, handle: ObjectHandle, data: []const u32) Error!void {
-        const blend = state.BlendState.parse(handle, data);
+        var blend = state.BlendState.parse(handle, data);
+        blend.gen = self.allocGen();
         try self.blend_states.put(handle, blend);
+        if (self.bound.blend != null and self.bound.blend.? == handle) {
+            self.bound_blend_gen = blend.gen;
+        }
     }
 
     pub fn createRasterizerState(self: *Context, handle: ObjectHandle, data: []const u32) Error!void {
@@ -309,8 +338,12 @@ pub const Context = struct {
     }
 
     pub fn createVertexElements(self: *Context, handle: ObjectHandle, data: []const u32) Error!void {
-        const ve = state.VertexElementsState.parse(handle, data);
+        var ve = state.VertexElementsState.parse(handle, data);
+        ve.gen = self.allocGen();
         try self.vertex_elements.put(handle, ve);
+        if (self.bound.vertex_elements != null and self.bound.vertex_elements.? == handle) {
+            self.bound_ve_gen = ve.gen;
+        }
     }
 
     /// Capture a shader from its packed TGSI text words (4 chars/word,
@@ -324,14 +357,18 @@ pub const Context = struct {
         errdefer self.alloc.free(text);
 
         const stage = detectStage(text);
+        const gen = self.allocGen();
         if (self.shaders.fetchRemove(handle)) |old| {
             if (old.value.tgsi_text) |t| self.alloc.free(t);
         }
         try self.shaders.put(handle, .{
             .handle = handle,
             .shader_type = stage,
+            .gen = gen,
             .tgsi_text = text,
         });
+        if (self.bound.vs != null and self.bound.vs.? == handle) self.bound_vs_gen = gen;
+        if (self.bound.fs != null and self.bound.fs.? == handle) self.bound_fs_gen = gen;
     }
 
     pub fn createSurface(self: *Context, handle: ObjectHandle, resource: ResourceHandle, format: proto.Format) Error!void {
@@ -350,7 +387,13 @@ pub const Context = struct {
     // =========================================================================
 
     pub fn bindBlendState(self: *Context, handle: ObjectHandle) void {
-        self.bound.blend = if (handle != 0) handle else null;
+        if (handle != 0) {
+            self.bound.blend = handle;
+            self.bound_blend_gen = if (self.blend_states.get(handle)) |b| b.gen else 0;
+        } else {
+            self.bound.blend = null;
+            self.bound_blend_gen = 0;
+        }
     }
 
     pub fn bindRasterizerState(self: *Context, handle: ObjectHandle) void {
@@ -362,14 +405,27 @@ pub const Context = struct {
     }
 
     pub fn bindVertexElements(self: *Context, handle: ObjectHandle) void {
-        self.bound.vertex_elements = if (handle != 0) handle else null;
+        if (handle != 0) {
+            self.bound.vertex_elements = handle;
+            self.bound_ve_gen = if (self.vertex_elements.get(handle)) |ve| ve.gen else 0;
+        } else {
+            self.bound.vertex_elements = null;
+            self.bound_ve_gen = 0;
+        }
     }
 
     pub fn bindShader(self: *Context, shader_type: proto.ShaderType, handle: ObjectHandle) void {
         const h = if (handle != 0) handle else null;
+        const gen: u64 = if (h) |sh_h| (if (self.shaders.get(sh_h)) |sh| sh.gen else 0) else 0;
         switch (shader_type) {
-            .vertex => self.bound.vs = h,
-            .fragment => self.bound.fs = h,
+            .vertex => {
+                self.bound.vs = h;
+                self.bound_vs_gen = gen;
+            },
+            .fragment => {
+                self.bound.fs = h;
+                self.bound_fs_gen = gen;
+            },
             .geometry => self.bound.gs = h,
             .tess_ctrl => self.bound.tcs = h,
             .tess_eval => self.bound.tes = h,
@@ -384,14 +440,34 @@ pub const Context = struct {
 
     pub fn destroyObject(self: *Context, obj_type: proto.ObjectType, handle: ObjectHandle) void {
         switch (obj_type) {
-            .blend => _ = self.blend_states.remove(handle),
+            .blend => {
+                _ = self.blend_states.remove(handle);
+                if (self.bound.blend != null and self.bound.blend.? == handle) {
+                    self.bound.blend = null;
+                    self.bound_blend_gen = 0;
+                }
+            },
             .rasterizer => _ = self.rasterizer_states.remove(handle),
             .dsa => _ = self.dsa_states.remove(handle),
             .sampler_state => _ = self.sampler_states.remove(handle),
-            .vertex_elements => _ = self.vertex_elements.remove(handle),
+            .vertex_elements => {
+                _ = self.vertex_elements.remove(handle);
+                if (self.bound.vertex_elements != null and self.bound.vertex_elements.? == handle) {
+                    self.bound.vertex_elements = null;
+                    self.bound_ve_gen = 0;
+                }
+            },
             .shader => {
                 if (self.shaders.fetchRemove(handle)) |old| {
                     if (old.value.tgsi_text) |t| self.alloc.free(t);
+                }
+                if (self.bound.vs != null and self.bound.vs.? == handle) {
+                    self.bound.vs = null;
+                    self.bound_vs_gen = 0;
+                }
+                if (self.bound.fs != null and self.bound.fs.? == handle) {
+                    self.bound.fs = null;
+                    self.bound_fs_gen = 0;
                 }
             },
             .surface => _ = self.surfaces.remove(handle),
@@ -441,6 +517,12 @@ pub const Context = struct {
             self.vbo_handles[index] = handle;
             self.vbo_strides[index] = stride;
             self.vbo_offsets[index] = offset;
+            const bit: u16 = @as(u16, 1) << @intCast(index);
+            if (handle != 0) {
+                self.vbo_mask |= bit;
+            } else {
+                self.vbo_mask &= ~bit;
+            }
         }
     }
 
