@@ -4,10 +4,12 @@ const protocol = @import("protocol.zig");
 pub const Media = @import("optical.zig");
 
 media: Media,
+/// USB Mass Storage BOT §4.1.1 requires 12+ uppercase hex digits (`[0-9A-F]`),
+/// distinct per simultaneously attached optical drive.
+serial: []const u8 = "B0B200000001",
 
 pub const product_id = 0x1012;
 pub const product = "USB DVD-ROM";
-pub const serial = "BOBRVM-DVD-1";
 pub const speed = 3;
 
 pub fn reset(self: *OpticalDevice) void {

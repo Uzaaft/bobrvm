@@ -223,6 +223,10 @@ typedef struct {
     bool enable_usb;
     /** Expose disk2_path as read-only USB optical media; requires enable_usb. */
     bool disk2_optical;
+    /** Additional read-only USB optical media (port 4); requires enable_usb. */
+    const char* disk3_optical_path;
+    /** Additional read-only USB optical media (port 5); requires enable_usb. */
+    const char* disk4_optical_path;
 } bobrvm_vm_config_s;
 
 /** Actual listening port for a configured slot, or zero when unavailable. */
@@ -484,6 +488,31 @@ void bobrvm_surface_set_focus(bobrvm_surface_t surface, bool focused);
 
 /** Encode and present a frame from the CVDisplayLink callback. */
 void bobrvm_surface_draw(bobrvm_surface_t surface);
+
+/**
+ * Cap the surface presentation rate in frames per second.
+ * Zero disables the limit (uncapped).
+ */
+void bobrvm_surface_set_fps_limit(bobrvm_surface_t surface, uint32_t max_fps);
+
+/** Current presented frame rate over a rolling 1s window (0 when idle >1.5s). */
+uint32_t bobrvm_surface_fps(bobrvm_surface_t surface);
+
+/** Smoothed presentation duration in microseconds (0 when idle >1.5s). */
+uint32_t bobrvm_surface_frame_time_us(bobrvm_surface_t surface);
+
+/**
+ * Copy the current guest scanout as tightly-packed 32-bit RGBA pixels.
+ * When out_rgba is NULL, writes the active scanout dimensions into out_width
+ * and out_height and returns true if a scanout is available.
+ */
+bool bobrvm_surface_copy_rgba(
+    bobrvm_surface_t surface,
+    uint8_t* out_rgba,
+    size_t out_len,
+    uint32_t* out_width,
+    uint32_t* out_height
+);
 
 /* Input routed from Swift to Zig. */
 

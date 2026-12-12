@@ -180,6 +180,8 @@ public struct VMConfig {
     public var nvmeStorage: Bool
     public var usbEnabled: Bool
     public var opticalMedia: Bool
+    public var disk3OpticalPath: String?
+    public var disk4OpticalPath: String?
 
     public init(
         memoryBytes: UInt64? = nil,
@@ -208,7 +210,9 @@ public struct VMConfig {
         ramfbEnabled: Bool = false,
         nvmeStorage: Bool = false,
         usbEnabled: Bool = false,
-        opticalMedia: Bool = false
+        opticalMedia: Bool = false,
+        disk3OpticalPath: String? = nil,
+        disk4OpticalPath: String? = nil
     ) {
         let defaults = bobrvm_vm_config_defaults()
         self.memoryBytes = memoryBytes ?? defaults.memory_bytes
@@ -245,6 +249,8 @@ public struct VMConfig {
         self.nvmeStorage = nvmeStorage
         self.usbEnabled = usbEnabled
         self.opticalMedia = opticalMedia
+        self.disk3OpticalPath = disk3OpticalPath
+        self.disk4OpticalPath = disk4OpticalPath
     }
 
     public func validate() throws {
@@ -316,7 +322,13 @@ public struct VMConfig {
                                     config.disk2_path = isoPtr
                                     return try withOptionalCString(sharedFolderPath) { sharePtr in
                                         config.shared_dir = sharePtr
-                                        return try withUnsafePointer(to: &config) { try body($0) }
+                                        return try withOptionalCString(disk3OpticalPath) { disk3Ptr in
+                                            config.disk3_optical_path = disk3Ptr
+                                            return try withOptionalCString(disk4OpticalPath) { disk4Ptr in
+                                                config.disk4_optical_path = disk4Ptr
+                                                return try withUnsafePointer(to: &config) { try body($0) }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -768,6 +780,10 @@ public final class VM: ObservableObject {
         guard result.rawValue == BOBRVM_OK.rawValue else {
             throw BobrvmError(code: Int32(result.rawValue))
         }
+    }
+
+    public func writeConsole(_ data: Data) throws {
+        try sendConsoleInput(data)
     }
 
     public func resizeConsole(columns: UInt16, rows: UInt16) throws {
@@ -1587,6 +1603,74 @@ public final class Surface {
     public func draw() {
         guard let h = handle else { return }
         bobrvm_surface_draw(h)
+    }
+
+    public func setFpsLimit(_ maxFps: UInt32) {
+        guard let h = handle else { return }
+        bobrvm_surface_set_fps_limit(h, maxFps)
+    }
+
+    public var currentFPS: UInt32 {
+        guard let h = handle else { return 0 }
+        return bobrvm_surface_fps(h)
+    }
+
+    public var frameTimeMicroseconds: UInt32 {
+        guard let h = handle else { return 0 }
+        return bobrvm_surface_frame_time_us(h)
+    }
+
+    public func captureScreenshot() -> CGImage? {
+        guard let h = handle else { return nil }
+        var width: UInt32 = 0
+        var height: UInt32 = 0
+        for _ in 0..<2 {
+            guard bobrvm_surface_copy_rgba(h, nil, 0, &width, &height),
+                width > 0, height > 0
+            else {
+                return nil
+            }
+            let (pixelCount, overflow1) = Int(width).multipliedReportingOverflow(by: Int(height))
+            guard !overflow1 else { return nil }
+            let (byteCount, overflow2) = pixelCount.multipliedReportingOverflow(by: 4)
+            guard !overflow2, byteCount > 0 else { return nil }
+
+            var rgba = Data(count: byteCount)
+            var actualWidth: UInt32 = 0
+            var actualHeight: UInt32 = 0
+            let copied = rgba.withUnsafeMutableBytes { rawBuffer -> Bool in
+                guard let base = rawBuffer.bindMemory(to: UInt8.self).baseAddress else {
+                    return false
+                }
+                return bobrvm_surface_copy_rgba(h, base, byteCount, &actualWidth, &actualHeight)
+            }
+            if copied, actualWidth > 0, actualHeight > 0 {
+                let bytesPerRow = Int(actualWidth) * 4
+                let actualBytes = bytesPerRow * Int(actualHeight)
+                guard actualBytes <= rgba.count else { continue }
+                let imageData = actualBytes == rgba.count ? rgba : Data(rgba.prefix(actualBytes))
+                guard let provider = CGDataProvider(data: imageData as CFData) else {
+                    return nil
+                }
+                let colorSpace =
+                    CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+                let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue)
+                return CGImage(
+                    width: Int(actualWidth),
+                    height: Int(actualHeight),
+                    bitsPerComponent: 8,
+                    bitsPerPixel: 32,
+                    bytesPerRow: bytesPerRow,
+                    space: colorSpace,
+                    bitmapInfo: bitmapInfo,
+                    provider: provider,
+                    decode: nil,
+                    shouldInterpolate: true,
+                    intent: .defaultIntent
+                )
+            }
+        }
+        return nil
     }
 
     public func sendKey(_ event: KeyEvent) {

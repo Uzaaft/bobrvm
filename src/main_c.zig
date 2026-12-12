@@ -549,6 +549,34 @@ pub export fn bobrvm_surface_draw(surface: ?*apprt.Surface) void {
     s.draw();
 }
 
+pub export fn bobrvm_surface_set_fps_limit(surface: ?*apprt.Surface, max_fps: u32) void {
+    const s = surface orelse return;
+    s.setFpsLimit(max_fps);
+}
+
+pub export fn bobrvm_surface_fps(surface: ?*apprt.Surface) u32 {
+    const s = surface orelse return 0;
+    return s.currentFps();
+}
+
+pub export fn bobrvm_surface_frame_time_us(surface: ?*apprt.Surface) u32 {
+    const s = surface orelse return 0;
+    return s.frameTimeUs();
+}
+
+pub export fn bobrvm_surface_copy_rgba(
+    surface: ?*apprt.Surface,
+    out_rgba: ?[*]u8,
+    out_len: usize,
+    out_width: ?*u32,
+    out_height: ?*u32,
+) bool {
+    const s = surface orelse return false;
+    const width_ptr = out_width orelse return false;
+    const height_ptr = out_height orelse return false;
+    return s.copyScanoutRgba(out_rgba, out_len, width_ptr, height_ptr);
+}
+
 pub export fn bobrvm_surface_start_renderer(surface: ?*apprt.Surface) c_int {
     const s = surface orelse return 1;
     s.startRenderer() catch return 2;

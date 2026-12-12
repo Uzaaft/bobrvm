@@ -1,4 +1,4 @@
-//! xHCI 1.0, one interrupter, three USB 2 root ports, 32-byte contexts.
+//! xHCI 1.0, one interrupter, five USB 2 root ports, 32-byte contexts.
 //! All entry points run under the machine lock. Guest pointers are validated
 //! through GuestMemory; rings, slots, segments and traversal budgets are bounded.
 //! Register/TRB layout: Intel xHCI specification, chapters 5 and 6.
@@ -41,7 +41,7 @@ slots: [slots_max + 1]Slot = @splat(.{}),
 
 pub const bar_size: u32 = 0x4000;
 const slots_max = 8;
-pub const ports_max = 3;
+pub const ports_max = 5;
 const traversal_max = 256;
 const segments_max = 4;
 const log = std.log.scoped(.xhci);
@@ -676,7 +676,7 @@ const TestRig = struct {
         self.irq_level = false;
         const memory = GuestMemory.bind(TestRig, self, get);
         self.controller = try Xhci.init(std.testing.allocator, memory, .{
-            .{ .keyboard = .{ .implementation = .{} } }, null, null,
+            .{ .keyboard = .{ .implementation = .{} } }, null, null, null, null,
         });
         self.controller.irq = .{ .function = interrupt, .userdata = self };
         self.put(0x1000, .{ .parameter = 0x1100, .status = 16, .control = 0 });
@@ -770,12 +770,76 @@ test "USB root ports describe caller-selected attachments" {
     try rig.init();
     defer rig.deinit();
     const device = rig.controller;
-    device.devices = .{ null, .{ .tablet = .{ .implementation = .{} } }, .{ .keyboard = .{ .implementation = .{} } } };
+    device.devices = .{
+        null,
+        .{ .tablet = .{ .implementation = .{} } },
+        .{ .keyboard = .{ .implementation = .{} } },
+        null,
+        null,
+    };
     device.reset();
     try std.testing.expectEqual(@as(u32, 0), device.portsc[0] & 1);
     try std.testing.expectEqual(@as(u32, 1), device.portsc[1] & 1);
     try std.testing.expectEqual(@as(u32, 1), device.portsc[2] & 1);
     try std.testing.expectEqual(@as(u32, 1), (device.portsc[2] >> 10) & 15);
+    try std.testing.expectEqual(@as(u32, 0), device.portsc[3] & 1);
+    try std.testing.expectEqual(@as(u32, 0), device.portsc[4] & 1);
+}
+
+test "USB xHCI advertises and addresses five root ports" {
+    var rig: TestRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    const hc = rig.controller;
+    hc.devices = .{
+        .{ .keyboard = .{ .implementation = .{} } },
+        .{ .tablet = .{ .implementation = .{} } },
+        null,
+        .{ .keyboard = .{ .implementation = .{} } },
+        .{ .tablet = .{ .implementation = .{} } },
+    };
+    hc.reset();
+
+    // HCSPARAMS1 bits 31:24 report MaxPorts = 5 and Supported Protocol reports 5 ports.
+    try std.testing.expectEqual(@as(u32, 5), (hc.read32(4) >> 24) & 0xff);
+    try std.testing.expectEqual(@as(u32, 5), (hc.read32(0x108) >> 8) & 0xff);
+    try std.testing.expectEqual(@as(u32, 0), hc.read32(0x460) & 1);
+    try std.testing.expectEqual(@as(u32, 1), hc.read32(0x470) & 1);
+    try std.testing.expectEqual(@as(u32, 1), hc.read32(0x480) & 1);
+
+    // Ports 4 and 5 can be reset and addressed; port 6 is rejected.
+    hc.write32(0x470, (1 << 9) | (1 << 4));
+    hc.write32(0x480, (1 << 9) | (1 << 4));
+    try std.testing.expectEqual(@as(u32, 2), hc.read32(0x470) & 2);
+    try std.testing.expectEqual(@as(u32, 2), hc.read32(0x480) & 2);
+
+    hc.dcbaap = 0x2000;
+    hc.slots_enabled = 5;
+    for ([_]u8{ 4, 5 }) |port| {
+        hc.slots[port] = .{ .enabled = true };
+        const dev_ctx_addr: u64 = 0x3000 + @as(u64, port) * 0x400;
+        std.mem.writeInt(u64, rig.bytes[0x2000 + @as(usize, port) * 8 ..][0..8], dev_ctx_addr, .little);
+        const input_addr: usize = 0x6000;
+        @memset(rig.bytes[input_addr..][0..96], 0);
+        rig.bytes[input_addr + 32 + 6] = port;
+        var slot: u8 = port;
+        try std.testing.expectEqual(@as(u8, 1), try hc.commandTrb(.{
+            .parameter = input_addr,
+            .status = 0,
+            .control = (11 << 10) | (@as(u32, port) << 24),
+        }, &slot));
+        try std.testing.expectEqual(port, hc.slots[port].port);
+    }
+
+    // Out-of-range port 6 fails with Parameter Error (17).
+    hc.slots[6] = .{ .enabled = true };
+    rig.bytes[0x6000 + 32 + 6] = 6;
+    var bad_slot: u8 = 6;
+    try std.testing.expectEqual(@as(u8, 17), try hc.commandTrb(.{
+        .parameter = 0x6000,
+        .status = 0,
+        .control = (11 << 10) | (@as(u32, 6) << 24),
+    }, &bad_slot));
 }
 
 test "USB xHCI caches ERST segments and invalidates on ERSTBA/ERSTSZ writes" {

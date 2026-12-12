@@ -1,12 +1,17 @@
 //! Metal render loop and its main-thread mailbox.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
 const metal = @import("../gpu/metal.zig");
 const iosurface = @import("../gpu/iosurface.zig");
 const global = @import("../global.zig");
 
 const log = std.log.scoped(.renderer);
+
+fn monotonicNs() u64 {
+    return @intCast(std.Io.Clock.awake.now(global.io()).nanoseconds);
+}
 
 /// Power of two so wrapping compiles to a mask.
 const MAILBOX_CAPACITY = 64;
@@ -142,6 +147,130 @@ pub const Wakeup = struct {
             s = self.state.load(.acquire);
         }
     }
+
+    /// Wait for notification or until `timeout_ns` elapses.
+    /// Returns true when woken by notify(), false when the timeout expires.
+    pub fn waitTimeout(self: *Wakeup, timeout_ns: u64) bool {
+        if (timeout_ns == 0) {
+            return self.state.cmpxchgStrong(NOTIFIED, IDLE, .acquire, .acquire) == null;
+        }
+        const io = global.io();
+        const clamped_ns: i64 = @intCast(@min(timeout_ns, std.math.maxInt(i64)));
+        const deadline = (std.Io.Timeout{
+            .duration = .{
+                .raw = .{ .nanoseconds = clamped_ns },
+                .clock = .awake,
+            },
+        }).toDeadline(io);
+
+        var s = self.state.load(.acquire);
+        while (true) {
+            if (s == NOTIFIED) {
+                if (self.state.cmpxchgWeak(NOTIFIED, IDLE, .acquire, .acquire)) |v| {
+                    s = v;
+                    continue;
+                }
+                return true;
+            }
+
+            if (self.state.cmpxchgWeak(s, WAITING, .acquire, .acquire)) |v| {
+                s = v;
+                continue;
+            }
+
+            _ = io.futexWaitTimeout(u32, &self.state.raw, WAITING, deadline) catch {};
+            s = self.state.load(.acquire);
+            if (s == NOTIFIED) continue;
+
+            switch (deadline) {
+                .deadline => |d| if (d.untilNow(io).raw.nanoseconds >= 0) {
+                    if (self.state.cmpxchgStrong(WAITING, IDLE, .acquire, .acquire)) |v| {
+                        s = v;
+                        if (s == NOTIFIED) continue;
+                    }
+                    return false;
+                },
+                else => return false,
+            }
+        }
+    }
+};
+
+/// Rolling 1-second presentation rate and smoothed presentation-duration tracker.
+pub const FpsTracker = struct {
+    timestamps_ns: [max_samples]u64 = @splat(0),
+    head: usize = 0,
+    count: usize = 0,
+    last_present_ns: u64 = 0,
+    smoothed_frame_time_us: u32 = 0,
+
+    pub const idle_decay_ns: u64 = 1_500 * std.time.ns_per_ms;
+    const window_ns: u64 = std.time.ns_per_s;
+    const rate_min_span_ns: u64 = 100 * std.time.ns_per_ms;
+    const max_samples: usize = 512;
+
+    pub const Sample = struct {
+        fps: u32,
+        frame_time_us: u32,
+    };
+
+    pub fn reset(self: *FpsTracker) void {
+        self.head = 0;
+        self.count = 0;
+        self.last_present_ns = 0;
+        self.smoothed_frame_time_us = 0;
+    }
+
+    pub fn recordFrame(self: *FpsTracker, now_ns: u64, duration_ns: u64) Sample {
+        if (self.last_present_ns != 0 and now_ns -| self.last_present_ns > idle_decay_ns) {
+            self.head = 0;
+            self.count = 0;
+            self.smoothed_frame_time_us = 0;
+        }
+
+        while (self.count > 0) {
+            const oldest_ns = self.timestamps_ns[self.head];
+            if (now_ns -| oldest_ns <= window_ns) break;
+            self.head = (self.head + 1) % max_samples;
+            self.count -= 1;
+        }
+
+        if (self.count == max_samples) {
+            self.head = (self.head + 1) % max_samples;
+            self.count -= 1;
+        }
+
+        const tail = (self.head + self.count) % max_samples;
+        self.timestamps_ns[tail] = now_ns;
+        self.count += 1;
+        self.last_present_ns = now_ns;
+
+        const duration_us: u32 = @intCast(
+            @min(duration_ns / std.time.ns_per_us, std.math.maxInt(u32)),
+        );
+        if (self.smoothed_frame_time_us == 0) {
+            self.smoothed_frame_time_us = duration_us;
+        } else {
+            const weighted: u64 = @as(u64, self.smoothed_frame_time_us) * 3 + duration_us;
+            self.smoothed_frame_time_us = @intCast(weighted / 4);
+        }
+
+        return .{
+            .fps = self.computeFps(now_ns),
+            .frame_time_us = self.smoothed_frame_time_us,
+        };
+    }
+
+    fn computeFps(self: *const FpsTracker, now_ns: u64) u32 {
+        if (self.count == 0) return 0;
+        if (self.count == 1) return 1;
+        const span_ns = now_ns -| self.timestamps_ns[self.head];
+        if (span_ns < rate_min_span_ns) return @intCast(self.count);
+        const intervals: u128 = @as(u128, self.count - 1);
+        const numerator: u128 = intervals * std.time.ns_per_s + (span_ns / 2);
+        const rate: u128 = numerator / span_ns;
+        return @intCast(@min(rate, std.math.maxInt(u32)));
+    }
 };
 
 /// Renderer thread state.
@@ -161,6 +290,17 @@ pub const RenderThread = struct {
 
     frame_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
+    // Dynamic FPS cap (0 = uncapped) and live presentation telemetry.
+    fps_limit: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    current_fps: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    frame_time_us: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    last_present_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    /// Monotonic start timestamp of the last presented frame (renderer thread only),
+    /// kept separate from `fps_tracker.last_present_ns` so pacing targets
+    /// `max(min_interval_ns, draw_duration_ns)` instead of their sum.
+    last_draw_start_ns: u64 = 0,
+    fps_tracker: FpsTracker = .{},
+
     clear_presented: bool = false,
 
     // maxInt guarantees the first frame draws.
@@ -172,6 +312,12 @@ pub const RenderThread = struct {
     scanout_lock: ?*const fn (?*anyopaque) ?Scanout = null,
     scanout_unlock: ?*const fn (?*anyopaque) void = null,
     scanout_userdata: ?*anyopaque = null,
+
+    // Test-only present hook to exercise pacing and telemetry without Metal.
+    test_present_fn: if (builtin.is_test) ?*const fn (?*anyopaque) bool else void =
+        if (builtin.is_test) null else {},
+    test_present_userdata: if (builtin.is_test) ?*anyopaque else void =
+        if (builtin.is_test) null else {},
 
     pub fn init(
         mtl_device: *anyopaque,
@@ -232,6 +378,12 @@ pub const RenderThread = struct {
 
         self.resetStoppedState(false);
 
+        self.fps_tracker.reset();
+        self.last_draw_start_ns = 0;
+        self.current_fps.store(0, .release);
+        self.frame_time_us.store(0, .release);
+        self.last_present_ns.store(0, .release);
+
         log.debug("renderer thread stopped", .{});
     }
 
@@ -261,10 +413,56 @@ pub const RenderThread = struct {
         self.wakeup.notify();
     }
 
+    /// Cap presentation rate in frames per second (0 = uncapped).
+    pub fn setFpsLimit(self: *RenderThread, max_fps: u32) void {
+        self.fps_limit.store(max_fps, .release);
+        self.wakeup.notify();
+    }
+
+    pub fn fpsLimit(self: *const RenderThread) u32 {
+        return self.fps_limit.load(.acquire);
+    }
+
+    pub fn currentFps(self: *const RenderThread) u32 {
+        return self.currentFpsAt(monotonicNs());
+    }
+
+    pub fn currentFpsAt(self: *const RenderThread, now_ns: u64) u32 {
+        const last_ns = self.last_present_ns.load(.acquire);
+        if (last_ns == 0 or now_ns -| last_ns > FpsTracker.idle_decay_ns) return 0;
+        return self.current_fps.load(.acquire);
+    }
+
+    pub fn frameTimeUs(self: *const RenderThread) u32 {
+        return self.frameTimeUsAt(monotonicNs());
+    }
+
+    pub fn frameTimeUsAt(self: *const RenderThread, now_ns: u64) u32 {
+        const last_ns = self.last_present_ns.load(.acquire);
+        if (last_ns == 0 or now_ns -| last_ns > FpsTracker.idle_decay_ns) return 0;
+        return self.frame_time_us.load(.acquire);
+    }
+
+    pub fn pacingDelayNs(now_ns: u64, last_present_ns: u64, max_fps: u32) u64 {
+        if (max_fps == 0 or last_present_ns == 0) return 0;
+        const min_interval_ns: u64 = std.time.ns_per_s / @as(u64, max_fps);
+        const elapsed_ns = now_ns -| last_present_ns;
+        if (elapsed_ns >= min_interval_ns) return 0;
+        return min_interval_ns - elapsed_ns;
+    }
+
     /// Request immediate frame draw (called from CVDisplayLink or frame callback).
     pub fn requestFrame(self: *RenderThread) void {
         self.frame_requested.store(true, .release);
         self.wakeup.notify();
+    }
+
+    fn recordPresentedFrame(self: *RenderThread, now_ns: u64, duration_ns: u64) void {
+        self.last_draw_start_ns = now_ns -| duration_ns;
+        const sample = self.fps_tracker.recordFrame(now_ns, duration_ns);
+        self.current_fps.store(sample.fps, .release);
+        self.frame_time_us.store(sample.frame_time_us, .release);
+        self.last_present_ns.store(now_ns, .release);
     }
 
     fn threadMain(self: *RenderThread) void {
@@ -277,12 +475,26 @@ pub const RenderThread = struct {
 
     fn runLoop(self: *RenderThread) void {
         while (self.running.load(.acquire)) {
-            // CVDisplayLink requests frames only when the guest presentation
-            // generation changes; mailbox producers wake us for state changes.
-            self.wakeup.wait();
-
             self.drainMailbox();
             if (!self.running.load(.acquire)) return;
+
+            if (!self.frame_requested.load(.acquire)) {
+                self.wakeup.wait();
+                continue;
+            }
+
+            const limit = self.fps_limit.load(.acquire);
+            const delay_ns = pacingDelayNs(
+                monotonicNs(),
+                self.last_draw_start_ns,
+                limit,
+            );
+            if (delay_ns > 0) {
+                // Keep frame_requested armed so the latest dirty frame is
+                // presented once the pacing interval elapses.
+                _ = self.wakeup.waitTimeout(delay_ns);
+                continue;
+            }
 
             if (self.frame_requested.swap(false, .acquire)) {
                 self.drawFrame();
@@ -309,6 +521,17 @@ pub const RenderThread = struct {
     fn drawFrame(self: *RenderThread) void {
         if (self.size.width == 0 or self.size.height == 0) return;
 
+        if (comptime builtin.is_test) {
+            if (self.test_present_fn) |present_fn| {
+                const start_ns = monotonicNs();
+                if (present_fn(self.test_present_userdata)) {
+                    const end_ns = monotonicNs();
+                    self.recordPresentedFrame(end_ns, end_ns -| start_ns);
+                }
+                return;
+            }
+        }
+
         if (self.scanout_lock) |lock_fn| {
             if (lock_fn(self.scanout_userdata)) |scan| {
                 const cursor_gen = if (scan.cursor) |c| c.generation else 0;
@@ -318,6 +541,7 @@ pub const RenderThread = struct {
                     return;
                 }
 
+                const draw_start_ns = monotonicNs();
                 const width = scan.width;
                 const height = scan.height;
                 const src_rect = metal.FrameRenderer.SrcRect{
@@ -373,9 +597,11 @@ pub const RenderThread = struct {
                     cursor_placement,
                 );
                 if (ok) {
+                    const draw_end_ns = monotonicNs();
                     self.clear_presented = false;
                     self.last_generation = generation;
                     self.last_cursor_generation = cursor_gen;
+                    self.recordPresentedFrame(draw_end_ns, draw_end_ns -| draw_start_ns);
                 }
                 return;
             }
@@ -562,4 +788,241 @@ test "RenderThread restart after stop during drawFrame stays alive" {
     try std.testing.expect(rt.running.load(.acquire));
     try std.testing.expectEqual(@as(u32, 2), ctx.calls.load(.acquire));
     rt.stop();
+}
+
+test "Wakeup waitTimeout returns false on expiry and true on notify" {
+    var wakeup = Wakeup{};
+
+    try std.testing.expect(!wakeup.waitTimeout(2 * std.time.ns_per_ms));
+
+    wakeup.notify();
+    try std.testing.expect(wakeup.waitTimeout(100 * std.time.ns_per_ms));
+}
+
+test "FpsTracker tracks rolling 1s FPS, smoothed frame time, and idle reset" {
+    var tracker = FpsTracker{};
+    const step_ns: u64 = std.time.ns_per_s / 60;
+    var now_ns: u64 = 1_000_000_000;
+
+    var last = FpsTracker.Sample{ .fps = 0, .frame_time_us = 0 };
+    for (0..65) |_| {
+        last = tracker.recordFrame(now_ns, 2_000 * std.time.ns_per_us);
+        now_ns += step_ns;
+    }
+
+    try std.testing.expect(last.fps >= 59 and last.fps <= 61);
+    try std.testing.expectEqual(@as(u32, 2_000), last.frame_time_us);
+
+    // EMA smoothing moves 25% toward a new frame duration.
+    const next = tracker.recordFrame(now_ns, 1_000 * std.time.ns_per_us);
+    try std.testing.expectEqual(@as(u32, 1_750), next.frame_time_us);
+
+    // After >1.5s idle, the next frame resets the rolling window cleanly.
+    const after_idle_ns = now_ns + FpsTracker.idle_decay_ns + 1;
+    const resumed = tracker.recordFrame(after_idle_ns, 500 * std.time.ns_per_us);
+    try std.testing.expectEqual(@as(u32, 1), resumed.fps);
+    try std.testing.expectEqual(@as(u32, 500), resumed.frame_time_us);
+}
+
+test "RenderThread pacingDelayNs and idle decay" {
+    try std.testing.expectEqual(@as(u64, 0), RenderThread.pacingDelayNs(100, 50, 0));
+    try std.testing.expectEqual(@as(u64, 0), RenderThread.pacingDelayNs(100, 0, 60));
+
+    const min_interval_30 = std.time.ns_per_s / 30;
+    try std.testing.expectEqual(
+        min_interval_30 - 10_000_000,
+        RenderThread.pacingDelayNs(1_010_000_000, 1_000_000_000, 30),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 0),
+        RenderThread.pacingDelayNs(1_000_000_000 + min_interval_30, 1_000_000_000, 30),
+    );
+
+    var dummy: u32 = 0;
+    const ptr: *anyopaque = @ptrCast(&dummy);
+    var rt = RenderThread.init(ptr, ptr, ptr);
+
+    const t0: u64 = 10 * std.time.ns_per_s;
+    for (0..32) |i| {
+        const ts = t0 + i * (std.time.ns_per_s / 30);
+        rt.recordPresentedFrame(ts, 1_200 * std.time.ns_per_us);
+    }
+    const last_ts = t0 + 31 * (std.time.ns_per_s / 30);
+    try std.testing.expect(rt.currentFpsAt(last_ts + 50 * std.time.ns_per_ms) >= 29);
+    try std.testing.expectEqual(@as(u32, 1_200), rt.frameTimeUsAt(last_ts + 50 * std.time.ns_per_ms));
+
+    // Decays to 0 after >1.5s without a presented frame.
+    const expired_ts = last_ts + FpsTracker.idle_decay_ns + 1;
+    try std.testing.expectEqual(@as(u32, 0), rt.currentFpsAt(expired_ts));
+    try std.testing.expectEqual(@as(u32, 0), rt.frameTimeUsAt(expired_ts));
+}
+
+test "RenderThread paces frames under fps_limit without dropping final dirty frame" {
+    const State = struct {
+        target_generation: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        presented_generation: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        presents: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+        fn present(userdata: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            const target = self.target_generation.load(.acquire);
+            if (target == self.presented_generation.load(.acquire)) return false;
+            self.presented_generation.store(target, .release);
+            _ = self.presents.fetchAdd(1, .acq_rel);
+            return true;
+        }
+    };
+
+    var dummy: u32 = 0;
+    const ptr: *anyopaque = @ptrCast(&dummy);
+    var rt = RenderThread.init(ptr, ptr, ptr);
+    var state = State{};
+    rt.test_present_fn = State.present;
+    rt.test_present_userdata = &state;
+    rt.size = .{ .width = 640, .height = 480 };
+    rt.setFpsLimit(20); // 50ms minimum interval
+
+    try rt.start();
+    defer rt.stop();
+
+    const min_interval_ns: u64 = std.time.ns_per_s / 20;
+    const burst_start_ns = monotonicNs();
+
+    // Ensure the first frame lands before the burst so at least two paced
+    // presents occur even if the scheduler briefly delays thread startup.
+    state.target_generation.store(1, .release);
+    rt.requestFrame();
+    const first_deadline_ns = monotonicNs() + 500 * std.time.ns_per_ms;
+    while (state.presented_generation.load(.acquire) < 1 and monotonicNs() < first_deadline_ns) {
+        std.Io.Clock.Duration.sleep(.{
+            .raw = .{ .nanoseconds = 1 * std.time.ns_per_ms },
+            .clock = .awake,
+        }, global.io()) catch {};
+    }
+
+    // Burst 49 more dirty frame generations rapidly; pacing should coalesce
+    // intermediate generations while guaranteeing the final generation (50) lands.
+    for (2..51) |gen| {
+        state.target_generation.store(@intCast(gen), .release);
+        rt.requestFrame();
+        std.Io.Clock.Duration.sleep(.{
+            .raw = .{ .nanoseconds = 1 * std.time.ns_per_ms },
+            .clock = .awake,
+        }, global.io()) catch {};
+    }
+
+    // Wait up to 500ms for the trailing paced frame to land.
+    const deadline_ns = monotonicNs() + 500 * std.time.ns_per_ms;
+    while (state.presented_generation.load(.acquire) < 50 and monotonicNs() < deadline_ns) {
+        std.Io.Clock.Duration.sleep(.{
+            .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms },
+            .clock = .awake,
+        }, global.io()) catch {};
+    }
+    const total_span_ns = monotonicNs() -| burst_start_ns;
+
+    try std.testing.expectEqual(@as(u32, 50), state.presented_generation.load(.acquire));
+    const presents = state.presents.load(.acquire);
+    const max_expected: u32 = @max(
+        @as(u32, 10),
+        @as(u32, @intCast(total_span_ns / min_interval_ns)) + 3,
+    );
+    try std.testing.expect(presents >= 2);
+    try std.testing.expect(presents <= max_expected);
+    try std.testing.expect(presents < 40);
+    try std.testing.expect(rt.currentFps() > 0);
+}
+
+test "RenderThread paces from draw start so cadence is max(min_interval, draw_duration)" {
+    // Unit check: a 50%-budget draw leaves 50% of the frame interval to sleep, not 100%.
+    {
+        var dummy: u32 = 0;
+        const ptr: *anyopaque = @ptrCast(&dummy);
+        var rt = RenderThread.init(ptr, ptr, ptr);
+        const min_interval_ns: u64 = std.time.ns_per_s / 25; // 40ms
+        const draw_duration_ns: u64 = min_interval_ns / 2; // 20ms
+        const draw_start_ns: u64 = 10 * std.time.ns_per_s;
+        const draw_end_ns: u64 = draw_start_ns + draw_duration_ns;
+
+        rt.recordPresentedFrame(draw_end_ns, draw_duration_ns);
+        try std.testing.expectEqual(draw_start_ns, rt.last_draw_start_ns);
+        try std.testing.expectEqual(draw_end_ns, rt.fps_tracker.last_present_ns);
+        try std.testing.expectEqual(
+            min_interval_ns - draw_duration_ns,
+            RenderThread.pacingDelayNs(draw_end_ns, rt.last_draw_start_ns, 25),
+        );
+
+        // Over-budget draw (125% of interval) yields zero extra pacing delay.
+        const slow_start_ns = draw_end_ns + min_interval_ns;
+        const slow_duration_ns = min_interval_ns + min_interval_ns / 4;
+        const slow_end_ns = slow_start_ns + slow_duration_ns;
+        rt.recordPresentedFrame(slow_end_ns, slow_duration_ns);
+        try std.testing.expectEqual(
+            @as(u64, 0),
+            RenderThread.pacingDelayNs(slow_end_ns, rt.last_draw_start_ns, 25),
+        );
+    }
+
+    // Live render-thread check: 10 FPS cap (100ms interval) with 60ms draw.
+    // 4 presents span 3 intervals (~300ms); pacing from draw_end would take
+    // >= 300ms + total_draw_ns (~480ms nominal) regardless of VM timer jitter.
+    const State = struct {
+        rt: *RenderThread,
+        presents: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        starts_ns: [4]u64 = @splat(0),
+        draw_durations_ns: [4]u64 = @splat(0),
+
+        fn present(userdata: ?*anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            const idx = self.presents.load(.acquire);
+            if (idx >= self.starts_ns.len) return false;
+            const start_ns = monotonicNs();
+            self.starts_ns[idx] = start_ns;
+            std.Io.Clock.Duration.sleep(.{
+                .raw = .{ .nanoseconds = 60 * std.time.ns_per_ms },
+                .clock = .awake,
+            }, global.io()) catch {};
+            const end_ns = monotonicNs();
+            self.draw_durations_ns[idx] = end_ns -| start_ns;
+            const next = idx + 1;
+            self.presents.store(next, .release);
+            if (next < self.starts_ns.len) {
+                self.rt.requestFrame();
+            }
+            return true;
+        }
+    };
+
+    var dummy: u32 = 0;
+    const ptr: *anyopaque = @ptrCast(&dummy);
+    var rt = RenderThread.init(ptr, ptr, ptr);
+    var state = State{ .rt = &rt };
+    rt.test_present_fn = State.present;
+    rt.test_present_userdata = &state;
+    rt.size = .{ .width = 640, .height = 480 };
+    rt.setFpsLimit(10); // 100ms minimum interval
+
+    try rt.start();
+    defer rt.stop();
+    rt.requestFrame();
+
+    const deadline_ns = monotonicNs() + 2_000 * std.time.ns_per_ms;
+    while (state.presents.load(.acquire) < 4 and monotonicNs() < deadline_ns) {
+        std.Io.Clock.Duration.sleep(.{
+            .raw = .{ .nanoseconds = 5 * std.time.ns_per_ms },
+            .clock = .awake,
+        }, global.io()) catch {};
+    }
+
+    try std.testing.expectEqual(@as(u32, 4), state.presents.load(.acquire));
+    const span_ns = state.starts_ns[3] -| state.starts_ns[0];
+    var total_draw_ns: u64 = 0;
+    for (state.draw_durations_ns[0..3]) |dur| {
+        total_draw_ns += dur;
+    }
+    // 3 intervals * 100ms = 300ms. Must still be paced (>=270ms) and must NOT
+    // drift to 3 * 100ms + total_draw_ns (which pacing from draw_end produces).
+    const max_span_ns = (3 * 100 * std.time.ns_per_ms) + total_draw_ns - 60 * std.time.ns_per_ms;
+    try std.testing.expect(span_ns >= 270 * std.time.ns_per_ms);
+    try std.testing.expect(span_ns < max_span_ns);
 }

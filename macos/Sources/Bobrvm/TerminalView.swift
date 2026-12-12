@@ -13,17 +13,25 @@ import SwiftUI
 /// changed bands, clips `draw(_:)` to `dirtyRect`, renders ASCII runs directly
 /// through precomputed glyph tables and `CTFontDrawGlyphs`, and coalesces
 /// continuous output bursts to display refresh rate (~60 Hz).
-final class TerminalView: NSView {
+final class TerminalView: NSView, NSMenuItemValidation {
     private let emulator: TerminalEmulator
     private let metrics: Metrics
     private var cancellable: AnyCancellable?
     private var scrollRowsPending: CGFloat = 0
     private var scaleApplied: CGFloat = 0
 
+    var onInput: ((Data) -> Void)?
+    var onResize: ((UInt16, UInt16) -> Void)?
+
     private var latestFrame: TerminalFrame
     private var hasPendingChanges = false
     private var lastFlushTimeNs: UInt64 = 0
     private var pendingRedrawWorkItem: DispatchWorkItem?
+
+    private var selection: SelectionRange?
+    private var dragAnchorCell: GridPoint?
+    private var dragOriginPoint: CGPoint = .zero
+    private var isDraggingSelection = false
 
     private var glyphBuffer: [CGGlyph] = []
     private var positionBuffer: [CGPoint] = []
@@ -44,9 +52,34 @@ final class TerminalView: NSView {
         let colorKey: UInt32
     }
 
-    init(initialOutput: Data, events: AnyPublisher<ConsoleEvent, Never>) {
+    private struct GridPoint: Equatable, Comparable {
+        var row: Int
+        var col: Int
+
+        static func < (lhs: GridPoint, rhs: GridPoint) -> Bool {
+            lhs.row != rhs.row ? lhs.row < rhs.row : lhs.col < rhs.col
+        }
+    }
+
+    private struct SelectionRange: Equatable {
+        var anchor: GridPoint
+        var focus: GridPoint
+
+        var normalized: (start: GridPoint, end: GridPoint) {
+            anchor <= focus ? (anchor, focus) : (focus, anchor)
+        }
+    }
+
+    init(
+        initialOutput: Data,
+        events: AnyPublisher<ConsoleEvent, Never>,
+        onInput: ((Data) -> Void)? = nil,
+        onResize: ((UInt16, UInt16) -> Void)? = nil
+    ) {
         self.metrics = Metrics(fontSizePoints: Self.fontSizePoints)
         self.emulator = TerminalEmulator(cols: 80, rows: 24)
+        self.onInput = onInput
+        self.onResize = onResize
         self.latestFrame = TerminalFrame.empty(
             background: TerminalEmulator.defaultBackground,
             foreground: TerminalEmulator.defaultForeground
@@ -82,6 +115,20 @@ final class TerminalView: NSView {
 
     override var isOpaque: Bool { true }
 
+    override var acceptsFirstResponder: Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if let window, window.firstResponder === window {
+            window.makeFirstResponder(self)
+        }
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        addCursorRect(bounds, cursor: .iBeam)
+    }
+
     override func layout() {
         super.layout()
         resizeGrid()
@@ -90,6 +137,400 @@ final class TerminalView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         resizeGrid()
+    }
+
+    // MARK: - Keyboard Input & Clipboard
+
+    override func keyDown(with event: NSEvent) {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if flags.contains(.command) {
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            switch key {
+            case "c":
+                if selection != nil {
+                    copy(nil)
+                    return
+                }
+            case "v":
+                paste(nil)
+                return
+            case "a":
+                selectAll(nil)
+                return
+            default:
+                break
+            }
+            super.keyDown(with: event)
+            return
+        }
+
+        guard let payload = Self.encodeKeyEvent(event), !payload.isEmpty else {
+            return
+        }
+        sendUserInput(payload)
+    }
+
+    @objc func copy(_ sender: Any?) {
+        _ = sender
+        guard let selection else { return }
+        let text = extractSelectedText(selection)
+        guard !text.isEmpty else { return }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    @objc func paste(_ sender: Any?) {
+        _ = sender
+        guard onInput != nil,
+            let raw = NSPasteboard.general.string(forType: .string),
+            !raw.isEmpty
+        else { return }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\r")
+            .replacingOccurrences(of: "\n", with: "\r")
+        guard let data = normalized.data(using: .utf8), !data.isEmpty else { return }
+        sendUserInput(data)
+    }
+
+    @objc override func selectAll(_ sender: Any?) {
+        _ = sender
+        guard !latestFrame.rowRuns.isEmpty, latestFrame.cols > 0 else { return }
+        dragAnchorCell = nil
+        isDraggingSelection = false
+        let lastRow = latestFrame.rowRuns.count - 1
+        let lastCol = latestFrame.cols - 1
+        updateSelection(
+            SelectionRange(
+                anchor: GridPoint(row: 0, col: 0),
+                focus: GridPoint(row: lastRow, col: lastCol)
+            )
+        )
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(copy(_:)):
+            return selection != nil
+        case #selector(paste(_:)):
+            return onInput != nil && NSPasteboard.general.string(forType: .string) != nil
+        case #selector(selectAll(_:)):
+            return !latestFrame.rowRuns.isEmpty && latestFrame.cols > 0
+        default:
+            return true
+        }
+    }
+
+    private func sendUserInput(_ data: Data) {
+        clearSelection()
+        emulator.scrollToBottom()
+        hasPendingChanges = true
+        scheduleRedraw()
+        onInput?(data)
+    }
+
+    private static func encodeKeyEvent(_ event: NSEvent) -> Data? {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+
+        if flags.contains(.control), let raw = event.charactersIgnoringModifiers, raw.count == 1,
+            let scalar = raw.unicodeScalars.first
+        {
+            switch scalar.value {
+            case 0x41...0x5A, 0x61...0x7A:
+                return Data([UInt8((scalar.value | 0x20) - 0x60)])
+            case 0x20, 0x40:
+                return Data([0x00])
+            case 0x5B:
+                return Data([0x1B])
+            case 0x5C:
+                return Data([0x1C])
+            case 0x5D:
+                return Data([0x1D])
+            case 0x5E:
+                return Data([0x1E])
+            case 0x5F:
+                return Data([0x1F])
+            case 0x3F:
+                return Data([0x7F])
+            default:
+                break
+            }
+        }
+
+        if let special = event.specialKey {
+            switch special {
+            case .upArrow:
+                return Data([0x1B, 0x5B, 0x41])
+            case .downArrow:
+                return Data([0x1B, 0x5B, 0x42])
+            case .rightArrow:
+                return Data([0x1B, 0x5B, 0x43])
+            case .leftArrow:
+                return Data([0x1B, 0x5B, 0x44])
+            case .home:
+                return Data([0x1B, 0x5B, 0x48])
+            case .end:
+                return Data([0x1B, 0x5B, 0x46])
+            case .pageUp:
+                return Data([0x1B, 0x5B, 0x35, 0x7E])
+            case .pageDown:
+                return Data([0x1B, 0x5B, 0x36, 0x7E])
+            case .deleteForward:
+                return Data([0x1B, 0x5B, 0x33, 0x7E])
+            case .backTab:
+                return Data([0x1B, 0x5B, 0x5A])
+            default:
+                break
+            }
+        }
+
+        switch event.keyCode {
+        case 36, 76:  // Return / Keypad Enter
+            return Data([0x0D])
+        case 51:  // Backspace
+            return Data([0x7F])
+        case 48:  // Tab / Shift+Tab
+            return flags.contains(.shift) ? Data([0x1B, 0x5B, 0x5A]) : Data([0x09])
+        case 53:  // Escape
+            return Data([0x1B])
+        case 117:  // Forward Delete
+            return Data([0x1B, 0x5B, 0x33, 0x7E])
+        case 126:  // Up Arrow
+            return Data([0x1B, 0x5B, 0x41])
+        case 125:  // Down Arrow
+            return Data([0x1B, 0x5B, 0x42])
+        case 124:  // Right Arrow
+            return Data([0x1B, 0x5B, 0x43])
+        case 123:  // Left Arrow
+            return Data([0x1B, 0x5B, 0x44])
+        case 115:  // Home
+            return Data([0x1B, 0x5B, 0x48])
+        case 119:  // End
+            return Data([0x1B, 0x5B, 0x46])
+        case 116:  // Page Up
+            return Data([0x1B, 0x5B, 0x35, 0x7E])
+        case 121:  // Page Down
+            return Data([0x1B, 0x5B, 0x36, 0x7E])
+        default:
+            break
+        }
+
+        guard let chars = event.characters, !chars.isEmpty else { return nil }
+        if chars.unicodeScalars.allSatisfy({ $0.value >= 0xF700 && $0.value <= 0xF8FF }) {
+            return nil
+        }
+        return chars.data(using: .utf8)
+    }
+
+    // MARK: - Mouse Text Selection
+
+    override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        let local = convert(event.locationInWindow, from: nil)
+        guard let cell = gridPoint(for: local) else {
+            clearSelection()
+            return
+        }
+
+        if event.clickCount == 2 {
+            isDraggingSelection = false
+            dragAnchorCell = nil
+            updateSelection(wordSelection(at: cell))
+        } else if event.clickCount >= 3 {
+            isDraggingSelection = false
+            dragAnchorCell = nil
+            let lastCol = max(0, latestFrame.cols - 1)
+            updateSelection(
+                SelectionRange(
+                    anchor: GridPoint(row: cell.row, col: 0),
+                    focus: GridPoint(row: cell.row, col: lastCol)
+                )
+            )
+        } else {
+            dragOriginPoint = local
+            dragAnchorCell = cell
+            isDraggingSelection = false
+            updateSelection(nil)
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let anchor = dragAnchorCell else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        guard let cell = gridPoint(for: local) else { return }
+
+        if !isDraggingSelection {
+            let dx = local.x - dragOriginPoint.x
+            let dy = local.y - dragOriginPoint.y
+            if cell == anchor && hypot(dx, dy) < 3 {
+                return
+            }
+            isDraggingSelection = true
+        }
+        updateSelection(SelectionRange(anchor: anchor, focus: cell))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        _ = event
+        dragAnchorCell = nil
+        isDraggingSelection = false
+    }
+
+    private func gridPoint(for localPoint: CGPoint) -> GridPoint? {
+        let rowCount = latestFrame.rowRuns.count
+        let colCount = latestFrame.cols
+        guard rowCount > 0, colCount > 0 else { return nil }
+        let row = max(0, min(rowCount - 1, Int(floor(localPoint.y / metrics.cellHeight))))
+        let col = max(0, min(colCount - 1, Int(floor(localPoint.x / metrics.cellWidth))))
+        return GridPoint(row: row, col: col)
+    }
+
+    private func clearSelection() {
+        dragAnchorCell = nil
+        isDraggingSelection = false
+        updateSelection(nil)
+    }
+
+    private func updateSelection(_ next: SelectionRange?) {
+        guard selection != next else { return }
+        let previous = selection
+        selection = next
+        invalidateSelectionRows(previous: previous, current: next)
+    }
+
+    private func invalidateSelectionRows(previous: SelectionRange?, current: SelectionRange?) {
+        var dirtyRows = IndexSet()
+        if let previous {
+            let (start, end) = previous.normalized
+            dirtyRows.insert(integersIn: start.row...end.row)
+        }
+        if let current {
+            let (start, end) = current.normalized
+            dirtyRows.insert(integersIn: start.row...end.row)
+        }
+        for range in dirtyRows.rangeView {
+            let dirty = CGRect(
+                x: 0,
+                y: CGFloat(range.lowerBound) * metrics.cellHeight,
+                width: bounds.width,
+                height: CGFloat(range.count) * metrics.cellHeight
+            )
+            setNeedsDisplay(dirty)
+        }
+    }
+
+    private func rowCellStrings(row: Int) -> [String] {
+        let cols = latestFrame.cols
+        guard row >= 0, row < latestFrame.rowRuns.count, cols > 0 else { return [] }
+        var cells = [String](repeating: " ", count: cols)
+        for run in latestFrame.rowRuns[row] {
+            if run.isASCII {
+                var col = run.column
+                for byte in run.text.utf8 {
+                    guard col >= 0, col < cols else { break }
+                    cells[col] = String(UnicodeScalar(byte))
+                    col += 1
+                }
+            } else if run.column >= 0, run.column < cols {
+                cells[run.column] = run.text
+                if run.columns > 1 {
+                    let endCol = min(cols, run.column + run.columns)
+                    for spacer in (run.column + 1)..<endCol {
+                        cells[spacer] = ""
+                    }
+                }
+            }
+        }
+        return cells
+    }
+
+    static func wordColumnBounds(in cells: [String], at col: Int) -> ClosedRange<Int> {
+        guard !cells.isEmpty, col >= 0, col < cells.count else {
+            return col...col
+        }
+
+        func classify(_ text: String) -> Int {
+            if text.isEmpty || text == " " { return 0 }
+            let isWord = text.unicodeScalars.allSatisfy { scalar in
+                CharacterSet.alphanumerics.contains(scalar)
+                    || scalar == "_" || scalar == "-" || scalar == "."
+                    || scalar == "/" || scalar == ":" || scalar == "~"
+            }
+            return isWord ? 1 : 2
+        }
+
+        // If user double-clicked a trailing spacer cell of a wide character, step back to head.
+        var anchorCol = col
+        while anchorCol > 0 && cells[anchorCol].isEmpty {
+            anchorCol -= 1
+        }
+        let targetClass = classify(cells[anchorCol])
+
+        var startCol = anchorCol
+        while startCol > 0 {
+            var candidate = startCol - 1
+            while candidate > 0 && cells[candidate].isEmpty {
+                candidate -= 1
+            }
+            if cells[candidate].isEmpty || classify(cells[candidate]) != targetClass {
+                break
+            }
+            startCol = candidate
+        }
+
+        var endCol = anchorCol
+        while endCol + 1 < cells.count {
+            let next = cells[endCol + 1]
+            if next.isEmpty {
+                endCol += 1
+                continue
+            }
+            if classify(next) != targetClass { break }
+            endCol += 1
+        }
+
+        return startCol...endCol
+    }
+
+    private func wordSelection(at cell: GridPoint) -> SelectionRange {
+        let cells = rowCellStrings(row: cell.row)
+        guard !cells.isEmpty, cell.col < cells.count else {
+            return SelectionRange(anchor: cell, focus: cell)
+        }
+        let bounds = Self.wordColumnBounds(in: cells, at: cell.col)
+        return SelectionRange(
+            anchor: GridPoint(row: cell.row, col: bounds.lowerBound),
+            focus: GridPoint(row: cell.row, col: bounds.upperBound)
+        )
+    }
+
+    private func extractSelectedText(_ selection: SelectionRange) -> String {
+        let rowCount = latestFrame.rowRuns.count
+        let colCount = latestFrame.cols
+        guard rowCount > 0, colCount > 0 else { return "" }
+
+        let (start, end) = selection.normalized
+        let firstRow = max(0, min(rowCount - 1, start.row))
+        let lastRow = max(firstRow, min(rowCount - 1, end.row))
+
+        var lines: [String] = []
+        lines.reserveCapacity(lastRow - firstRow + 1)
+
+        for row in firstRow...lastRow {
+            let cells = rowCellStrings(row: row)
+            guard !cells.isEmpty else {
+                lines.append("")
+                continue
+            }
+            let colStart = (row == firstRow) ? max(0, min(colCount - 1, start.col)) : 0
+            let colEnd = (row == lastRow) ? max(colStart, min(colCount - 1, end.col)) : colCount - 1
+            var line = cells[colStart...colEnd].joined()
+            while line.last == " " {
+                line.removeLast()
+            }
+            lines.append(line)
+        }
+
+        return lines.joined(separator: "\n")
     }
 
     override func scrollWheel(with event: NSEvent) {
@@ -104,6 +545,7 @@ final class TerminalView: NSView {
         guard whole != 0 else { return }
         scrollRowsPending -= whole
 
+        clearSelection()
         // A positive delta means the content moves down, which walks back into
         // scrollback; libghostty-vt counts that direction as negative.
         emulator.scroll(rows: -Int(whole))
@@ -135,6 +577,32 @@ final class TerminalView: NSView {
             }
         }
 
+        if let selection, frame.cols > 0 {
+            let (start, end) = selection.normalized
+            let selFirst = max(firstRow, start.row)
+            let selLast = min(maxRow, end.row)
+            if selFirst <= selLast {
+                let highlightColor = NSColor.selectedTextBackgroundColor
+                    .withAlphaComponent(0.45)
+                    .cgColor
+                context.setFillColor(highlightColor)
+                for row in selFirst...selLast {
+                    let top = CGFloat(row) * metrics.cellHeight
+                    guard top < bounds.height else { break }
+                    let colStart = (row == start.row) ? max(0, start.col) : 0
+                    let colEnd = (row == end.row) ? min(frame.cols - 1, end.col) : frame.cols - 1
+                    if colStart <= colEnd {
+                        context.fill(
+                            rect(
+                                column: colStart,
+                                columns: colEnd - colStart + 1,
+                                top: top
+                            ))
+                    }
+                }
+            }
+        }
+
         for row in firstRow...maxRow {
             let top = CGFloat(row) * metrics.cellHeight
             guard top < bounds.height else { break }
@@ -153,6 +621,7 @@ final class TerminalView: NSView {
         case .output(let data):
             emulator.write(data)
         case .clear:
+            clearSelection()
             emulator.reset()
         }
         hasPendingChanges = true
@@ -210,11 +679,17 @@ final class TerminalView: NSView {
         let rows = Int(floor(bounds.height / metrics.cellHeight))
         guard cols > 0, rows > 0 else { return }
         let scale = window?.backingScaleFactor ?? 1
-        guard cols != emulator.cols || rows != emulator.rows || scale != scaleApplied else {
+        let gridChanged = cols != emulator.cols || rows != emulator.rows
+        guard gridChanged || scale != scaleApplied else {
             return
         }
 
         scaleApplied = scale
+        if gridChanged {
+            dragAnchorCell = nil
+            isDraggingSelection = false
+            selection = nil
+        }
         emulator.resize(
             cols: cols,
             rows: rows,
@@ -227,6 +702,9 @@ final class TerminalView: NSView {
         hasPendingChanges = false
         lastFlushTimeNs = DispatchTime.now().uptimeNanoseconds
         needsDisplay = true
+        if gridChanged {
+            onResize?(UInt16(clamping: cols), UInt16(clamping: rows))
+        }
     }
 
     private func rect(column: Int, columns: Int, top: CGFloat) -> CGRect {
@@ -540,13 +1018,21 @@ final class TerminalView: NSView {
 struct TerminalConsoleView: NSViewRepresentable {
     let initialOutput: Data
     let events: AnyPublisher<ConsoleEvent, Never>
+    var onInput: ((Data) -> Void)? = nil
+    var onResize: ((UInt16, UInt16) -> Void)? = nil
 
     func makeNSView(context: Context) -> TerminalView {
-        TerminalView(initialOutput: initialOutput, events: events)
+        TerminalView(
+            initialOutput: initialOutput,
+            events: events,
+            onInput: onInput,
+            onResize: onResize
+        )
     }
 
     func updateNSView(_ nsView: TerminalView, context: Context) {
-        _ = nsView
         _ = context
+        nsView.onInput = onInput
+        nsView.onResize = onResize
     }
 }
