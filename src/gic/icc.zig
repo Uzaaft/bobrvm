@@ -33,10 +33,10 @@ pub const Reg = struct {
     }
 };
 
-/// Per-CPU ICC state.
+/// Per-CPU ICC state, cache-line aligned to prevent false sharing across vCPUs.
 pub const IccState = struct {
     /// Priority Mask (0xFF = all interrupts enabled).
-    pmr: u8 = 0xFF,
+    pmr: u8 align(std.atomic.cache_line) = 0xFF,
 
     /// Binary Point Register (preemption grouping).
     bpr0: u8 = 0,
@@ -57,20 +57,23 @@ pub const IccHandler = struct {
     gic: *Gic,
     states: []IccState,
 
+    const alloc_align = std.mem.Alignment.fromByteUnits(
+        @max(@alignOf(IccHandler), @alignOf(IccState)),
+    );
+
     pub fn init(allocator: std.mem.Allocator, gic: *Gic, num_cpus: u8) !*IccHandler {
         assert(num_cpus > 0);
         assert(num_cpus <= gic_module.MAX_VCPUS);
 
-        comptime assert(@alignOf(IccHandler) >= @alignOf(IccState));
         const states_offset = std.mem.alignForward(
             usize,
             @sizeOf(IccHandler),
             @alignOf(IccState),
         );
-        const allocation_len = states_offset + @sizeOf(IccState) * num_cpus;
-        const allocation = try allocator.alignedAlloc(u8, .of(IccHandler), allocation_len);
+        const allocation_len = states_offset + @sizeOf(IccState) * @as(usize, num_cpus);
+        const allocation = try allocator.alignedAlloc(u8, alloc_align, allocation_len);
 
-        const handler: *IccHandler = @ptrCast(allocation.ptr);
+        const handler: *IccHandler = @ptrCast(@alignCast(allocation.ptr));
         const states_ptr: [*]IccState = @ptrCast(
             @alignCast(allocation.ptr + states_offset),
         );
@@ -97,7 +100,7 @@ pub const IccHandler = struct {
             @alignOf(IccState),
         );
         const allocation_len = states_offset + @sizeOf(IccState) * self.states.len;
-        const allocation_ptr: [*]align(@alignOf(IccHandler)) u8 = @ptrCast(self);
+        const allocation_ptr: [*]align(alloc_align.toByteUnits()) u8 = @ptrCast(@alignCast(self));
         allocator.free(allocation_ptr[0..allocation_len]);
     }
 
@@ -115,6 +118,19 @@ pub const IccHandler = struct {
         const reg = (op0 << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
 
         return .{ .reg = reg, .rt = rt, .is_read = is_read };
+    }
+
+    /// Returns true if accessing `reg` touches shared `Gic` distributor or
+    /// redistributor state and therefore requires holding `machine_lock`.
+    /// Registers that only touch per-CPU `IccState` are lock-free.
+    pub fn needsSharedLock(reg: u32, is_read: bool) bool {
+        return if (is_read) switch (reg) {
+            Reg.IAR0, Reg.IAR1, Reg.HPPIR0, Reg.HPPIR1 => true,
+            else => false,
+        } else switch (reg) {
+            Reg.EOIR0, Reg.EOIR1, Reg.SGI0R, Reg.SGI1R, Reg.DIR => true,
+            else => false,
+        };
     }
 
     /// Handle ICC register read.

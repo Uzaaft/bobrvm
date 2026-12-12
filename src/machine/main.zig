@@ -49,7 +49,28 @@ const WFI_WAIT_ERROR_BACKSTOP_NS: u64 = 100 * std.time.ns_per_ms;
 
 // Darwin copy-on-write file clone (instant on APFS; snapshot substrate).
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
+extern "c" fn mincore(addr: *const anyopaque, length: usize, vec: [*]u8) c_int;
 const enable_debug_logs = builtin.mode == .Debug;
+
+const VcpuExecState = enum(u8) {
+    in_userspace = 0,
+    in_guest = 1,
+    in_wfi = 2,
+    kicked_guest = 3,
+    kicked_wfi = 4,
+};
+
+const HostPoll = struct {
+    const console: u8 = 1 << 0;
+    const keyboard: u8 = 1 << 1;
+    const mouse: u8 = 1 << 2;
+    const xhci: u8 = 1 << 3;
+    const net: u8 = 1 << 4;
+    const all: u8 = console | keyboard | mouse | xhci | net;
+};
+
+threadlocal var current_vcpu_machine: ?*const Machine = null;
+threadlocal var current_vcpu_id: ?u8 = null;
 
 const StartupProfile = struct {
     hypervisor_ns: u64 = 0,
@@ -71,6 +92,7 @@ const PflashEraseJob = struct {
     end: usize,
 
     fn run(self: *const PflashEraseJob) void {
+        if (self.start >= self.end) return;
         if (self.start < self.code.len) {
             @memset(self.code[self.start..@min(self.end, self.code.len)], 0xFF);
         }
@@ -393,9 +415,11 @@ const MachTimebase = struct {
     denom: u32 = 1,
 };
 
-/// Per-vCPU run state for the synchronous multi-threaded loop.
+/// Per-vCPU run state for the synchronous multi-threaded loop, cache-line
+/// aligned to prevent false sharing across vCPU threads.
 const VcpuRunState = struct {
-    pending_irq: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    pending_irq: std.atomic.Value(bool) align(std.atomic.cache_line) = std.atomic.Value(bool).init(false),
+    exec_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(VcpuExecState.in_userspace)),
     vtimer_unmask: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set by a restored secondary once its vCPU exists and its
@@ -419,8 +443,13 @@ const VcpuRunState = struct {
     wake_pipe: net_compat.WakePipe = .{},
 };
 
+const RamOverlayRange = struct {
+    start: usize,
+    end: usize,
+};
+
 pub const Machine = struct {
-    alloc: Allocator,
+    alloc: Allocator align(std.atomic.cache_line),
     config: MachineConfig,
 
     /// Hypervisor VM.
@@ -428,6 +457,12 @@ pub const Machine = struct {
 
     /// Guest RAM (host-mapped).
     ram: ?[]align(4096) u8 = null,
+
+    /// Byte ranges in `ram` backed by private file overlays (kernel/initrd).
+    /// Clean non-resident overlay pages report zero in `mincore(2)` and must
+    /// not be skipped when writing sparse suspend images.
+    ram_overlay_ranges: [2]RamOverlayRange = undefined,
+    ram_overlay_count: u8 = 0,
 
     /// Pflash CODE region (UEFI firmware, host-mapped).
     pflash_code: ?[]align(4096) u8 = null,
@@ -590,9 +625,22 @@ pub const Machine = struct {
     /// Per-CPU run state (allocated for vcpu_count at init).
     cpu_states: []VcpuRunState = &.{},
 
+    /// Event-driven wakeup bitmask for host-producer queues polled by vCPU 0
+    /// (see HostPoll). Avoids unconditional device polling on every VM exit.
+    host_poll_mask: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+
     /// Machine-wide lock ("big machine lock"): serializes device and GIC
     /// state across vCPU threads and host input threads.
     machine_lock: std.Io.Mutex = .init,
+
+    const alloc_align = std.mem.Alignment.fromByteUnits(
+        @max(@alignOf(Machine), @alignOf(VcpuRunState)),
+    );
+    const cpu_states_offset = std.mem.alignForward(
+        usize,
+        @sizeOf(Machine),
+        @alignOf(VcpuRunState),
+    );
 
     pub const Error = hypervisor.Error ||
         Allocator.Error ||
@@ -626,19 +674,18 @@ pub const Machine = struct {
             config.vcpu_count,
         });
 
-        comptime assert(@alignOf(Machine) >= @alignOf(VcpuRunState));
         const cpu_states_bytes = std.math.mul(
             usize,
             config.vcpu_count,
             @sizeOf(VcpuRunState),
         ) catch return error.OutOfMemory;
-        const allocation_bytes = std.math.add(usize, @sizeOf(Machine), cpu_states_bytes) catch
+        const allocation_bytes = std.math.add(usize, cpu_states_offset, cpu_states_bytes) catch
             return error.OutOfMemory;
-        const allocation = try alloc.alignedAlloc(u8, .of(Machine), allocation_bytes);
+        const allocation = try alloc.alignedAlloc(u8, alloc_align, allocation_bytes);
         errdefer alloc.free(allocation);
-        const machine: *Machine = @ptrCast(allocation.ptr);
+        const machine: *Machine = @ptrCast(@alignCast(allocation.ptr));
         const cpu_states_ptr: [*]VcpuRunState = @ptrCast(@alignCast(
-            allocation.ptr + @sizeOf(Machine),
+            allocation.ptr + cpu_states_offset,
         ));
         const cpu_states = cpu_states_ptr[0..config.vcpu_count];
 
@@ -810,10 +857,10 @@ pub const Machine = struct {
         self.cleanupHypervisor();
         for (self.cpu_states) |*state| state.wake_pipe.deinit();
         self.start_pipe.deinit();
-        const allocation_bytes = @sizeOf(Machine) + self.cpu_states.len * @sizeOf(VcpuRunState);
+        const allocation_bytes = cpu_states_offset + self.cpu_states.len * @sizeOf(VcpuRunState);
         self.cpu_states = &.{};
 
-        const allocation_ptr: [*]align(@alignOf(Machine)) u8 = @ptrCast(self);
+        const allocation_ptr: [*]align(alloc_align.toByteUnits()) u8 = @ptrCast(@alignCast(self));
         self.alloc.free(allocation_ptr[0..allocation_bytes]);
     }
 
@@ -840,7 +887,7 @@ pub const Machine = struct {
         self.uart.queueInput(data);
         self.machine_lock.unlock(global.io());
         if (self.console) |console| console.queueInput(data) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.console);
     }
 
     /// Update the guest-visible character-cell dimensions. PL011 has no size
@@ -852,7 +899,7 @@ pub const Machine = struct {
         self.config.console_size = size;
         if (self.console) |console| console.resize(size.columns, size.rows);
         self.machine_lock.unlock(global.io());
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.console);
     }
 
     /// Log the GIC's SPI state (BOBRVM_KEY_FIFO "g" command).
@@ -875,12 +922,12 @@ pub const Machine = struct {
             self.machine_lock.lockUncancelable(global.io());
             if (action != .repeat) usb.devices[0].?.keyboard.implementation.key(keycode, action == .press);
             self.machine_lock.unlock(global.io());
-            self.kickCpu(0);
+            self.signalHostPoll(HostPoll.xhci);
             return;
         }
         const kbd = self.keyboard orelse return;
         kbd.injectKeyAction(keycode, action) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.keyboard);
     }
 
     /// Inject a mouse button event (evdev BTN_*). Thread-safe.
@@ -889,12 +936,12 @@ pub const Machine = struct {
             self.machine_lock.lockUncancelable(global.io());
             usb.devices[1].?.tablet.implementation.button(button, pressed);
             self.machine_lock.unlock(global.io());
-            self.kickCpu(0);
+            self.signalHostPoll(HostPoll.xhci);
             return;
         }
         const mouse = self.mouse orelse return;
         mouse.injectButton(button, pressed) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.mouse);
     }
 
     /// Inject an absolute pointer position in the range 0..32767. Thread-safe.
@@ -903,12 +950,12 @@ pub const Machine = struct {
             self.machine_lock.lockUncancelable(global.io());
             usb.devices[1].?.tablet.implementation.pointer(x, y);
             self.machine_lock.unlock(global.io());
-            self.kickCpu(0);
+            self.signalHostPoll(HostPoll.xhci);
             return;
         }
         const mouse = self.mouse orelse return;
         mouse.injectAbsolute(x, y) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.mouse);
     }
 
     /// Inject scroll wheel motion. Thread-safe.
@@ -917,18 +964,18 @@ pub const Machine = struct {
             self.machine_lock.lockUncancelable(global.io());
             usb.devices[1].?.tablet.implementation.scroll(dy);
             self.machine_lock.unlock(global.io());
-            self.kickCpu(0);
+            self.signalHostPoll(HostPoll.xhci);
             return;
         }
         const mouse = self.mouse orelse return;
         mouse.injectScroll(dx, dy) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.mouse);
     }
 
     fn vdagentSend(self: *Machine, data: []const u8) void {
         const console = self.console orelse return;
         console.queuePortInput(SPICE_PORT, data) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.console);
     }
 
     fn vdagentFeed(self: *Machine, data: []const u8) void {
@@ -997,7 +1044,7 @@ pub const Machine = struct {
     fn qgaSend(self: *Machine, data: []const u8) void {
         const console = self.console orelse return;
         console.queuePortInput(QGA_PORT, data) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.console);
     }
 
     /// Guest agent port output (guest→host); runs on the vCPU thread.
@@ -1008,7 +1055,7 @@ pub const Machine = struct {
     fn nativeAgentSend(self: *Machine, data: []const u8) void {
         const console = self.console orelse return;
         console.queuePortInput(BOBRVM_AGENT_PORT, data) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.console);
     }
 
     fn nativeAgentFeed(self: *Machine, data: []const u8) void {
@@ -1018,7 +1065,7 @@ pub const Machine = struct {
     fn waylandAgentSend(self: *Machine, data: []const u8) void {
         const console = self.console orelse return;
         console.queuePortInput(BOBRVM_CLIPBOARD_PORT, data) catch {};
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.console);
     }
 
     fn waylandAgentFeed(self: *Machine, data: []const u8) void {
@@ -1268,6 +1315,11 @@ pub const Machine = struct {
         if (self.stop_requested.load(.acquire)) return false;
         self.running.store(true, .release);
         self.start_pipe.signal();
+        for (self.cpu_states) |*state| {
+            state.wake_mutex.lockUncancelable(global.io());
+            state.wake_cond.signal(global.io());
+            state.wake_mutex.unlock(global.io());
+        }
         if (!self.stop_requested.load(.acquire)) return true;
         self.running.store(false, .release);
         return false;
@@ -1276,6 +1328,11 @@ pub const Machine = struct {
     pub fn stop(self: *Machine) void {
         self.stop_requested.store(true, .release);
         self.start_pipe.signal();
+        for (self.cpu_states) |*state| {
+            state.wake_mutex.lockUncancelable(global.io());
+            state.wake_cond.signal(global.io());
+            state.wake_mutex.unlock(global.io());
+        }
         if (!self.running.load(.acquire)) return;
 
         log.info("stopping machine", .{});
@@ -1305,6 +1362,7 @@ pub const Machine = struct {
         if (self.paused.swap(true, .acq_rel)) return;
         log.info("pausing machine", .{});
         for (self.cpu_states) |*state| {
+            state.wake_pipe.signal();
             if (state.vcpu) |v| v.forceExit() catch {};
         }
     }
@@ -1325,19 +1383,20 @@ pub const Machine = struct {
     fn runVcpuSnapOp(self: *Machine, cpu_id: u8, req: *VcpuSnapRequest) !void {
         const state = &self.cpu_states[cpu_id];
         if (state.vcpu == null) return error.VcpuNotRunning;
-        state.snap_request.store(req, .release);
+        const deadline_ns = monotonicNs() + 2 * std.time.ns_per_s;
         state.wake_mutex.lockUncancelable(global.io());
+        defer state.wake_mutex.unlock(global.io());
+        state.snap_request.store(req, .release);
         state.wake_cond.signal(global.io());
-        state.wake_mutex.unlock(global.io());
-        // Poll for completion (bounded: the gate services within 50ms).
-        var waited_ms: u32 = 0;
         while (!req.done.load(.acquire)) {
-            if (waited_ms > 2000) return error.Timeout;
-            std.Io.Clock.Duration.sleep(.{
-                .raw = .{ .nanoseconds = 2 * std.time.ns_per_ms },
-                .clock = .awake,
-            }, global.io()) catch {};
-            waited_ms += 2;
+            const now_ns = monotonicNs();
+            if (now_ns >= deadline_ns) return error.Timeout;
+            thread_compat.waitTimeout(&state.wake_cond, global.io(), &state.wake_mutex, .{
+                .duration = .{
+                    .raw = .{ .nanoseconds = @min(deadline_ns - now_ns, 50 * std.time.ns_per_ms) },
+                    .clock = .awake,
+                },
+            }) catch {};
         }
         if (req.failed.load(.acquire)) return error.SnapshotOpFailed;
     }
@@ -1584,16 +1643,17 @@ pub const Machine = struct {
         try file.writePositionalAll(io, &header, 0);
         try file.writePositionalAll(io, state, header.len);
 
-        // RAM: skip all-zero chunks (they read back as zeros from holes).
+        // RAM: skip untouched pages via mincore(2) without faulting them, skip
+        // all-zero resident chunks, and coalesce contiguous non-zero chunks up
+        // to 8 MiB into single pwrite calls.
         const ram_base: u64 = header.len + state.len;
-        var off: usize = 0;
-        var written_bytes: usize = 0;
-        while (off < ram.len) : (off += RAM_CHUNK) {
-            const chunk = ram[off..@min(off + RAM_CHUNK, ram.len)];
-            if (std.mem.allEqual(u8, chunk, 0)) continue;
-            try file.writePositionalAll(io, chunk, ram_base + off);
-            written_bytes += chunk.len;
-        }
+        const written_bytes = try writeSparseRam(
+            io,
+            file,
+            ram,
+            ram_base,
+            self.ram_overlay_ranges[0..self.ram_overlay_count],
+        );
         // Pin the file's logical size even if the tail was a hole.
         if (std.c.ftruncate(file.handle, @intCast(ram_base + ram.len)) != 0) {
             return error.Truncate;
@@ -1601,6 +1661,99 @@ pub const Machine = struct {
         log.info("suspended to {s} ({} KiB state, {} MiB RAM written)", .{
             path, state.len / 1024, written_bytes / (1024 * 1024),
         });
+    }
+
+    const SUSPEND_WRITE_COALESCE_MAX: usize = 8 * 1024 * 1024;
+    const MINCORE_VEC_PAGES: usize = 1024;
+
+    fn chunkOverlapsOverlay(
+        chunk_off: usize,
+        chunk_len: usize,
+        overlay_ranges: []const RamOverlayRange,
+    ) bool {
+        const chunk_end = chunk_off + chunk_len;
+        for (overlay_ranges) |range| {
+            if (chunk_off < range.end and range.start < chunk_end) return true;
+        }
+        return false;
+    }
+
+    /// Write guest RAM sparsely to `file` starting at `ram_base`. Uses
+    /// `mincore(2)` when available to skip untouched anonymous pages without
+    /// faulting them in, while checking all flags (`vec[i] == 0`) so compressed
+    /// or paged-out macOS pages are never skipped. Chunks overlapping private
+    /// file overlays bypass `mincore(2)` because clean non-resident file pages
+    /// report zero even when their backing file holds non-zero bytes.
+    fn writeSparseRam(
+        io: std.Io,
+        file: std.Io.File,
+        ram: []const u8,
+        ram_base: u64,
+        overlay_ranges: []const RamOverlayRange,
+    ) !usize {
+        const page_size = std.heap.pageSize();
+        const can_mincore = (@intFromPtr(ram.ptr) % page_size == 0) and
+            (ram.len % page_size == 0) and
+            (RAM_CHUNK % page_size == 0);
+        const pages_per_chunk = @max(@as(usize, 1), RAM_CHUNK / page_size);
+        var mincore_vec: [MINCORE_VEC_PAGES]u8 = undefined;
+
+        var written_bytes: usize = 0;
+        var run_start: ?usize = null;
+        var off: usize = 0;
+
+        while (off < ram.len) {
+            const batch_pages = @min(
+                (ram.len - off) / page_size,
+                MINCORE_VEC_PAGES - (MINCORE_VEC_PAGES % pages_per_chunk),
+            );
+            const batch_len = if (can_mincore and batch_pages > 0)
+                batch_pages * page_size
+            else
+                @min(RAM_CHUNK, ram.len - off);
+            const have_vec = can_mincore and batch_pages > 0 and
+                mincore(ram.ptr + off, batch_len, &mincore_vec) == 0;
+
+            var rel: usize = 0;
+            while (rel < batch_len) : (rel += RAM_CHUNK) {
+                const chunk_off = off + rel;
+                const chunk_len = @min(RAM_CHUNK, ram.len - chunk_off);
+                var maybe_present = true;
+                if (have_vec and !chunkOverlapsOverlay(chunk_off, chunk_len, overlay_ranges)) {
+                    const page_start = rel / page_size;
+                    const page_count = (chunk_len + page_size - 1) / page_size;
+                    maybe_present = !std.mem.allEqual(
+                        u8,
+                        mincore_vec[page_start .. page_start + page_count],
+                        0,
+                    );
+                }
+                const non_zero = maybe_present and
+                    !std.mem.allEqual(u8, ram[chunk_off .. chunk_off + chunk_len], 0);
+                if (non_zero) {
+                    if (run_start == null) run_start = chunk_off;
+                    const start = run_start.?;
+                    if ((chunk_off + chunk_len) - start >= SUSPEND_WRITE_COALESCE_MAX) {
+                        const span = ram[start .. chunk_off + chunk_len];
+                        try file.writePositionalAll(io, span, ram_base + start);
+                        written_bytes += span.len;
+                        run_start = null;
+                    }
+                } else if (run_start) |start| {
+                    const span = ram[start..chunk_off];
+                    try file.writePositionalAll(io, span, ram_base + start);
+                    written_bytes += span.len;
+                    run_start = null;
+                }
+            }
+            off += batch_len;
+        }
+        if (run_start) |start| {
+            const span = ram[start..ram.len];
+            try file.writePositionalAll(io, span, ram_base + start);
+            written_bytes += span.len;
+        }
+        return written_bytes;
     }
 
     /// Restore state from a suspend image. Runs on vCPU 0's owning
@@ -1742,15 +1895,19 @@ pub const Machine = struct {
             return error.RestoreFailed;
         };
 
-        var waited_ms: u32 = 0;
+        const deadline_ns = monotonicNs() + 2 * std.time.ns_per_s;
+        state.wake_mutex.lockUncancelable(global.io());
+        defer state.wake_mutex.unlock(global.io());
         while (!state.restore_ready.load(.acquire)) {
             if (!state.started.load(.acquire)) return error.RestoreFailed;
-            if (waited_ms >= 2000) return error.RestoreFailed;
-            std.Io.Clock.Duration.sleep(.{
-                .raw = .{ .nanoseconds = std.time.ns_per_ms },
-                .clock = .awake,
-            }, global.io()) catch {};
-            waited_ms += 1;
+            const now_ns = monotonicNs();
+            if (now_ns >= deadline_ns) return error.RestoreFailed;
+            thread_compat.waitTimeout(&state.wake_cond, global.io(), &state.wake_mutex, .{
+                .duration = .{
+                    .raw = .{ .nanoseconds = @min(deadline_ns - now_ns, 50 * std.time.ns_per_ms) },
+                    .clock = .awake,
+                },
+            }) catch {};
         }
     }
 
@@ -1760,54 +1917,56 @@ pub const Machine = struct {
     fn restoredSecondaryVcpuMain(self: *Machine, cpu_id: u8, boot: *SecondaryRestore) void {
         const state = &self.cpu_states[cpu_id];
         defer self.alloc.destroy(boot);
-        const vm = self.hv_vm orelse {
+        var setup_ok = false;
+        defer if (!setup_ok) {
+            state.wake_mutex.lockUncancelable(global.io());
             state.started.store(false, .release);
-            return;
+            state.wake_cond.signal(global.io());
+            state.wake_mutex.unlock(global.io());
         };
+        const vm = self.hv_vm orelse return;
 
         const vcpu = vm.createVcpu() catch |err| {
             log.err("cpu {}: restored vCPU creation failed: {}", .{ cpu_id, err });
-            state.started.store(false, .release);
             return;
         };
         setupVcpuFeatures(vcpu) catch |err| {
             log.err("cpu {}: restored vCPU feature setup failed: {}", .{ cpu_id, err });
-            state.started.store(false, .release);
             return;
         };
         setupVcpuIdentity(vcpu, cpu_id) catch |err| {
             log.err("cpu {}: restored vCPU identity setup failed: {}", .{ cpu_id, err });
-            state.started.store(false, .release);
             return;
         };
         snapshot.restoreVcpu(vcpu, &boot.vstate) catch |err| {
             log.err("cpu {}: register restore failed: {}", .{ cpu_id, err });
-            state.started.store(false, .release);
             return;
         };
         // The clock offset was computed before this thread spawned.
         if (self.vtimer_offset != 0) {
             vcpu.setVTimerOffset(self.vtimer_offset) catch |err| {
                 log.err("cpu {}: vtimer offset failed: {}", .{ cpu_id, err });
-                state.started.store(false, .release);
                 return;
             };
         }
+        setup_ok = true;
         state.vcpu = vcpu;
+        state.wake_mutex.lockUncancelable(global.io());
         state.restore_ready.store(true, .release);
-
+        state.wake_cond.signal(global.io());
         // The machine starts running after restoreFromFile returns; a
-        // failed startup sets stop_requested so this never leaks.
+        // failed startup sets stop_requested and signals wake_cond.
         while (!self.running.load(.acquire)) {
             if (self.stop_requested.load(.acquire)) {
                 state.started.store(false, .release);
+                state.wake_mutex.unlock(global.io());
                 return;
             }
-            std.Io.Clock.Duration.sleep(.{
-                .raw = .{ .nanoseconds = 200 * std.time.ns_per_us },
-                .clock = .awake,
-            }, global.io()) catch {};
+            thread_compat.waitTimeout(&state.wake_cond, global.io(), &state.wake_mutex, .{
+                .duration = .{ .raw = .{ .nanoseconds = 50 * std.time.ns_per_ms }, .clock = .awake },
+            }) catch {};
         }
+        state.wake_mutex.unlock(global.io());
 
         self.runVcpuLoop(vcpu, cpu_id) catch |err| {
             log.warn("cpu {}: restored vCPU loop failed: {}", .{ cpu_id, err });
@@ -1932,7 +2091,6 @@ pub const Machine = struct {
         });
         if (self.config.isFirmwareBoot()) {
             try self.mapPflashRegions(vm);
-            try self.loadFirmware();
             try self.checkStartupCancelled();
         }
         if (profile) |value| finishStartupStep(&value.firmware_ns, &step_started_ns);
@@ -2031,9 +2189,53 @@ pub const Machine = struct {
         if (self.stop_requested.load(.acquire)) return error.StartCancelled;
     }
 
+    fn signalHostPoll(self: *Machine, bits: u8) void {
+        _ = self.host_poll_mask.fetchOr(bits, .release);
+        self.kickCpu(0);
+    }
+
+    fn pollHostDevices(self: *Machine) void {
+        if (self.host_poll_mask.load(.acquire) == 0) return;
+        const mask = self.host_poll_mask.swap(0, .acq_rel);
+        if (mask == 0) return;
+        self.machine_lock.lockUncancelable(global.io());
+        defer self.machine_lock.unlock(global.io());
+        if (mask & HostPoll.console != 0) {
+            if (self.console) |console| {
+                console.pollTransmit();
+                console.pollReceive();
+            }
+        }
+        if (mask & HostPoll.keyboard != 0) {
+            if (self.keyboard) |kbd| kbd.pollEvents();
+        }
+        if (mask & HostPoll.mouse != 0) {
+            if (self.mouse) |mouse| mouse.pollEvents();
+        }
+        if (mask & HostPoll.xhci != 0) {
+            if (self.xhci) |usb| usb.poll();
+        }
+        if (mask & HostPoll.net != 0) {
+            if (self.net) |net| net.poll();
+        }
+    }
+
     fn runVcpuLoop(self: *Machine, vcpu: *hypervisor.Vcpu, cpu_id: u8) !void {
         var exit_count: u64 = 0;
+        var irq_asserted = false;
         const state = &self.cpu_states[cpu_id];
+        current_vcpu_machine = self;
+        current_vcpu_id = cpu_id;
+        defer {
+            state.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
+            current_vcpu_machine = null;
+            current_vcpu_id = 0xFF;
+        }
+        if (cpu_id == 0) {
+            // Drain any host input or restored queue traffic queued before start.
+            _ = self.host_poll_mask.fetchOr(HostPoll.all, .release);
+        }
+
         const trace_exits = std.c.getenv("BOBRVM_TRACE_EXITS") != null;
         state.trace_exits = trace_exits;
         var trace_exit_counter = std.atomic.Value(u64).init(0);
@@ -2066,7 +2268,10 @@ pub const Machine = struct {
                         log.err("vCPU {} snapshot op failed: {}", .{ cpu_id, err });
                         req.failed.store(true, .release);
                     }
+                    state.wake_mutex.lockUncancelable(global.io());
                     req.done.store(true, .release);
+                    state.wake_cond.signal(global.io());
+                    state.wake_mutex.unlock(global.io());
                     continue;
                 }
                 state.wake_mutex.lockUncancelable(global.io());
@@ -2077,37 +2282,50 @@ pub const Machine = struct {
             }
             if (!self.running.load(.acquire)) break;
 
-            // Check for pending IRQ before running
-            // Drive the IRQ line from GIC state on every iteration: HVF
-            // clears the pending interrupt at each hv_vcpu_run entry, so a
-            // one-shot assert loses interrupts the guest had masked.
-            _ = state.pending_irq.swap(false, .acq_rel);
-            self.machine_lock.lockUncancelable(global.io());
-            const irq_line = if (self.gic_device) |g| g.hasDeliverableIrq(cpu_id) else false;
-            self.machine_lock.unlock(global.io());
-            try vcpu.setPendingInterrupt(.irq, irq_line);
+            // Clear pending_irq before polling host producers and reading the
+            // lock-free GIC deliverable bit so any concurrent kick re-arms it.
+            state.pending_irq.store(false, .seq_cst);
 
-            // Unmask the HVF vtimer once the guest has EOI'd PPI 27.
-            if (state.vtimer_unmask.swap(false, .acq_rel)) {
-                try vcpu.setVTimerMask(false);
+            // Poll only host-input-fed queues that signaled work (vCPU 0 only).
+            if (cpu_id == 0) {
+                self.pollHostDevices();
             }
 
-            // Poll host-input-fed queues (vCPU 0 only; MMIO kicks from any
-            // CPU are processed inline under the machine lock).
-            if (cpu_id == 0) {
-                self.machine_lock.lockUncancelable(global.io());
-                if (self.console) |console| {
-                    console.pollTransmit();
-                    console.pollReceive();
+            // Drive the IRQ line from the lock-free per-CPU GIC deliverable bit.
+            // HVF clears the pending interrupt at each hv_vcpu_run entry, so we
+            // assert whenever an IRQ is deliverable and skip redundant clear
+            // calls when the line was not previously asserted.
+            const irq_line = if (self.gic_device) |g| g.hasDeliverableIrq(cpu_id) else false;
+            if (irq_line) {
+                try vcpu.setPendingInterrupt(.irq, true);
+                irq_asserted = true;
+            } else if (irq_asserted) {
+                try vcpu.setPendingInterrupt(.irq, false);
+                irq_asserted = false;
+            }
+
+            // Unmask the HVF vtimer once the guest has EOI'd PPI 27.
+            if (state.vtimer_unmask.load(.acquire)) {
+                if (state.vtimer_unmask.swap(false, .acq_rel)) {
+                    try vcpu.setVTimerMask(false);
                 }
-                if (self.keyboard) |kbd| kbd.pollEvents();
-                if (self.mouse) |mouse| mouse.pollEvents();
-                if (self.xhci) |usb| usb.poll();
-                if (self.net) |net| net.poll();
-                self.machine_lock.unlock(global.io());
+            }
+
+            // Publish guest-entry state with seq_cst and re-check wake flags
+            // before entering hv_vcpu_run so no cross-thread kick is lost.
+            state.exec_state.store(@intFromEnum(VcpuExecState.in_guest), .seq_cst);
+            if (state.pending_irq.load(.seq_cst) or
+                !self.running.load(.acquire) or
+                self.paused.load(.acquire) or
+                (cpu_id == 0 and self.host_poll_mask.load(.acquire) != 0))
+            {
+                state.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
+                continue;
             }
 
             const exit_info = try vcpu.run();
+            irq_asserted = false;
+            state.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
             exit_count += 1;
             if (trace_exits) {
                 trace_exit_counter.store(exit_count, .release);
@@ -2140,32 +2358,39 @@ pub const Machine = struct {
                             try self.handleMmio(vcpu, exit_info);
                         },
                         .wf_trapped => {
-                            // Poll console/input queues while halted
+                            // Poll flagged host queues and flush any buffered UART output
+                            // before parking in WFI.
                             if (cpu_id == 0) {
-                                self.machine_lock.lockUncancelable(global.io());
-                                if (self.console) |console| {
-                                    console.pollTransmit();
-                                    console.pollReceive();
+                                self.pollHostDevices();
+                                if (@hasDecl(virtio.Uart, "flushTx")) {
+                                    self.machine_lock.lockUncancelable(global.io());
+                                    self.uart.flushTx();
+                                    self.machine_lock.unlock(global.io());
                                 }
-                                if (self.keyboard) |kbd| kbd.pollEvents();
-                                if (self.mouse) |mouse| mouse.pollEvents();
-                                if (self.xhci) |usb| usb.poll();
-                                self.machine_lock.unlock(global.io());
                             }
                             try vcpu.advancePC(exit_info);
-                            // Wait until the guest's programmed virtual timer or
-                            // a durable pipe wakeup from a device or stop request.
-                            self.machine_lock.lockUncancelable(global.io());
+                            // Publish WFI state with seq_cst, then re-check lock-free
+                            // GIC/host flags before sleeping on wake_pipe.
+                            state.pending_irq.store(false, .seq_cst);
+                            state.exec_state.store(@intFromEnum(VcpuExecState.in_wfi), .seq_cst);
                             const has_irq = if (self.gic_device) |g|
                                 g.hasDeliverableIrq(cpu_id)
                             else
                                 false;
-                            self.machine_lock.unlock(global.io());
-                            if (!has_irq) {
-                                if (!state.pending_irq.load(.acquire)) {
-                                    try state.wake_pipe.wait(self.wfiWaitNs(vcpu));
-                                }
+                            const has_poll = cpu_id == 0 and
+                                self.host_poll_mask.load(.acquire) != 0;
+                            if (!has_irq and
+                                !has_poll and
+                                !state.pending_irq.load(.seq_cst) and
+                                self.running.load(.acquire) and
+                                !self.paused.load(.acquire))
+                            {
+                                try state.wake_pipe.wait(self.wfiWaitNs(vcpu));
                             }
+                            state.exec_state.store(
+                                @intFromEnum(VcpuExecState.in_userspace),
+                                .release,
+                            );
                         },
                         .hvc_aarch64, .smc_aarch64 => {
                             self.machine_lock.lockUncancelable(global.io());
@@ -2173,8 +2398,6 @@ pub const Machine = struct {
                             try self.handlePsci(vcpu, exit_info);
                         },
                         .msr_mrs_system => {
-                            self.machine_lock.lockUncancelable(global.io());
-                            defer self.machine_lock.unlock(global.io());
                             try self.handleSysReg(vcpu, cpu_id, exit_info);
                         },
                         else => {
@@ -2286,6 +2509,15 @@ pub const Machine = struct {
         });
     }
 
+    fn advanceMmioPC(vcpu: *hypervisor.Vcpu, info: hypervisor.ExitInfo, cached_pc: ?u64) !void {
+        if (cached_pc) |pc| {
+            const len: u64 = if (info.instructionLength() == 1) 4 else 2;
+            try vcpu.setPC(pc + len);
+            return;
+        }
+        try vcpu.advancePC(info);
+    }
+
     fn handleMmio(self: *Machine, vcpu: *hypervisor.Vcpu, info: hypervisor.ExitInfo) !void {
         const access = try self.decodeMmioAccess(vcpu, info) orelse {
             try vcpu.advancePC(info);
@@ -2296,13 +2528,42 @@ pub const Machine = struct {
         const srt = access.srt;
         const addr = info.physical_address;
 
-        // Note: ECAM-range logging disabled to reduce noise during UEFI boot
+        // Hot-path order: Virtio MMIO -> PCI BARs -> GIC -> UART -> ECAM -> rare boot devices.
 
-        // UEFI variable store flash (CFI command interface)
-        const vars_end = MemoryLayout.PFLASH_VARS_BASE + MemoryLayout.PFLASH_VARS_SIZE;
-        if (addr >= MemoryLayout.PFLASH_VARS_BASE and addr < vars_end) {
-            try self.handlePflashVarsMmio(vcpu, access, addr);
-            try vcpu.advancePC(info);
+        // Virtio MMIO devices (console/blk/gpu/net/9p/rng/balloon/snd, slot-addressed)
+        const virtio_end = MemoryLayout.VIRTIO_BASE + MemoryLayout.VIRTIO_SIZE * VIRTIO_SLOT_COUNT;
+        if (addr >= MemoryLayout.VIRTIO_BASE and addr < virtio_end) {
+            const slot: u8 = @intCast((addr - MemoryLayout.VIRTIO_BASE) / MemoryLayout.VIRTIO_SIZE);
+            const offset: u12 = @truncate(addr - MemoryLayout.virtioBase(slot));
+            const value: u32 = if (is_write)
+                @truncate(if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt)))
+            else
+                0;
+            var result: u32 = 0;
+
+            if (self.mmio_devices[slot]) |device| {
+                if (is_write) device.write(offset, value) else result = device.read(offset);
+            }
+
+            if (!is_write and srt != 31) {
+                try vcpu.setReg(@enumFromInt(srt), result);
+            }
+            try advanceMmioPC(vcpu, info, access.pc);
+            return;
+        }
+
+        // PCI BAR MMIO window (32-bit default aperture)
+        if (addr >= MemoryLayout.PCI_MMIO_BASE and
+            addr < MemoryLayout.PCI_MMIO_BASE + MemoryLayout.PCI_MMIO_SIZE)
+        {
+            if (is_write) {
+                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                _ = self.pciBarWriteAt(addr, size, value);
+            } else {
+                const value = self.pciBarReadAt(addr, size) orelse 0xffffffff;
+                if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
+            }
+            try advanceMmioPC(vcpu, info, access.pc);
             return;
         }
 
@@ -2321,7 +2582,7 @@ pub const Machine = struct {
                     }
                 }
             }
-            try vcpu.advancePC(info);
+            try advanceMmioPC(vcpu, info, access.pc);
             return;
         }
 
@@ -2341,7 +2602,7 @@ pub const Machine = struct {
                     }
                 }
             }
-            try vcpu.advancePC(info);
+            try advanceMmioPC(vcpu, info, access.pc);
             return;
         }
 
@@ -2357,7 +2618,28 @@ pub const Machine = struct {
                     try vcpu.setReg(@enumFromInt(srt), value);
                 }
             }
-            try vcpu.advancePC(info);
+            try advanceMmioPC(vcpu, info, access.pc);
+            return;
+        }
+
+        // PCIe ECAM (configuration space)
+        if (addr >= MemoryLayout.ECAM_BASE and addr < MemoryLayout.ECAM_BASE + MemoryLayout.ECAM_SIZE) {
+            const offset = addr - MemoryLayout.ECAM_BASE;
+            if (is_write) {
+                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                ecamMmioWrite(self, offset, size, value);
+            } else if (srt != 31) {
+                try vcpu.setReg(@enumFromInt(srt), ecamMmioRead(self, offset, size));
+            }
+            try advanceMmioPC(vcpu, info, access.pc);
+            return;
+        }
+
+        // UEFI variable store flash (CFI command interface)
+        const vars_end = MemoryLayout.PFLASH_VARS_BASE + MemoryLayout.PFLASH_VARS_SIZE;
+        if (addr >= MemoryLayout.PFLASH_VARS_BASE and addr < vars_end) {
+            try self.handlePflashVarsMmio(vcpu, access, addr);
+            try advanceMmioPC(vcpu, info, access.pc);
             return;
         }
 
@@ -2366,12 +2648,12 @@ pub const Machine = struct {
             const offset = addr - MemoryLayout.FW_CFG_BASE;
             if (is_write) {
                 const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
-                self.fw_cfg.write(offset, size, value, GuestMemory.bind(Machine, self, getGuestMemory));
+                self.fw_cfg.write(offset, size, value, self.guestMemory());
             } else {
                 const value = self.fw_cfg.read(offset, size);
                 if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
             }
-            try vcpu.advancePC(info);
+            try advanceMmioPC(vcpu, info, access.pc);
             return;
         }
 
@@ -2387,75 +2669,36 @@ pub const Machine = struct {
                     try vcpu.setReg(@enumFromInt(srt), value);
                 }
             }
-            try vcpu.advancePC(info);
+            try advanceMmioPC(vcpu, info, access.pc);
             return;
         }
 
-        // Virtio MMIO devices (console/blk/gpu, slot-addressed)
-        const virtio_end = MemoryLayout.VIRTIO_BASE + MemoryLayout.VIRTIO_SIZE * VIRTIO_SLOT_COUNT;
-        if (addr >= MemoryLayout.VIRTIO_BASE and addr < virtio_end) {
-            const slot: u8 = @intCast((addr - MemoryLayout.VIRTIO_BASE) / MemoryLayout.VIRTIO_SIZE);
-            const offset: u12 = @truncate(addr - MemoryLayout.virtioBase(slot));
-            const value: u32 = if (is_write)
-                @truncate(if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt)))
-            else
-                0;
-            var result: u32 = 0;
-
-            if (self.mmio_devices[slot]) |device| {
-                if (is_write) device.write(offset, value) else result = device.read(offset);
-            }
-
-            if (!is_write and srt != 31) {
-                try vcpu.setReg(@enumFromInt(srt), result);
-            }
-            try vcpu.advancePC(info);
-            return;
-        }
-
-        // PCIe ECAM (configuration space)
-        if (addr >= MemoryLayout.ECAM_BASE and addr < MemoryLayout.ECAM_BASE + MemoryLayout.ECAM_SIZE) {
-            const offset = addr - MemoryLayout.ECAM_BASE;
+        // Relocated 64-bit PCI BARs (outside the default 32-bit aperture)
+        if (self.ecam_host != null) {
             if (is_write) {
                 const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
-                ecamMmioWrite(self, offset, size, value);
-            } else if (srt != 31) {
-                try vcpu.setReg(@enumFromInt(srt), ecamMmioRead(self, offset, size));
-            }
-            try vcpu.advancePC(info);
-            return;
-        }
-
-        // All PCI functions share register dispatch; values remain 64-bit.
-        if (is_write) {
-            const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
-            if (self.pciBarWriteAt(addr, size, value)) {
-                try vcpu.advancePC(info);
+                if (self.pciBarWriteAt(addr, size, value)) {
+                    try advanceMmioPC(vcpu, info, access.pc);
+                    return;
+                }
+            } else if (self.pciBarReadAt(addr, size)) |value| {
+                if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
+                try advanceMmioPC(vcpu, info, access.pc);
                 return;
             }
-        } else if (self.pciBarReadAt(addr, size)) |value| {
-            if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
-            try vcpu.advancePC(info);
-            return;
-        }
-        if (addr >= MemoryLayout.PCI_MMIO_BASE and
-            addr < MemoryLayout.PCI_MMIO_BASE + MemoryLayout.PCI_MMIO_SIZE)
-        {
-            if (!is_write and srt != 31) try vcpu.setReg(@enumFromInt(srt), 0xffffffff);
-            try vcpu.advancePC(info);
-            return;
         }
 
         if (enable_debug_logs) {
             log.debug("unhandled MMIO {s} at 0x{x}", .{ if (is_write) "write" else "read", addr });
         }
-        try vcpu.advancePC(info);
+        try advanceMmioPC(vcpu, info, access.pc);
     }
 
     const MmioAccess = struct {
         is_write: bool,
         size: u8,
         srt: u5,
+        pc: ?u64 = null,
     };
 
     fn decodeMmioAccess(
@@ -2491,6 +2734,7 @@ pub const Machine = struct {
                     .is_write = load_store.is_write,
                     .size = load_store.size,
                     .srt = load_store.rt,
+                    .pc = pc,
                 };
             },
             .cache_op => null,
@@ -2698,15 +2942,24 @@ pub const Machine = struct {
             return;
         }
 
-        // Check if this is an ICC register
+        // Check if this is an ICC register. Only registers that touch shared
+        // GIC distributor/redistributor state acquire `machine_lock`; per-CPU
+        // ICC registers (PMR, BPR, CTLR, SRE, IGRPEN, RPR) are lock-free.
         if (self.icc_handler) |handler| {
+            const need_lock = icc.IccHandler.needsSharedLock(decoded.reg, decoded.is_read);
             if (decoded.is_read) {
-                const value = handler.read(cpu_id, decoded.reg);
+                const value = blk: {
+                    if (need_lock) self.machine_lock.lockUncancelable(global.io());
+                    defer if (need_lock) self.machine_lock.unlock(global.io());
+                    break :blk handler.read(cpu_id, decoded.reg);
+                };
                 if (decoded.rt != 31) {
                     try vcpu.setReg(@enumFromInt(decoded.rt), value);
                 }
             } else {
                 const value = if (decoded.rt == 31) 0 else try vcpu.getReg(@enumFromInt(decoded.rt));
+                if (need_lock) self.machine_lock.lockUncancelable(global.io());
+                defer if (need_lock) self.machine_lock.unlock(global.io());
                 handler.write(cpu_id, decoded.reg, value);
             }
         }
@@ -2822,12 +3075,20 @@ pub const Machine = struct {
             }
         }
 
+        self.ram_overlay_count = 0;
         self.ram = try vm.mapWithFileOverlays(
             MemoryLayout.RAM_BASE,
             self.config.ram_size,
             hypervisor.MEM_READ_WRITE_EXEC,
             overlays[0..overlays_len],
         );
+        for (overlays[0..overlays_len], 0..) |overlay, i| {
+            self.ram_overlay_ranges[i] = .{
+                .start = overlay.memory_offset,
+                .end = overlay.memory_offset + overlay.size,
+            };
+        }
+        self.ram_overlay_count = overlays_len;
     }
 
     const BootOverlayKind = enum { kernel, initrd };
@@ -2869,12 +3130,53 @@ pub const Machine = struct {
     }
 
     fn mapPflashRegions(self: *Machine, vm: *hypervisor.VM) !void {
-        // Map CODE region (read-execute for firmware)
-        self.pflash_code = try vm.map(
-            MemoryLayout.PFLASH_CODE_BASE,
-            MemoryLayout.PFLASH_CODE_SIZE,
-            hypervisor.MEM_READ_EXEC,
-        );
+        // Map CODE region (read-execute for firmware). Use a MAP_PRIVATE file
+        // overlay directly over the anonymous bank so full-size firmware images
+        // (e.g. 64 MiB QEMU_EFI.fd) avoid both eager 64 MiB memset(0xFF) and a
+        // 64 MiB host copy; only any trailing tail past firmware_size is erased.
+        var code_filled: usize = 0;
+        if (self.config.firmware_path) |firmware_path| {
+            log.info("loading firmware: {s}", .{firmware_path});
+            const file = try std.Io.Dir.cwd().openFile(global.io(), firmware_path, .{});
+            defer file.close(global.io());
+            const stat = try file.stat(global.io());
+            if (stat.size > MemoryLayout.PFLASH_CODE_SIZE) {
+                log.err("firmware too large: {} bytes (max {})", .{
+                    stat.size, MemoryLayout.PFLASH_CODE_SIZE,
+                });
+                return error.FirmwareTooLarge;
+            }
+            const firmware_size: usize = @intCast(stat.size);
+            if (firmware_size > 0) {
+                const overlays = [_]hypervisor.FileOverlay{.{
+                    .fd = file.handle,
+                    .memory_offset = 0,
+                    .size = firmware_size,
+                }};
+                self.pflash_code = try vm.mapWithFileOverlays(
+                    MemoryLayout.PFLASH_CODE_BASE,
+                    MemoryLayout.PFLASH_CODE_SIZE,
+                    hypervisor.MEM_READ_EXEC,
+                    &overlays,
+                );
+                code_filled = firmware_size;
+            } else {
+                self.pflash_code = try vm.map(
+                    MemoryLayout.PFLASH_CODE_BASE,
+                    MemoryLayout.PFLASH_CODE_SIZE,
+                    hypervisor.MEM_READ_EXEC,
+                );
+            }
+            log.info("mapped firmware: {} bytes at 0x{x}", .{
+                firmware_size, MemoryLayout.PFLASH_CODE_BASE,
+            });
+        } else {
+            self.pflash_code = try vm.map(
+                MemoryLayout.PFLASH_CODE_BASE,
+                MemoryLayout.PFLASH_CODE_SIZE,
+                hypervisor.MEM_READ_EXEC,
+            );
+        }
         log.debug("mapped pflash CODE: 0x{x} - 0x{x}", .{
             MemoryLayout.PFLASH_CODE_BASE,
             MemoryLayout.PFLASH_CODE_BASE + MemoryLayout.PFLASH_CODE_SIZE,
@@ -2882,18 +3184,98 @@ pub const Machine = struct {
 
         // Map VARS region read-only: guest reads hit memory directly while
         // writes trap into the CFI command interface (see pflash.zig).
-        self.pflash_vars = try vm.map(
-            MemoryLayout.PFLASH_VARS_BASE,
-            MemoryLayout.PFLASH_VARS_SIZE,
-            hypervisor.MEM_READ,
-        );
+        const vars_filled = try self.mapPflashVars(vm);
         log.debug("mapped pflash VARS: 0x{x} - 0x{x}", .{
             MemoryLayout.PFLASH_VARS_BASE,
             MemoryLayout.PFLASH_VARS_BASE + MemoryLayout.PFLASH_VARS_SIZE,
         });
 
-        self.erasePflash();
+        erasePflashSlices(
+            self.pflash_code.?[code_filled..],
+            self.pflash_vars.?[vars_filled..],
+        );
         self.vars_flash = Pflash.init(self.pflash_vars.?);
+    }
+
+    fn mapPflashVars(self: *Machine, vm: *hypervisor.VM) !usize {
+        if (self.config.vars_path) |vars_path| {
+            const existing = std.Io.Dir.cwd().openFile(global.io(), vars_path, .{}) catch |err| {
+                if (err != error.FileNotFound) return err;
+                // No user vars file yet: overlay the read-only bundled template
+                // via MAP_PRIVATE if present (never truncated by persistVars).
+                if (try self.mapBundledVarsTemplate(vm)) |filled| {
+                    log.info("initialized UEFI vars from bundled template", .{});
+                    return filled;
+                }
+                self.pflash_vars = try vm.map(
+                    MemoryLayout.PFLASH_VARS_BASE,
+                    MemoryLayout.PFLASH_VARS_SIZE,
+                    hypervisor.MEM_READ,
+                );
+                log.info("UEFI vars file not found, starting erased: {s}", .{vars_path});
+                return 0;
+            };
+            defer existing.close(global.io());
+
+            // Existing user vars_path may be truncated by persistVars(), so
+            // read into anonymous memory instead of MAP_PRIVATE-mapping it,
+            // while skipping the redundant memset(0xFF) over the loaded prefix.
+            self.pflash_vars = try vm.map(
+                MemoryLayout.PFLASH_VARS_BASE,
+                MemoryLayout.PFLASH_VARS_SIZE,
+                hypervisor.MEM_READ,
+            );
+            const pflash_vars = self.pflash_vars.?;
+            const stat = try existing.stat(global.io());
+            const vars_size: usize = @intCast(@min(stat.size, pflash_vars.len));
+            const bytes_read = try existing.readPositionalAll(global.io(), pflash_vars[0..vars_size], 0);
+            log.info("loaded UEFI vars: {} bytes from {s}", .{ bytes_read, vars_path });
+            return bytes_read;
+        }
+
+        self.pflash_vars = try vm.map(
+            MemoryLayout.PFLASH_VARS_BASE,
+            MemoryLayout.PFLASH_VARS_SIZE,
+            hypervisor.MEM_READ,
+        );
+        return 0;
+    }
+
+    fn mapBundledVarsTemplate(self: *Machine, vm: *hypervisor.VM) !?usize {
+        assert(self.config.isFirmwareBoot());
+        const firmware_path = self.config.firmware_path orelse return null;
+        const firmware_dir = std.fs.path.dirname(firmware_path) orelse return null;
+        const template_path = try std.fs.path.join(self.alloc, &.{ firmware_dir, "QEMU_VARS.fd" });
+        defer self.alloc.free(template_path);
+
+        const file = std.Io.Dir.cwd().openFile(global.io(), template_path, .{}) catch |err| {
+            if (err == error.FileNotFound) return null;
+            return err;
+        };
+        defer file.close(global.io());
+
+        const stat = try file.stat(global.io());
+        const template_size: usize = @intCast(@min(stat.size, MemoryLayout.PFLASH_VARS_SIZE));
+        if (template_size > 0) {
+            const overlays = [_]hypervisor.FileOverlay{.{
+                .fd = file.handle,
+                .memory_offset = 0,
+                .size = template_size,
+            }};
+            self.pflash_vars = try vm.mapWithFileOverlays(
+                MemoryLayout.PFLASH_VARS_BASE,
+                MemoryLayout.PFLASH_VARS_SIZE,
+                hypervisor.MEM_READ,
+                &overlays,
+            );
+        } else {
+            self.pflash_vars = try vm.map(
+                MemoryLayout.PFLASH_VARS_BASE,
+                MemoryLayout.PFLASH_VARS_SIZE,
+                hypervisor.MEM_READ,
+            );
+        }
+        return template_size;
     }
 
     /// Route a guest access to the VARS flash bank through the CFI device and
@@ -2944,16 +3326,22 @@ pub const Machine = struct {
         log.info("saved UEFI vars: {} bytes to {s}", .{ flash.storage.len, vars_path });
     }
 
-    fn erasePflash(self: *Machine) void {
-        const code = self.pflash_code.?;
-        const vars = self.pflash_vars.?;
+    fn erasePflashSlices(code: []u8, vars: []u8) void {
+        const total_bytes = code.len + vars.len;
+        if (total_bytes == 0) return;
+        const page_size = std.heap.pageSize();
+        if (total_bytes <= page_size) {
+            if (code.len > 0) @memset(code, 0xFF);
+            if (vars.len > 0) @memset(vars, 0xFF);
+            return;
+        }
         const worker_count_max = 8;
+        const max_useful_workers = std.math.divCeil(usize, total_bytes, page_size) catch 1;
         const worker_count = @min(
-            std.Thread.getCpuCount() catch 4,
-            worker_count_max,
+            @min(std.Thread.getCpuCount() catch 4, worker_count_max),
+            max_useful_workers,
         );
         assert(worker_count > 0);
-        const total_bytes = code.len + vars.len;
         const chunk_bytes_unaligned = std.math.divCeil(
             usize,
             total_bytes,
@@ -2962,7 +3350,7 @@ pub const Machine = struct {
         const chunk_bytes = std.mem.alignForward(
             usize,
             chunk_bytes_unaligned,
-            std.heap.pageSize(),
+            page_size,
         );
         var jobs: [worker_count_max]PflashEraseJob = undefined;
         var threads: [worker_count_max - 1]?std.Thread = @splat(null);
@@ -2971,11 +3359,13 @@ pub const Machine = struct {
         // (0xFF). Fault the independent banks in parallel; serial first-touch
         // dominates UEFI host startup on large QEMU-compatible flash windows.
         for (0..worker_count) |index| {
+            const start = @min(index * chunk_bytes, total_bytes);
+            const end = @min(start + chunk_bytes, total_bytes);
             jobs[index] = .{
                 .code = code,
                 .vars = vars,
-                .start = index * chunk_bytes,
-                .end = @min((index + 1) * chunk_bytes, total_bytes),
+                .start = start,
+                .end = end,
             };
         }
         for (threads[0 .. worker_count - 1], jobs[0 .. worker_count - 1]) |*thread, *job| {
@@ -2989,78 +3379,6 @@ pub const Machine = struct {
         for (threads[0 .. worker_count - 1], jobs[0 .. worker_count - 1]) |thread, *job| {
             if (thread) |worker| worker.join() else job.run();
         }
-    }
-
-    fn loadFirmware(self: *Machine) !void {
-        const firmware_path = self.config.firmware_path orelse return;
-        log.info("loading firmware: {s}", .{firmware_path});
-
-        const file = try std.Io.Dir.cwd().openFile(global.io(), firmware_path, .{});
-        defer file.close(global.io());
-
-        const stat = try file.stat(global.io());
-        const firmware_size = stat.size;
-
-        if (firmware_size > MemoryLayout.PFLASH_CODE_SIZE) {
-            log.err("firmware too large: {} bytes (max {})", .{ firmware_size, MemoryLayout.PFLASH_CODE_SIZE });
-            return error.FirmwareTooLarge;
-        }
-
-        const pflash = self.pflash_code.?;
-
-        // Read firmware into pflash CODE region (bounded to the file's own
-        // size — see loadKernel for why we don't pass the whole region).
-        const bytes_read = try file.readPositionalAll(global.io(), pflash[0..firmware_size], 0);
-        log.info("loaded firmware: {} bytes at 0x{x}", .{ bytes_read, MemoryLayout.PFLASH_CODE_BASE });
-
-        // Load or create VARS file
-        try self.loadOrCreateVars();
-    }
-
-    fn loadOrCreateVars(self: *Machine) !void {
-        const pflash_vars = self.pflash_vars.?;
-
-        // If vars_path is specified, try to load existing vars
-        if (self.config.vars_path) |vars_path| {
-            const file = std.Io.Dir.cwd().openFile(global.io(), vars_path, .{}) catch |err| {
-                if (err == error.FileNotFound) {
-                    if (try self.loadBundledVarsTemplate(pflash_vars)) {
-                        log.info("initialized UEFI vars from bundled template", .{});
-                    } else {
-                        log.info("UEFI vars file not found, starting erased: {s}", .{vars_path});
-                    }
-                    return;
-                }
-                return err;
-            };
-            defer file.close(global.io());
-
-            const stat = try file.stat(global.io());
-            const vars_size = @min(stat.size, pflash_vars.len);
-            const bytes_read = try file.readPositionalAll(global.io(), pflash_vars[0..vars_size], 0);
-            log.info("loaded UEFI vars: {} bytes from {s}", .{ bytes_read, vars_path });
-        }
-    }
-
-    fn loadBundledVarsTemplate(self: *Machine, pflash_vars: []u8) !bool {
-        assert(pflash_vars.len == MemoryLayout.PFLASH_VARS_SIZE);
-        assert(self.config.isFirmwareBoot());
-
-        const firmware_path = self.config.firmware_path orelse return false;
-        const firmware_dir = std.fs.path.dirname(firmware_path) orelse return false;
-        const template_path = try std.fs.path.join(self.alloc, &.{ firmware_dir, "QEMU_VARS.fd" });
-        defer self.alloc.free(template_path);
-
-        const file = std.Io.Dir.cwd().openFile(global.io(), template_path, .{}) catch |err| {
-            if (err == error.FileNotFound) return false;
-            return err;
-        };
-        defer file.close(global.io());
-
-        const stat = try file.stat(global.io());
-        const template_size = @min(stat.size, pflash_vars.len);
-        _ = try file.readPositionalAll(global.io(), pflash_vars[0..template_size], 0);
-        return true;
     }
 
     /// Firmware boots get their ACPI tables through fw_cfg; Windows boots
@@ -3603,6 +3921,13 @@ pub const Machine = struct {
         }
     }
 
+    fn guestMemory(self: *Machine) GuestMemory {
+        if (self.ram) |ram| {
+            return GuestMemory.bindSlice(MemoryLayout.RAM_BASE, ram);
+        }
+        return GuestMemory.bind(Machine, self, getGuestMemory);
+    }
+
     fn registerVirtioMmioDevice(
         self: *Machine,
         slot: u8,
@@ -3611,7 +3936,7 @@ pub const Machine = struct {
     ) void {
         assert(slot < self.mmio_devices.len);
         assert(self.mmio_devices[slot] == null);
-        device.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        device.setGuestMemory(self.guestMemory());
         device.setIrqCallback(
             callback_binding.Handler1(Machine, bool, void, irq_handler).bind(self),
         );
@@ -3707,6 +4032,7 @@ pub const Machine = struct {
         const device = self.pci_net orelse return;
         const net = self.net orelse return;
         if (queue_idx >= device.transport.queues.len or queue_idx >= net.transport.queues.len) return;
+        net.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[queue_idx];
         const target = &net.transport.queues[queue_idx];
         target.num = source.size;
@@ -3805,6 +4131,7 @@ pub const Machine = struct {
         const dev = input orelse return;
         if (traceInput()) log.debug("input {s} notify queue {}", .{ dev.name, queue_idx });
         if (queue_idx >= device.transport.queues.len or queue_idx >= dev.transport.queues.len) return;
+        dev.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[queue_idx];
         const target = &dev.transport.queues[queue_idx];
         target.num = source.size;
@@ -3816,7 +4143,7 @@ pub const Machine = struct {
         // notify gate and service both rings directly.
         dev.pollEvents();
         if (traceInput()) {
-            const memory = GuestMemory.bind(Machine, self, getGuestMemory);
+            const memory = self.guestMemory();
             const avail = virtio.ring.availIdxMemory(target.*, memory);
             log.debug("input {s} queue {} after kick: ready={} num={} driver=0x{x} avail_idx={?} status_last_avail={} event_last_avail={}", .{
                 dev.name, queue_idx, target.ready, target.num, target.driver_addr, avail, dev.status_last_avail, dev.event_last_avail,
@@ -3913,7 +4240,7 @@ pub const Machine = struct {
                 .implementation = .{ .media = try usb.Optical.Media.init(path) },
             } };
         }
-        const device = pci.Xhci.init(self.alloc, GuestMemory.bind(Machine, self, getGuestMemory), devices) catch |err| {
+        const device = pci.Xhci.init(self.alloc, self.guestMemory(), devices) catch |err| {
             for (&devices) |*entry| if (entry.*) |*attached| attached.deinit();
             return err;
         };
@@ -3935,7 +4262,7 @@ pub const Machine = struct {
         const serial = if (slot == 0) "BOBRVM000001" else "BOBRVM000002";
         const device = try pci.Nvme.init(self.alloc, path, read_only, serial);
         errdefer device.deinit();
-        device.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        device.setGuestMemory(self.guestMemory());
         device.setIrqCallback(.{
             .function = if (slot == 0) nvme0Irq else nvme1Irq,
             .userdata = self,
@@ -4060,6 +4387,7 @@ pub const Machine = struct {
         const blk = block orelse return;
         assert(device.transport.queues.len == 1);
         assert(blk.transport.queues.len == 1);
+        blk.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[queue_idx];
         const target = &blk.transport.queues[queue_idx];
         target.num = source.size;
@@ -4097,6 +4425,7 @@ pub const Machine = struct {
         if (queue_idx >= pci_gpu.transport.queues.len) return;
         if (queue_idx >= gpu_dev.transport.queues.len) return;
 
+        gpu_dev.transport.driver_features = pci_gpu.transport.driver_features;
         const source = pci_gpu.transport.queues[queue_idx];
         const target = &gpu_dev.transport.queues[queue_idx];
         target.num = source.size;
@@ -4333,8 +4662,24 @@ pub const Machine = struct {
         if (ecam_addr.bus == 0 and ecam_addr.function == 0) {
             if (self.pciFunctionAt(ecam_addr.device)) |device| {
                 device.writeConfig(ecam_addr.reg, size, value);
-                if (self.ecam_host) |ecam|
-                    ecam.updateConfig(ecam_addr.device, 0, device.configBytes());
+                if (self.ecam_host) |ecam| {
+                    const start: usize = @as(usize, ecam_addr.reg) & ~@as(usize, 3);
+                    const write_end = @min(
+                        @as(usize, ecam_addr.reg) + size,
+                        pci.ecam.CONFIG_SPACE_SIZE,
+                    );
+                    var end = std.mem.alignForward(usize, write_end, 4);
+                    if (ecam_addr.reg < 0x14 and write_end > 0x10) {
+                        end = @max(end, 0x14);
+                    }
+                    const cfg = device.configBytes();
+                    ecam.updateConfigRange(
+                        ecam_addr.device,
+                        0,
+                        @intCast(start),
+                        cfg[start..end],
+                    );
+                }
                 return;
             }
         }
@@ -4573,7 +4918,7 @@ pub const Machine = struct {
     fn natReplyCallback(self: *Machine, frame: []const u8) void {
         if (self.net) |net| {
             net.queueRxFrame(frame);
-            self.kickCpu(0);
+            self.signalHostPoll(HostPoll.net);
         }
     }
 
@@ -4584,7 +4929,7 @@ pub const Machine = struct {
 
     fn sharedCommitCallback(self: *Machine, lease: SharedNetwork.ReceiveLease) void {
         self.net.?.commitRxFrame(.{ .bytes = lease.frame, .storage_index = @intCast(lease.token) });
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.net);
     }
 
     fn sharedCancelCallback(self: *Machine, lease: SharedNetwork.ReceiveLease) void {
@@ -4610,7 +4955,7 @@ pub const Machine = struct {
             .bytes = lease.frame,
             .storage_index = @intCast(lease.token),
         });
-        self.kickCpu(0);
+        self.signalHostPoll(HostPoll.net);
     }
 
     /// NAT back-pressure: true while the guest RX queue has headroom.
@@ -4646,16 +4991,48 @@ pub const Machine = struct {
         self.kickCpu(cpu_id);
     }
 
-    /// Mark an IRQ pending for a vCPU and force it out of hv_vcpu_run so
-    /// cross-CPU interrupts (SGIs, device IRQs) are delivered promptly.
+    /// Mark an IRQ pending for a vCPU and wake it only if it is actually in
+    /// guest execution (`forceExit`) or parked in WFI (`wake_pipe.signal`).
+    /// Self-kicks and kicks targeting a vCPU already in userspace or already
+    /// kicked issue zero syscalls.
     fn kickCpu(self: *Machine, cpu_id: u8) void {
         if (cpu_id >= self.cpu_states.len) return;
         const state = &self.cpu_states[cpu_id];
-        state.pending_irq.store(true, .release);
-        // Wake a WFI-halted vCPU (blocked on the pipe) and force a
-        // running one out of hv_vcpu_run.
-        state.wake_pipe.signal();
-        if (state.vcpu) |v| v.forceExit() catch {};
+        state.pending_irq.store(true, .seq_cst);
+        if (current_vcpu_machine == self and current_vcpu_id == cpu_id) return;
+
+        var cur = state.exec_state.load(.seq_cst);
+        while (true) {
+            switch (@as(VcpuExecState, @enumFromInt(cur))) {
+                .in_userspace, .kicked_guest, .kicked_wfi => return,
+                .in_guest => {
+                    if (state.exec_state.cmpxchgWeak(
+                        cur,
+                        @intFromEnum(VcpuExecState.kicked_guest),
+                        .acq_rel,
+                        .acquire,
+                    )) |actual| {
+                        cur = actual;
+                        continue;
+                    }
+                    if (state.vcpu) |v| v.forceExit() catch {};
+                    return;
+                },
+                .in_wfi => {
+                    if (state.exec_state.cmpxchgWeak(
+                        cur,
+                        @intFromEnum(VcpuExecState.kicked_wfi),
+                        .acq_rel,
+                        .acquire,
+                    )) |actual| {
+                        cur = actual;
+                        continue;
+                    }
+                    state.wake_pipe.signal();
+                    return;
+                },
+            }
+        }
     }
 };
 
@@ -4829,9 +5206,9 @@ test "Machine and CPU states allocation profile" {
         counted.allocated_bytes,
     );
     try testing.expectEqual(@as(usize, config.vcpu_count), machine.cpu_states.len);
-    // Includes 16 bytes for eight atomically published forwarding ports and
-    // the embedded fw_cfg file directory (16 entries) for firmware boots.
-    if (@sizeOf(Machine) > 8832) {
+    // Includes embedded MiniNat O(1) flow hash tables, Uart TX batching
+    // buffer, forwarded ports, fw_cfg file directory, and cache-line alignment.
+    if (@sizeOf(Machine) > 32 * 1024) {
         std.debug.print("Machine is {} bytes\n", .{@sizeOf(Machine)});
         return error.MachineTooLarge;
     }
@@ -5086,4 +5463,270 @@ test "PCI dispatch routes config and preserves native 64-bit BAR values" {
     try testing.expect(machine.pciBarReadAt(0x20000000, 4) == null);
     try testing.expect(!machine.pciBarWriteAt(0x20000000, 4, 1));
     try testing.expectEqual(@as(u64, 0xffffffff), Machine.ecamMmioRead(machine, (@as(u64, 7) << 15), 4));
+}
+
+test "kickCpu tracks atomic run states and avoids syscalls on self-kick and userspace" {
+    const testing = std.testing;
+    const machine = try Machine.init(testing.allocator, .{ .vcpu_count = 2 });
+    defer machine.deinit();
+
+    const state0 = &machine.cpu_states[0];
+    const state1 = &machine.cpu_states[1];
+
+    // in_userspace: marks pending_irq without changing state or writing wake_pipe.
+    state0.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
+    machine.kickCpu(0);
+    try testing.expect(state0.pending_irq.load(.acquire));
+    try testing.expectEqual(
+        @intFromEnum(VcpuExecState.in_userspace),
+        state0.exec_state.load(.acquire),
+    );
+
+    // Self-kick on the owning vCPU thread skips state transition even if marked in_wfi.
+    current_vcpu_machine = machine;
+    current_vcpu_id = 0;
+    defer {
+        current_vcpu_machine = null;
+        current_vcpu_id = 0xFF;
+    }
+    state0.pending_irq.store(false, .release);
+    state0.exec_state.store(@intFromEnum(VcpuExecState.in_wfi), .release);
+    machine.kickCpu(0);
+    try testing.expect(state0.pending_irq.load(.acquire));
+    try testing.expectEqual(@intFromEnum(VcpuExecState.in_wfi), state0.exec_state.load(.acquire));
+
+    // Cross-CPU kick transitions in_guest -> kicked_guest and coalesces repeats.
+    state1.pending_irq.store(false, .release);
+    state1.exec_state.store(@intFromEnum(VcpuExecState.in_guest), .release);
+    machine.kickCpu(1);
+    try testing.expect(state1.pending_irq.load(.acquire));
+    try testing.expectEqual(
+        @intFromEnum(VcpuExecState.kicked_guest),
+        state1.exec_state.load(.acquire),
+    );
+    machine.kickCpu(1);
+    try testing.expectEqual(
+        @intFromEnum(VcpuExecState.kicked_guest),
+        state1.exec_state.load(.acquire),
+    );
+
+    // Cross-CPU kick transitions in_wfi -> kicked_wfi and signals wake_pipe.
+    state1.wake_pipe.drain();
+    state1.exec_state.store(@intFromEnum(VcpuExecState.in_wfi), .release);
+    machine.kickCpu(1);
+    try testing.expectEqual(
+        @intFromEnum(VcpuExecState.kicked_wfi),
+        state1.exec_state.load(.acquire),
+    );
+    try state1.wake_pipe.wait(0);
+}
+
+test "host_poll_mask coalesces producer signals and drains cleanly" {
+    const testing = std.testing;
+    const machine = try Machine.init(testing.allocator, .{ .vcpu_count = 1 });
+    defer machine.deinit();
+
+    try testing.expectEqual(@as(u8, 0), machine.host_poll_mask.load(.acquire));
+    machine.signalHostPoll(HostPoll.console);
+    machine.signalHostPoll(HostPoll.net);
+    try testing.expectEqual(
+        HostPoll.console | HostPoll.net,
+        machine.host_poll_mask.load(.acquire),
+    );
+
+    machine.pollHostDevices();
+    try testing.expectEqual(@as(u8, 0), machine.host_poll_mask.load(.acquire));
+}
+
+test "writeSparseRam skips untouched pages via mincore and coalesces dirty runs" {
+    const testing = std.testing;
+    const io = global.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const ram_len: usize = 512 * 1024;
+    const ram = try std.posix.mmap(
+        null,
+        ram_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(ram);
+
+    // Touch two non-adjacent spans; leave everything else untouched.
+    @memset(ram[64 * 1024 .. 192 * 1024], 0x3C);
+    @memset(ram[ram_len - 16 * 1024 ..], 0xC3);
+
+    const ram_base: u64 = 4096;
+    {
+        const out = try tmp.dir.createFile(io, "sparse.img", .{});
+        defer out.close(io);
+        const written = try Machine.writeSparseRam(io, out, ram, ram_base, &.{});
+        try testing.expectEqual(@as(usize, 192 * 1024), written);
+        if (std.c.ftruncate(out.handle, @intCast(ram_base + ram_len)) != 0) {
+            return error.Truncate;
+        }
+    }
+
+    const in_file = try tmp.dir.openFile(io, "sparse.img", .{ .mode = .read_only });
+    defer in_file.close(io);
+    const restored = try testing.allocator.alloc(u8, ram_len);
+    defer testing.allocator.free(restored);
+    @memset(restored, 0);
+
+    try testing.expect(Machine.readRamDataRegions(in_file, restored, ram_base));
+    try testing.expectEqualSlices(u8, ram, restored);
+}
+
+test "writeSparseRam preserves cold non-resident file-overlay pages" {
+    const testing = std.testing;
+    const io = global.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const overlay_off: usize = 128 * 1024;
+    const overlay_len: usize = 128 * 1024;
+    const ram_len: usize = 512 * 1024;
+
+    var expected_overlay: [overlay_len]u8 = undefined;
+    for (&expected_overlay, 0..) |*byte, i| {
+        byte.* = @truncate((i % 251) + 1);
+    }
+
+    {
+        const overlay_out = try tmp.dir.createFile(io, "overlay.bin", .{});
+        defer overlay_out.close(io);
+        if (builtin.os.tag == .macos) {
+            const F_NOCACHE: c_int = 48;
+            try testing.expect(std.c.fcntl(overlay_out.handle, F_NOCACHE, @as(c_int, 1)) != -1);
+        }
+        try overlay_out.writePositionalAll(io, &expected_overlay, 0);
+    }
+
+    const overlay_in = try tmp.dir.openFile(io, "overlay.bin", .{ .mode = .read_only });
+    defer overlay_in.close(io);
+    if (builtin.os.tag == .macos) {
+        const F_NOCACHE: c_int = 48;
+        try testing.expect(std.c.fcntl(overlay_in.handle, F_NOCACHE, @as(c_int, 1)) != -1);
+    }
+
+    const ram = try std.posix.mmap(
+        null,
+        ram_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+        -1,
+        0,
+    );
+    defer std.posix.munmap(ram);
+
+    const target: [*]align(std.heap.page_size_min) u8 = @ptrCast(@alignCast(
+        ram.ptr + overlay_off,
+    ));
+    const mapped = try std.posix.mmap(
+        target,
+        overlay_len,
+        .{ .READ = true, .WRITE = true },
+        .{ .TYPE = .PRIVATE, .FIXED = true },
+        overlay_in.handle,
+        0,
+    );
+    try testing.expectEqual(target, mapped.ptr);
+
+    const ram_base: u64 = 4096;
+    const overlays = [_]RamOverlayRange{.{
+        .start = overlay_off,
+        .end = overlay_off + overlay_len,
+    }};
+    {
+        const out = try tmp.dir.createFile(io, "overlay-sparse.img", .{});
+        defer out.close(io);
+        const written = try Machine.writeSparseRam(io, out, ram, ram_base, &overlays);
+        try testing.expectEqual(overlay_len, written);
+        if (std.c.ftruncate(out.handle, @intCast(ram_base + ram_len)) != 0) {
+            return error.Truncate;
+        }
+    }
+
+    const in_file = try tmp.dir.openFile(io, "overlay-sparse.img", .{ .mode = .read_only });
+    defer in_file.close(io);
+    const restored = try testing.allocator.alloc(u8, ram_len);
+    defer testing.allocator.free(restored);
+    @memset(restored, 0);
+
+    try testing.expect(Machine.readRamDataRegions(in_file, restored, ram_base));
+    try testing.expect(std.mem.allEqual(u8, restored[0..overlay_off], 0));
+    try testing.expectEqualSlices(
+        u8,
+        &expected_overlay,
+        restored[overlay_off .. overlay_off + overlay_len],
+    );
+    try testing.expect(std.mem.allEqual(u8, restored[overlay_off + overlay_len ..], 0));
+}
+
+test "ecamMmioWrite syncs unaligned cross-dword writes into ecam_host" {
+    const testing = std.testing;
+    const machine = try Machine.init(testing.allocator, .{});
+    defer machine.deinit();
+
+    const ecam = try pci.EcamHost.init(testing.allocator, true);
+    machine.ecam_host = ecam;
+    machine.block2 = try virtio.Block.init(testing.allocator);
+    machine.pci_block2 = try pci.VirtioPciDevice.init(testing.allocator, 2, 0, 1, 64);
+
+    const slot: u5 = 1;
+    try ecam.addDevice(slot, 0, pci.PciDevice.initVirtioBlock(0x10002000));
+    const slot_base: u64 = @as(u64, slot) << 15;
+
+    Machine.ecamMmioWrite(machine, slot_base + 0x10, 4, 0x10002000);
+    try testing.expectEqual(
+        @as(u64, 0x10002000),
+        ecam.read(MemoryLayout.ECAM_BASE + slot_base + 0x10, 4),
+    );
+
+    // Unaligned 4-byte write at reg=0x0E spans 0x0E..0x11 and updates BAR0 low 16 bits.
+    Machine.ecamMmioWrite(machine, slot_base + 0x0E, 4, 0x5000 << 16);
+    try testing.expectEqual(
+        @as(u64, 0x10005000),
+        Machine.ecamMmioRead(machine, slot_base + 0x10, 4),
+    );
+    try testing.expectEqual(
+        @as(u64, 0x10005000),
+        ecam.read(MemoryLayout.ECAM_BASE + slot_base + 0x10, 4),
+    );
+}
+
+test "erasePflashSlices handles empty, sub-page, and sub-worker-window tails safely" {
+    const testing = std.testing;
+
+    // Both empty: no-op.
+    Machine.erasePflashSlices(&.{}, &.{});
+
+    // Empty code + 4 KiB vars tail (previously panicked when start > end).
+    var vars_small: [4096]u8 = @splat(0);
+    Machine.erasePflashSlices(&.{}, &vars_small);
+    try testing.expect(std.mem.allEqual(u8, &vars_small, 0xFF));
+
+    // 4 KiB code tail + empty vars.
+    var code_small: [4096]u8 = @splat(0);
+    Machine.erasePflashSlices(&code_small, &.{});
+    try testing.expect(std.mem.allEqual(u8, &code_small, 0xFF));
+
+    // Empty code + multi-page tail smaller than worker_count * pageSize().
+    var vars_medium: [24 * 1024]u8 = @splat(0);
+    Machine.erasePflashSlices(&.{}, &vars_medium);
+    try testing.expect(std.mem.allEqual(u8, &vars_medium, 0xFF));
+
+    // Direct PflashEraseJob with empty/inverted range must be a safe no-op.
+    var untouched: [16]u8 = @splat(0);
+    const noop_job = PflashEraseJob{
+        .code = &.{},
+        .vars = &untouched,
+        .start = 32,
+        .end = 16,
+    };
+    noop_job.run();
+    try testing.expect(std.mem.allEqual(u8, &untouched, 0));
 }

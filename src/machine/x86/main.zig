@@ -1,9 +1,11 @@
 //! Minimal x86 PC machine for direct Linux boot on KVM.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const agent = @import("../../agent/main.zig");
 const callback_binding = @import("../../callback.zig");
 const file_compat = @import("../../compat/file.zig");
+const thread_compat = @import("../../compat/thread.zig");
 const global = @import("../../global.zig");
 const GuestMemory = @import("../../guest_memory.zig").GuestMemory;
 const kvm = @import("../../hypervisor/kvm/main.zig");
@@ -292,14 +294,12 @@ pub const Machine = struct {
     pci_net: ?*pci.VirtioPciDevice = null,
     nat: mininat.MiniNat = undefined,
     net_enabled: bool = false,
-    net_wakeup: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     net_irq_desired: bool = false,
     net_irq_injected: bool = false,
     gpu: ?*virtio.Gpu = null,
     pci_gpu: ?*pci.VirtioPciDevice = null,
     gpu_irq_desired: bool = false,
     gpu_irq_injected: bool = false,
-    gpu_wakeup: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     gpu_notifications: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     keyboard: ?*virtio.Input = null,
     pci_keyboard: ?*pci.VirtioPciDevice = null,
@@ -309,7 +309,6 @@ pub const Machine = struct {
     pci_tablet: ?*pci.VirtioPciDevice = null,
     tablet_irq_desired: bool = false,
     tablet_irq_injected: bool = false,
-    input_wakeup: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     share: ?*virtio.P9 = null,
     pci_share: ?*pci.VirtioPciDevice = null,
     share_irq_desired: bool = false,
@@ -320,13 +319,18 @@ pub const Machine = struct {
     rng_irq_injected: bool = false,
     console: ?*virtio.Console = null,
     pci_console: ?*pci.VirtioPciDevice = null,
-    console_wakeup: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     console_irq_desired: bool = false,
     console_irq_injected: bool = false,
     sound: ?*virtio.Snd = null,
     pci_sound: ?*pci.VirtioPciDevice = null,
     sound_irq_desired: bool = false,
     sound_irq_injected: bool = false,
+    /// Packed wakeup bitmask (AsyncWakeup.*) checked with a single acquire load
+    /// before any atomic RMW on the vCPU exit path.
+    async_wakeup_mask: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    /// Cached last-hit PCI BAR device kind for O(1) repeated BAR MMIO dispatch
+    /// even when firmware relocates BARs outside the default 0xd000_0000 window.
+    last_bar_kind: BarKind = .none,
     qga: ?*agent.Qga = null,
     vdagent: ?agent.Vdagent = null,
     native_agent: ?*agent.Native = null,
@@ -339,8 +343,45 @@ pub const Machine = struct {
     mmio_exits_total: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     last_mmio_address: ?u64 = null,
 
+    const AsyncWakeup = struct {
+        const net: u8 = 1 << 0;
+        const input: u8 = 1 << 1;
+        const console: u8 = 1 << 2;
+        const gpu: u8 = 1 << 3;
+        const non_gpu: u8 = net | input | console;
+    };
+
+    const BarKind = enum(u8) {
+        none,
+        block,
+        block2,
+        net,
+        gpu,
+        keyboard,
+        tablet,
+        share,
+        rng,
+        console,
+        sound,
+    };
+
+    const default_bar_aperture_base: u64 = pci_block_bar_initial;
+    const default_bar_stride: u64 = 0x10000;
+    const default_bar_kinds = [_]BarKind{
+        .block, // 0xd000_0000
+        .block2, // 0xd001_0000
+        .net, // 0xd002_0000
+        .gpu, // 0xd003_0000
+        .keyboard, // 0xd004_0000
+        .tablet, // 0xd005_0000
+        .share, // 0xd006_0000
+        .rng, // 0xd007_0000
+        .console, // 0xd008_0000
+        .sound, // 0xd009_0000
+    };
+
     const VcpuSlot = struct {
-        vcpu: kvm.Vcpu,
+        vcpu: kvm.Vcpu align(std.atomic.cache_line),
         debug_line: [128]u8 = undefined,
         debug_line_len: usize = 0,
         thread: ?std.Thread = null,
@@ -628,7 +669,7 @@ pub const Machine = struct {
         device.config[0x3c] = pci_block_irq;
         device.config[0x3d] = 1;
         device.transport.setDeviceConfig(std.mem.asBytes(&block.config));
-        block.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        block.setGuestMemory(self.guestMemory());
         block.setIrqCallback(virtio.mmio.Irq.initRaw(blockIrq, self));
         self.block = block;
         self.pci_block = device;
@@ -676,7 +717,7 @@ pub const Machine = struct {
         device.config[0x3d] = 1;
         device.transport.setDeviceConfig(std.mem.asBytes(&block.config));
         device.transport.setNotifyCallback(block2Notify, self);
-        block.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        block.setGuestMemory(self.guestMemory());
         block.setIrqCallback(virtio.mmio.Irq.initRaw(block2Irq, self));
         self.block2 = block;
         self.pci_block2 = device;
@@ -709,7 +750,7 @@ pub const Machine = struct {
         device.config[0x3d] = 1;
         device.transport.setDeviceConfig(std.mem.asBytes(&net.config));
         device.transport.setNotifyCallback(netNotify, self);
-        net.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        net.setGuestMemory(self.guestMemory());
         net.setIrqCallback(virtio.mmio.Irq.initRaw(netIrq, self));
 
         self.net = net;
@@ -778,7 +819,7 @@ pub const Machine = struct {
         );
         errdefer gpu.deinit();
         gpu.setDisplaySize(width, height);
-        gpu.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        gpu.setGuestMemory(self.guestMemory());
         gpu.setIrqCallback(virtio.mmio.Irq.initRaw(gpuIrq, self));
 
         const device = try pci.VirtioPciDevice.init(
@@ -837,7 +878,7 @@ pub const Machine = struct {
         std.debug.assert(self.pci_share == null);
         const share = try virtio.P9.init(allocator, "host", path, false);
         errdefer share.deinit();
-        share.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        share.setGuestMemory(self.guestMemory());
         share.setIrqCallback(virtio.mmio.Irq.initRaw(shareIrq, self));
         const device = try pci.VirtioPciDevice.init(
             allocator,
@@ -862,7 +903,7 @@ pub const Machine = struct {
         std.debug.assert(self.pci_rng == null);
         const rng = try virtio.Rng.init(allocator);
         errdefer rng.deinit();
-        rng.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        rng.setGuestMemory(self.guestMemory());
         rng.setIrqCallback(virtio.mmio.Irq.initRaw(rngIrq, self));
         const device = try pci.VirtioPciDevice.init(
             allocator,
@@ -890,7 +931,7 @@ pub const Machine = struct {
         std.debug.assert(self.pci_sound == null);
         const sound = try virtio.Snd.init(allocator);
         errdefer sound.deinit();
-        sound.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        sound.setGuestMemory(self.guestMemory());
         sound.setIrqCallback(virtio.mmio.Irq.initRaw(soundIrq, self));
         sound.setSink(sink);
         const device = try pci.VirtioPciDevice.init(
@@ -924,7 +965,7 @@ pub const Machine = struct {
             "org.bobrvm.clipboard.0",
         });
         errdefer console.deinit();
-        console.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        console.setGuestMemory(self.guestMemory());
         console.setIrqCallback(virtio.mmio.Irq.initRaw(consoleIrq, self));
 
         const device = try pci.VirtioPciDevice.init(
@@ -1130,7 +1171,7 @@ pub const Machine = struct {
     ) AttachInputError!AttachedInput {
         const input = try virtio.Input.init(allocator, subtype);
         errdefer input.deinit();
-        input.setGuestMemory(GuestMemory.bind(Machine, self, getGuestMemory));
+        input.setGuestMemory(self.guestMemory());
         input.setIrqCallback(virtio.mmio.Irq.initRaw(irq_callback, self));
         const device = try pci.VirtioPciDevice.init(
             allocator,
@@ -1597,17 +1638,24 @@ pub const Machine = struct {
     }
 
     fn waitUntilVcpusParked(self: *Machine) !void {
-        var waited_ms: u32 = 0;
-        while (waited_ms < 2000) : (waited_ms += 1) {
+        const io = global.io();
+        const deadline_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+        const limit_ns = deadline_ns + 2 * std.time.ns_per_s;
+        self.state_mutex.lockUncancelable(io);
+        defer self.state_mutex.unlock(io);
+        while (true) {
             var all_parked = true;
             for (self.vcpus) |*slot| all_parked = all_parked and slot.parked.load(.acquire);
             if (all_parked) return;
-            std.Io.Clock.Duration.sleep(.{
-                .raw = .{ .nanoseconds = std.time.ns_per_ms },
-                .clock = .awake,
-            }, global.io()) catch {};
+            const now_ns: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
+            if (now_ns >= limit_ns) return error.Timeout;
+            thread_compat.waitTimeout(&self.state_condition, io, &self.state_mutex, .{
+                .duration = .{
+                    .raw = .{ .nanoseconds = @intCast(@min(limit_ns - now_ns, 50 * std.time.ns_per_ms)) },
+                    .clock = .awake,
+                },
+            }) catch {};
         }
-        return error.Timeout;
     }
 
     fn restartBlockFastPath(self: *Machine) void {
@@ -1736,14 +1784,31 @@ pub const Machine = struct {
         slot.thread_id.store(@intCast(std.Thread.getCurrentId()), .release);
         defer slot.thread_id.store(0, .release);
 
+        // Batch per-vCPU exit counting to eliminate shared atomic cache-line
+        // bouncing across vCPUs while keeping tight exits_max limits exact.
+        const exit_flush_stride: u64 = if (exits_max <= 1024) 1 else 256;
+        var local_exits: u64 = 0;
+        defer if (local_exits != 0) {
+            _ = self.exits_total.fetchAdd(local_exits, .monotonic);
+        };
+
         while (true) {
             slot.vcpu.clearExitRequest();
             switch (self.run_state.load(.acquire)) {
                 .running => {},
                 .paused => {
+                    if (local_exits != 0) {
+                        _ = self.exits_total.fetchAdd(local_exits, .monotonic);
+                        local_exits = 0;
+                    }
+                    self.state_mutex.lockUncancelable(global.io());
                     slot.parked.store(true, .release);
-                    self.waitWhilePaused();
+                    self.state_condition.broadcast(global.io());
+                    while (self.run_state.load(.acquire) == .paused) {
+                        self.state_condition.waitUncancelable(global.io(), &self.state_mutex);
+                    }
                     slot.parked.store(false, .release);
+                    self.state_mutex.unlock(global.io());
                     continue;
                 },
                 .guest_shutdown => return .guest_shutdown,
@@ -1762,8 +1827,11 @@ pub const Machine = struct {
                 },
                 else => return err,
             };
-            if (self.exits_total.fetchAdd(1, .monotonic) >= exits_max) {
-                return error.ExitLimitReached;
+            local_exits += 1;
+            if (local_exits >= exit_flush_stride) {
+                const prev = self.exits_total.fetchAdd(local_exits, .monotonic);
+                local_exits = 0;
+                if (prev >= exits_max) return error.ExitLimitReached;
             }
             if (exit == .halted or exit == .interrupted) continue;
             if (exit == .shutdown) return .guest_shutdown;
@@ -1779,10 +1847,18 @@ pub const Machine = struct {
             }
             try self.syncBlockIrq();
             try self.syncBlock2Irq();
-            if (self.net_wakeup.swap(false, .acq_rel)) self.processNet();
+            const post_mask = self.async_wakeup_mask.load(.acquire) &
+                (AsyncWakeup.net | AsyncWakeup.input);
+            if (post_mask != 0) {
+                const claimed = self.async_wakeup_mask.fetchAnd(
+                    ~(AsyncWakeup.net | AsyncWakeup.input),
+                    .acq_rel,
+                );
+                if (claimed & AsyncWakeup.net != 0) self.processNet();
+                if (claimed & AsyncWakeup.input != 0) self.processInput();
+            }
             try self.syncNetIrq();
             try self.syncGpuIrq();
-            if (self.input_wakeup.swap(false, .acq_rel)) self.processInput();
             try self.syncInputIrqs();
             try self.syncShareIrq();
             try self.syncRngIrq();
@@ -1792,26 +1868,28 @@ pub const Machine = struct {
     }
 
     fn processAsyncDevices(self: *Machine, vcpu_index: usize) RunError!void {
-        const network = self.net_wakeup.swap(false, .acq_rel);
-        const input = self.input_wakeup.swap(false, .acq_rel);
-        const console = self.console_wakeup.swap(false, .acq_rel);
-        const gpu = vcpu_index == 0 and self.gpu_wakeup.swap(false, .acq_rel);
-        if (!network and !input and !console and !gpu) return;
+        const eligible: u8 = if (vcpu_index == 0)
+            AsyncWakeup.non_gpu | AsyncWakeup.gpu
+        else
+            AsyncWakeup.non_gpu;
+        if (self.async_wakeup_mask.load(.acquire) & eligible == 0) return;
+        const bits = self.async_wakeup_mask.fetchAnd(~eligible, .acq_rel) & eligible;
+        if (bits == 0) return;
         self.exit_lock.lockUncancelable(global.io());
         defer self.exit_lock.unlock(global.io());
-        if (network) {
+        if (bits & AsyncWakeup.net != 0) {
             self.processNet();
             try self.syncNetIrq();
         }
-        if (input) {
+        if (bits & AsyncWakeup.input != 0) {
             self.processInput();
             try self.syncInputIrqs();
         }
-        if (console) {
+        if (bits & AsyncWakeup.console != 0) {
             self.processConsole();
             try self.syncConsoleIrq();
         }
-        if (gpu) {
+        if (bits & AsyncWakeup.gpu != 0) {
             self.processGpu();
             try self.syncGpuIrq();
         }
@@ -1840,14 +1918,6 @@ pub const Machine = struct {
             slot.vcpu.requestExit();
             const thread_id = slot.thread_id.load(.acquire);
             if (thread_id != 0 and thread_id != current_id) kvm.interruptThread(thread_id);
-        }
-    }
-
-    fn waitWhilePaused(self: *Machine) void {
-        self.state_mutex.lockUncancelable(global.io());
-        defer self.state_mutex.unlock(global.io());
-        while (self.run_state.load(.acquire) == .paused) {
-            self.state_condition.waitUncancelable(global.io(), &self.state_mutex);
         }
     }
 
@@ -2127,67 +2197,100 @@ pub const Machine = struct {
         if (access.direction == .read) @memset(access.data, 0xff);
     }
 
+    fn dispatchPciBarKind(self: *Machine, kind: BarKind, access: kvm.MmioExit) bool {
+        return switch (kind) {
+            .none => false,
+            .block => if (self.pci_block) |device|
+                if (self.block) |block|
+                    self.handleBlockPciBar(
+                        device,
+                        block,
+                        access,
+                        &self.block_irq_desired,
+                        self.block_fast_enabled,
+                    )
+                else
+                    false
+            else
+                false,
+            .block2 => if (self.pci_block2) |device|
+                if (self.block2) |block|
+                    self.handleBlockPciBar(
+                        device,
+                        block,
+                        access,
+                        &self.block2_irq_desired,
+                        false,
+                    )
+                else
+                    false
+            else
+                false,
+            .net => if (self.pci_net) |device|
+                if (self.net) |net| self.handleNetPciBar(device, net, access) else false
+            else
+                false,
+            .gpu => if (self.pci_gpu) |device|
+                if (self.gpu) |gpu| self.handleGpuPciBar(device, gpu, access) else false
+            else
+                false,
+            .keyboard => if (self.pci_keyboard) |device|
+                if (self.keyboard) |input| self.handleInputPciBar(device, input, access) else false
+            else
+                false,
+            .tablet => if (self.pci_tablet) |device|
+                if (self.tablet) |input| self.handleInputPciBar(device, input, access) else false
+            else
+                false,
+            .share => if (self.pci_share) |device|
+                if (self.share) |share| self.handleSharePciBar(device, share, access) else false
+            else
+                false,
+            .rng => if (self.pci_rng) |device|
+                if (self.rng) |rng| self.handleRngPciBar(device, rng, access) else false
+            else
+                false,
+            .console => if (self.pci_console) |device|
+                if (self.console) |console|
+                    self.handleConsolePciBar(device, console, access)
+                else
+                    false
+            else
+                false,
+            .sound => if (self.pci_sound) |device|
+                if (self.sound) |sound| self.handleSoundPciBar(device, sound, access) else false
+            else
+                false,
+        };
+    }
+
+    fn defaultBarKindAt(address: u64) ?BarKind {
+        if (address < default_bar_aperture_base) return null;
+        const rel = address - default_bar_aperture_base;
+        const slot_index = rel / default_bar_stride;
+        if (slot_index >= default_bar_kinds.len) return null;
+        if (rel % default_bar_stride >= pci.virtio_pci.BAR0_SIZE) return null;
+        return default_bar_kinds[@intCast(slot_index)];
+    }
+
     fn handlePciBar(self: *Machine, access: kvm.MmioExit) bool {
-        if (self.pci_block) |device| {
-            if (self.block) |block| {
-                if (self.handleBlockPciBar(
-                    device,
-                    block,
-                    access,
-                    &self.block_irq_desired,
-                    self.block_fast_enabled,
-                )) return true;
+        // Fast path 1: last-hit BAR kind (O(1) even when firmware relocates BARs).
+        if (self.last_bar_kind != .none and self.dispatchPciBarKind(self.last_bar_kind, access)) {
+            return true;
+        }
+        // Fast path 2: direct slot index in the default 0xd000_0000 aperture.
+        if (defaultBarKindAt(access.address)) |kind| {
+            if (kind != self.last_bar_kind and self.dispatchPciBarKind(kind, access)) {
+                self.last_bar_kind = kind;
+                return true;
             }
         }
-        if (self.pci_block2) |device| {
-            if (self.block2) |block| {
-                if (self.handleBlockPciBar(
-                    device,
-                    block,
-                    access,
-                    &self.block2_irq_desired,
-                    false,
-                )) return true;
-            }
-        }
-        if (self.pci_net) |device| {
-            if (self.net) |net| {
-                if (self.handleNetPciBar(device, net, access)) return true;
-            }
-        }
-        if (self.pci_gpu) |device| {
-            if (self.gpu) |gpu| {
-                if (self.handleGpuPciBar(device, gpu, access)) return true;
-            }
-        }
-        if (self.pci_keyboard) |device| {
-            if (self.keyboard) |input| {
-                if (self.handleInputPciBar(device, input, access)) return true;
-            }
-        }
-        if (self.pci_tablet) |device| {
-            if (self.tablet) |input| {
-                if (self.handleInputPciBar(device, input, access)) return true;
-            }
-        }
-        if (self.pci_share) |device| {
-            if (self.share) |share| {
-                if (self.handleSharePciBar(device, share, access)) return true;
-            }
-        }
-        if (self.pci_rng) |device| {
-            if (self.rng) |rng| {
-                if (self.handleRngPciBar(device, rng, access)) return true;
-            }
-        }
-        if (self.pci_console) |device| {
-            if (self.console) |console| {
-                if (self.handleConsolePciBar(device, console, access)) return true;
-            }
-        }
-        if (self.pci_sound) |device| {
-            if (self.sound) |sound| {
-                if (self.handleSoundPciBar(device, sound, access)) return true;
+        // Fallback: firmware relocated a BAR outside the default aperture.
+        for (default_bar_kinds) |kind| {
+            if (kind == self.last_bar_kind) continue;
+            if (self.dispatchPciBarKind(kind, access)) {
+                self.last_bar_kind = kind;
+                return true;
             }
         }
         return false;
@@ -2632,6 +2735,13 @@ pub const Machine = struct {
         }
     }
 
+    fn guestMemory(self: *Machine) GuestMemory {
+        if (self.high_memory == null) {
+            return GuestMemory.bindSlice(0, self.memory);
+        }
+        return GuestMemory.bindWithFastSlice(Machine, self, getGuestMemory, 0, self.memory);
+    }
+
     fn getGuestMemory(self: *Machine, address: u64, length: usize) ?[]u8 {
         if (address <= self.memory.len) {
             const offset: usize = @intCast(address);
@@ -2678,6 +2788,7 @@ pub const Machine = struct {
     }
 
     fn processBlockDevice(device: *pci.VirtioPciDevice, block: *virtio.Block) void {
+        block.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[0];
         const target = &block.transport.queues[0];
         target.num = source.size;
@@ -2697,6 +2808,7 @@ pub const Machine = struct {
     fn processNet(self: *Machine) void {
         const device = self.pci_net orelse return;
         const net = self.net orelse return;
+        net.transport.driver_features = device.transport.driver_features;
         for (device.transport.queues, 0..) |source, queue_index| {
             const target = &net.transport.queues[queue_index];
             target.num = source.size;
@@ -2738,7 +2850,7 @@ pub const Machine = struct {
         if (primary_thread_id == 0 or
             primary_thread_id != @as(u32, @intCast(std.Thread.getCurrentId())))
         {
-            self.gpu_wakeup.store(true, .release);
+            _ = self.async_wakeup_mask.fetchOr(AsyncWakeup.gpu, .release);
             self.wakePrimaryVcpu();
             return;
         }
@@ -2748,6 +2860,7 @@ pub const Machine = struct {
     fn processGpu(self: *Machine) void {
         const device = self.pci_gpu orelse return;
         const gpu = self.gpu orelse return;
+        gpu.transport.driver_features = device.transport.driver_features;
         for (device.transport.queues, 0..) |source, queue_index| {
             const target = &gpu.transport.queues[queue_index];
             target.num = source.size;
@@ -2796,6 +2909,7 @@ pub const Machine = struct {
         const input = input_optional orelse return;
         if (queue_index >= device.transport.queues.len or
             queue_index >= input.transport.queues.len) return;
+        input.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[queue_index];
         const target = &input.transport.queues[queue_index];
         target.num = source.size;
@@ -2855,7 +2969,7 @@ pub const Machine = struct {
     }
 
     fn wakeInput(self: *Machine) void {
-        self.input_wakeup.store(true, .release);
+        _ = self.async_wakeup_mask.fetchOr(AsyncWakeup.input, .release);
         self.wakePrimaryVcpu();
     }
 
@@ -2880,6 +2994,7 @@ pub const Machine = struct {
         const self: *Machine = @ptrCast(@alignCast(userdata orelse return));
         const device = self.pci_share orelse return;
         const share = self.share orelse return;
+        share.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[0];
         const target = &share.transport.queues[0];
         target.num = source.size;
@@ -2913,6 +3028,7 @@ pub const Machine = struct {
         const self: *Machine = @ptrCast(@alignCast(userdata orelse return));
         const device = self.pci_rng orelse return;
         const rng = self.rng orelse return;
+        rng.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[0];
         const target = &rng.transport.queues[0];
         target.num = source.size;
@@ -2960,6 +3076,7 @@ pub const Machine = struct {
     }
 
     fn syncConsoleQueues(device: *pci.VirtioPciDevice, console: *virtio.Console) void {
+        console.transport.driver_features = device.transport.driver_features;
         for (device.transport.queues, 0..) |source, queue_index| {
             const target = &console.transport.queues[queue_index];
             target.num = source.size;
@@ -2997,6 +3114,7 @@ pub const Machine = struct {
         const sound = self.sound orelse return;
         if (queue_index >= device.transport.queues.len or
             queue_index >= sound.transport.queues.len) return;
+        sound.transport.driver_features = device.transport.driver_features;
         const source = device.transport.queues[queue_index];
         const target = &sound.transport.queues[queue_index];
         target.num = source.size;
@@ -3066,7 +3184,7 @@ pub const Machine = struct {
     }
 
     fn wakeConsole(self: *Machine) void {
-        self.console_wakeup.store(true, .release);
+        _ = self.async_wakeup_mask.fetchOr(AsyncWakeup.console, .release);
         self.wakePrimaryVcpu();
     }
 
@@ -3108,7 +3226,7 @@ pub const Machine = struct {
     }
 
     fn wakeNet(self: *Machine) void {
-        self.net_wakeup.store(true, .release);
+        _ = self.async_wakeup_mask.fetchOr(AsyncWakeup.net, .release);
         self.wakePrimaryVcpu();
     }
 
@@ -3453,19 +3571,139 @@ fn readSuspendHeader(
     return .{ .state_len = state_len };
 }
 
+const snapshot_write_coalesce_max: usize = 8 * 1024 * 1024;
+const pagemap_batch_pages: usize = 1024;
+const pagemap_present_or_swapped_mask: u64 = (@as(u64, 1) << 63) | (@as(u64, 1) << 62);
+
+/// Write `bytes` sparsely to `file` starting at `base`. On Linux, consults
+/// `/proc/self/pagemap` (checking both present and swapped bits so swapped
+/// pages are never dropped) to skip untouched anonymous pages without faulting
+/// them in, and coalesces contiguous non-zero runs up to 8 MiB per write.
 fn writeSparse(file: std.Io.File, bytes: []const u8, base: u64) !usize {
+    if (bytes.len == 0) return 0;
+    const io = global.io();
+    const page_size = std.heap.pageSize();
+    const can_pagemap = builtin.os.tag == .linux and
+        (@intFromPtr(bytes.ptr) % page_size == 0) and
+        (bytes.len % page_size == 0) and
+        (snapshot_chunk_bytes % page_size == 0);
+    const pagemap_file: ?std.Io.File = if (can_pagemap)
+        std.Io.Dir.openFileAbsolute(io, "/proc/self/pagemap", .{ .mode = .read_only }) catch null
+    else
+        null;
+    defer if (pagemap_file) |pm| pm.close(io);
+
+    const pages_per_chunk = @max(@as(usize, 1), snapshot_chunk_bytes / page_size);
+    const batch_pages_cap = pagemap_batch_pages - (pagemap_batch_pages % pages_per_chunk);
+    var pagemap_entries: [pagemap_batch_pages]u64 = undefined;
+
     var offset: usize = 0;
     var written: usize = 0;
-    while (offset < bytes.len) : (offset += snapshot_chunk_bytes) {
-        const chunk = bytes[offset..@min(offset + snapshot_chunk_bytes, bytes.len)];
-        if (std.mem.allEqual(u8, chunk, 0)) continue;
-        try file.writePositionalAll(global.io(), chunk, base + offset);
-        written += chunk.len;
+    var run_start: ?usize = null;
+
+    while (offset < bytes.len) {
+        const batch_pages = @min((bytes.len - offset) / page_size, batch_pages_cap);
+        const batch_len = if (pagemap_file != null and batch_pages > 0)
+            batch_pages * page_size
+        else
+            @min(snapshot_chunk_bytes, bytes.len - offset);
+
+        var have_pagemap = false;
+        if (pagemap_file) |pm| {
+            if (batch_pages > 0) {
+                const vaddr = @intFromPtr(bytes.ptr + offset);
+                const pm_offset: u64 = (@as(u64, vaddr) / page_size) * @sizeOf(u64);
+                const pm_bytes = std.mem.sliceAsBytes(pagemap_entries[0..batch_pages]);
+                if (pm.readPositionalAll(io, pm_bytes, pm_offset)) |got| {
+                    have_pagemap = got == pm_bytes.len;
+                } else |_| {}
+            }
+        }
+
+        var rel: usize = 0;
+        while (rel < batch_len) : (rel += snapshot_chunk_bytes) {
+            const chunk_off = offset + rel;
+            const chunk_len = @min(snapshot_chunk_bytes, bytes.len - chunk_off);
+            var maybe_present = true;
+            if (have_pagemap) {
+                const page_start = rel / page_size;
+                const page_count = (chunk_len + page_size - 1) / page_size;
+                maybe_present = false;
+                for (pagemap_entries[page_start .. page_start + page_count]) |entry| {
+                    if (entry & pagemap_present_or_swapped_mask != 0) {
+                        maybe_present = true;
+                        break;
+                    }
+                }
+            }
+            const non_zero = maybe_present and
+                !std.mem.allEqual(u8, bytes[chunk_off .. chunk_off + chunk_len], 0);
+            if (non_zero) {
+                if (run_start == null) run_start = chunk_off;
+                const start = run_start.?;
+                if ((chunk_off + chunk_len) - start >= snapshot_write_coalesce_max) {
+                    const span = bytes[start .. chunk_off + chunk_len];
+                    try file.writePositionalAll(io, span, base + start);
+                    written += span.len;
+                    run_start = null;
+                }
+            } else if (run_start) |start| {
+                const span = bytes[start..chunk_off];
+                try file.writePositionalAll(io, span, base + start);
+                written += span.len;
+                run_start = null;
+            }
+        }
+        offset += batch_len;
+    }
+    if (run_start) |start| {
+        const span = bytes[start..bytes.len];
+        try file.writePositionalAll(io, span, base + start);
+        written += span.len;
     }
     return written;
 }
 
+const seek_data_whence: c_int = if (builtin.os.tag == .linux) 3 else 4;
+const seek_hole_whence: c_int = if (builtin.os.tag == .linux) 4 else 3;
+
+fn readSnapshotBytesSparse(file: std.Io.File, destination: []u8, base: u64) bool {
+    if (destination.len == 0) return true;
+    const page_size = std.heap.pageSize();
+    if (builtin.os.tag == .linux and
+        @intFromPtr(destination.ptr) % page_size == 0 and
+        destination.len % page_size == 0)
+    {
+        const aligned: []align(std.heap.page_size_min) u8 = @alignCast(destination);
+        std.posix.madvise(aligned.ptr, aligned.len, std.posix.MADV.DONTNEED) catch return false;
+    } else {
+        @memset(destination, 0);
+    }
+
+    const io = global.io();
+    const end_pos = std.math.add(u64, base, destination.len) catch return false;
+    var pos: u64 = base;
+    while (pos < end_pos) {
+        const data_rc = std.c.lseek(file.handle, @intCast(pos), seek_data_whence);
+        if (data_rc < 0) {
+            return std.c.errno(@as(c_int, -1)) == .NXIO;
+        }
+        const data_start: u64 = @intCast(data_rc);
+        if (data_start >= end_pos) return true;
+        const hole_rc = std.c.lseek(file.handle, @intCast(data_start), seek_hole_whence);
+        if (hole_rc < 0) return false;
+        const data_end: u64 = @min(@as(u64, @intCast(hole_rc)), end_pos);
+        if (data_end <= data_start) return false;
+        const dst = destination[@intCast(data_start - base)..@intCast(data_end - base)];
+        const n = file.readPositionalAll(io, dst, data_start) catch return false;
+        if (n != dst.len) return false;
+        pos = data_end;
+    }
+    return true;
+}
+
 fn readSnapshotBytes(file: std.Io.File, destination: []u8, base: u64) !void {
+    if (readSnapshotBytesSparse(file, destination, base)) return;
     var offset: usize = 0;
     while (offset < destination.len) : (offset += snapshot_chunk_bytes) {
         const chunk = destination[offset..@min(offset + snapshot_chunk_bytes, destination.len)];
@@ -3627,4 +3865,41 @@ test "snapshot section registry stays analyzable" {
         _ = &Section.capture;
         _ = &Section.restore;
     }
+}
+
+test "defaultBarKindAt maps all default 64 KiB spaced BAR windows and rejects gaps" {
+    const expected = [_]struct { base: u32, kind: Machine.BarKind }{
+        .{ .base = pci_block_bar_initial, .kind = .block },
+        .{ .base = pci_block2_bar_initial, .kind = .block2 },
+        .{ .base = pci_net_bar_initial, .kind = .net },
+        .{ .base = pci_gpu_bar_initial, .kind = .gpu },
+        .{ .base = pci_keyboard_bar_initial, .kind = .keyboard },
+        .{ .base = pci_tablet_bar_initial, .kind = .tablet },
+        .{ .base = pci_share_bar_initial, .kind = .share },
+        .{ .base = pci_rng_bar_initial, .kind = .rng },
+        .{ .base = pci_console_bar_initial, .kind = .console },
+        .{ .base = pci_sound_bar_initial, .kind = .sound },
+    };
+    for (expected) |entry| {
+        try std.testing.expectEqual(
+            @as(?Machine.BarKind, entry.kind),
+            Machine.defaultBarKindAt(entry.base),
+        );
+        try std.testing.expectEqual(
+            @as(?Machine.BarKind, entry.kind),
+            Machine.defaultBarKindAt(entry.base + pci.virtio_pci.BAR0_SIZE - 1),
+        );
+        try std.testing.expectEqual(
+            @as(?Machine.BarKind, null),
+            Machine.defaultBarKindAt(entry.base + pci.virtio_pci.BAR0_SIZE),
+        );
+    }
+    try std.testing.expectEqual(
+        @as(?Machine.BarKind, null),
+        Machine.defaultBarKindAt(pci_block_bar_initial - 4),
+    );
+    try std.testing.expectEqual(
+        @as(?Machine.BarKind, null),
+        Machine.defaultBarKindAt(pci_sound_bar_initial + 0x10000),
+    );
 }

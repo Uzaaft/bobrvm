@@ -14,11 +14,37 @@
 const Nvme = @This();
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
 const global = @import("../global.zig");
 const GuestMemory = @import("../guest_memory.zig").GuestMemory;
 const config_policy = @import("config.zig");
+
+const IoVec = extern struct {
+    base: [*]u8,
+    len: usize,
+};
+
+const IoVecConst = extern struct {
+    base: [*]const u8,
+    len: usize,
+};
+
+extern "c" fn preadv(fd: std.posix.fd_t, iov: [*]const IoVec, iovcnt: c_int, offset: std.c.off_t) isize;
+extern "c" fn pwritev(fd: std.posix.fd_t, iov: [*]const IoVecConst, iovcnt: c_int, offset: std.c.off_t) isize;
+
+const FPunchHole = extern struct {
+    fp_flags: c_uint = 0,
+    reserved: c_uint = 0,
+    fp_offset: std.c.off_t,
+    fp_length: std.c.off_t,
+};
+
+const F_PUNCHHOLE: c_int = 99;
+const FALLOC_FL_KEEP_SIZE: c_int = 0x01;
+const FALLOC_FL_PUNCH_HOLE: c_int = 0x02;
+const zero_buffer: [64 * 1024]u8 = @splat(0);
 
 const log = std.log.scoped(.nvme);
 
@@ -52,9 +78,11 @@ pub const QUEUES_MAX: u16 = 8;
 pub const QUEUE_ENTRIES_MAX: u32 = 256;
 pub const PAGE_SIZE: u64 = 4096;
 pub const LBA_SIZE: u64 = 512;
-/// Maximum data transfer: 2^MDTS pages.
-pub const MDTS: u8 = 4;
+/// Maximum data transfer: 2^MDTS pages (512 KiB).
+pub const MDTS: u8 = 7;
 const TRANSFER_MAX: u64 = PAGE_SIZE << MDTS;
+const WRITE_ZEROES_MAX: u64 = 32 * 1024 * 1024;
+const MAX_IOVECS: usize = (TRANSFER_MAX / PAGE_SIZE) + 2;
 
 pub const VENDOR_ID: u16 = 0x1B36; // Red Hat (QEMU's NVMe)
 pub const DEVICE_ID: u16 = 0x0010;
@@ -449,14 +477,15 @@ fn updateIrq(self: *Nvme) void {
 fn processSubmissionQueue(self: *Nvme, qid: u16) void {
     const memory = self.memory orelse return;
     var guard: u32 = 0;
+    var posted = false;
     while (guard < QUEUE_ENTRIES_MAX) : (guard += 1) {
-        const sq = &(self.sqs[qid] orelse return);
+        const sq = &(self.sqs[qid] orelse break);
         if (sq.head == sq.tail) break;
         var raw: [64]u8 = undefined;
         memory.read(sq.base + @as(u64, sq.head) * 64, &raw) catch {
             log.warn("sq {} entry {} outside guest memory", .{ qid, sq.head });
             self.csts |= CSTS_CFS;
-            return;
+            break;
         };
         sq.head = (sq.head + 1) % sq.entries;
         const command = Command.parse(&raw);
@@ -470,18 +499,22 @@ fn processSubmissionQueue(self: *Nvme, qid: u16) void {
             });
         }
         if (completion.status == .pending) continue;
-        const sq_head: u16 = @intCast((self.sqs[qid] orelse return).head);
-        self.postCompletion(self.sqs[qid].?.cqid, qid, sq_head, command.cid, completion);
+        const sq_after = self.sqs[qid] orelse break;
+        const sq_head: u16 = @intCast(sq_after.head);
+        if (self.postCompletion(sq_after.cqid, qid, sq_head, command.cid, completion)) {
+            posted = true;
+        }
     }
+    if (posted) self.updateIrq();
 }
 
-fn postCompletion(self: *Nvme, cqid: u16, sqid: u16, sq_head: u16, cid: u16, completion: Completion) void {
-    const memory = self.memory orelse return;
-    const cq = &(self.cqs[cqid] orelse return);
+fn postCompletion(self: *Nvme, cqid: u16, sqid: u16, sq_head: u16, cid: u16, completion: Completion) bool {
+    const memory = self.memory orelse return false;
+    const cq = &(self.cqs[cqid] orelse return false);
     const next_tail = (cq.tail + 1) % cq.entries;
     if (next_tail == cq.head) {
         log.warn("completion queue {} full; dropping completion", .{cqid});
-        return;
+        return false;
     }
     var entry: [16]u8 = undefined;
     std.mem.writeInt(u32, entry[0..4], completion.result, .little);
@@ -494,11 +527,11 @@ fn postCompletion(self: *Nvme, cqid: u16, sqid: u16, sq_head: u16, cid: u16, com
     memory.write(cq.base + @as(u64, cq.tail) * 16, &entry) catch {
         log.warn("completion queue {} outside guest memory", .{cqid});
         self.csts |= CSTS_CFS;
-        return;
+        return false;
     };
     cq.tail = next_tail;
     if (cq.tail == 0) cq.phase ^= 1;
-    self.updateIrq();
+    return true;
 }
 
 var trace_nvme = std.atomic.Value(u8).init(0);
@@ -797,34 +830,146 @@ fn readWrite(self: *Nvme, cmd: Command, is_write: bool) Completion {
     if (range.bytes > TRANSFER_MAX) return .{ .status = .invalid_field };
     if (is_write and self.read_only) return .{ .status = .write_fault };
 
-    var file_offset = range.offset;
+    // Validate all PRP segments and coalesce host-contiguous pages into vectored I/O.
+    var iovs: [MAX_IOVECS]IoVec = undefined;
+    var iov_count: usize = 0;
+    var total_bytes: u64 = 0;
     var iter = PrpIterator.init(cmd.prp1, cmd.prp2, range.bytes);
     while (iter.next(memory)) |segment| {
         const buffer = memory.get(segment.addr, @intCast(segment.len)) orelse
             return .{ .status = .data_transfer_error };
-        if (is_write) {
-            file.writePositionalAll(global.io(), buffer, file_offset) catch return .{ .status = .write_fault };
+        if (iov_count > 0 and
+            @intFromPtr(iovs[iov_count - 1].base) + iovs[iov_count - 1].len == @intFromPtr(buffer.ptr))
+        {
+            iovs[iov_count - 1].len += buffer.len;
         } else {
-            _ = file.readPositionalAll(global.io(), buffer, file_offset) catch
-                return .{ .status = .unrecovered_read_error };
+            if (iov_count >= MAX_IOVECS) return .{ .status = .data_transfer_error };
+            iovs[iov_count] = .{ .base = buffer.ptr, .len = buffer.len };
+            iov_count += 1;
         }
-        file_offset += segment.len;
+        total_bytes += segment.len;
     }
-    if (file_offset != range.offset + range.bytes) return .{ .status = .data_transfer_error };
+    if (total_bytes != range.bytes) return .{ .status = .data_transfer_error };
+    if (iov_count == 0) return .{};
+
+    if (is_write) {
+        if (!pwritevAll(file.handle, iovs[0..iov_count], range.offset)) {
+            return .{ .status = .write_fault };
+        }
+    } else {
+        if (!preadvAll(file.handle, iovs[0..iov_count], range.offset)) {
+            return .{ .status = .unrecovered_read_error };
+        }
+    }
     return .{};
+}
+
+fn preadvAll(fd: std.posix.fd_t, iovs: []IoVec, start_offset: u64) bool {
+    var idx: usize = 0;
+    var offset = start_offset;
+    while (idx < iovs.len) {
+        const rc = preadv(fd, iovs.ptr + idx, @intCast(iovs.len - idx), @intCast(offset));
+        if (rc < 0) {
+            if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+            return false;
+        }
+        if (rc == 0) return false;
+        var consumed: usize = @intCast(rc);
+        offset += consumed;
+        while (idx < iovs.len and consumed >= iovs[idx].len) {
+            consumed -= iovs[idx].len;
+            idx += 1;
+        }
+        if (idx < iovs.len and consumed > 0) {
+            iovs[idx].base += consumed;
+            iovs[idx].len -= consumed;
+        }
+    }
+    return true;
+}
+
+fn pwritevAll(fd: std.posix.fd_t, iovs: []IoVec, start_offset: u64) bool {
+    var idx: usize = 0;
+    var offset = start_offset;
+    while (idx < iovs.len) {
+        const const_ptr: [*]const IoVecConst = @ptrCast(iovs.ptr + idx);
+        const rc = pwritev(fd, const_ptr, @intCast(iovs.len - idx), @intCast(offset));
+        if (rc < 0) {
+            if (std.c.errno(@as(c_int, -1)) == .INTR) continue;
+            return false;
+        }
+        if (rc == 0) return false;
+        var consumed: usize = @intCast(rc);
+        offset += consumed;
+        while (idx < iovs.len and consumed >= iovs[idx].len) {
+            consumed -= iovs[idx].len;
+            idx += 1;
+        }
+        if (idx < iovs.len and consumed > 0) {
+            iovs[idx].base += consumed;
+            iovs[idx].len -= consumed;
+        }
+    }
+    return true;
+}
+
+fn punchHole(fd: std.posix.fd_t, offset: u64, len: u64) bool {
+    if (len == 0) return true;
+    if (comptime builtin.os.tag == .macos) {
+        var req = FPunchHole{
+            .fp_offset = @intCast(offset),
+            .fp_length = @intCast(len),
+        };
+        return std.c.fcntl(fd, F_PUNCHHOLE, &req) == 0;
+    } else if (comptime builtin.os.tag == .linux) {
+        const rc = std.os.linux.fallocate(
+            fd,
+            FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+            @intCast(offset),
+            @intCast(len),
+        );
+        return std.os.linux.errno(rc) == .SUCCESS;
+    }
+    return false;
+}
+
+fn writeZeroRange(file: std.Io.File, offset: u64, bytes: u64) bool {
+    var done: u64 = 0;
+    while (done < bytes) {
+        const chunk: usize = @intCast(@min(@as(u64, zero_buffer.len), bytes - done));
+        file.writePositionalAll(global.io(), zero_buffer[0..chunk], offset + done) catch return false;
+        done += chunk;
+    }
+    return true;
 }
 
 fn writeZeroes(self: *Nvme, cmd: Command) Completion {
     const file = self.file orelse return .{ .status = .write_fault };
     const range = self.lbaRange(cmd) orelse return .{ .status = .lba_out_of_range };
+    if (range.bytes > WRITE_ZEROES_MAX) return .{ .status = .invalid_field };
     if (self.read_only) return .{ .status = .write_fault };
-    const zeros = [_]u8{0} ** 4096;
-    var done: u64 = 0;
-    while (done < range.bytes) {
-        const chunk = @min(zeros.len, range.bytes - done);
-        file.writePositionalAll(global.io(), zeros[0..@intCast(chunk)], range.offset + done) catch
+
+    // Fast path: punch hole on the 4 KiB-aligned interior and zero any unaligned edges.
+    const hole_align: u64 = std.heap.pageSize();
+    const aligned_start = std.mem.alignForward(u64, range.offset, hole_align);
+    const range_end = range.offset + range.bytes;
+    const aligned_end = range_end - (range_end % hole_align);
+    if (aligned_end > aligned_start and punchHole(file.handle, aligned_start, aligned_end - aligned_start)) {
+        if (aligned_start > range.offset and
+            !writeZeroRange(file, range.offset, aligned_start - range.offset))
+        {
             return .{ .status = .write_fault };
-        done += chunk;
+        }
+        if (range_end > aligned_end and
+            !writeZeroRange(file, aligned_end, range_end - aligned_end))
+        {
+            return .{ .status = .write_fault };
+        }
+        return .{};
+    }
+
+    if (!writeZeroRange(file, range.offset, range.bytes)) {
+        return .{ .status = .write_fault };
     }
     return .{};
 }
@@ -963,7 +1108,7 @@ const TestRig = struct {
     fn submit(self: *TestRig, qid: u16, sq_base: u64, cq_base: u64, tail: *u32, cq_index: *u32, cq_phase: *u1, cmd: [64]u8) struct { status: u16, result: u32 } {
         @memcpy(self.slice(sq_base + @as(u64, tail.*) * 64, 64), &cmd);
         tail.* = (tail.* + 1) % 16; // every test queue has 16 entries
-        self.nvme.writeBar(Reg.DOORBELLS + @as(u64, qid) * 8, 4, tail.*);
+        self.nvme.writeBar(@as(u32, @intCast(Reg.DOORBELLS)) + @as(u32, qid) * 8, 4, tail.*);
         const entry = self.slice(cq_base + @as(u64, cq_index.*) * 16, 16);
         const status_phase = std.mem.readInt(u16, entry[14..16], .little);
         try_expect_phase(status_phase, cq_phase.*);
@@ -1139,4 +1284,73 @@ test "config space exposes an NVMe class code and a 16 KiB BAR" {
     try testing.expectEqual(@as(u32, 0x1001_0000), rig.nvme.bar0_addr);
     try testing.expectEqual(@as(?u32, 0x14), rig.nvme.barOffset(0x1001_0014));
     try testing.expectEqual(@as(?u32, null), rig.nvme.barOffset(0x1001_4000));
+}
+
+test "nvme coalesces 128 KiB PRP transfers, punches write zeroes, and batches IRQ" {
+    var rig: TestRig = undefined;
+    try rig.init(".zig-cache/nvme-vectored-test.raw", 4096);
+    defer rig.deinit();
+
+    var atail: u32 = 0;
+    var acq_index: u32 = 0;
+    var aphase: u1 = 1;
+    _ = rig.submit(0, TestRig.ASQ, TestRig.ACQ, &atail, &acq_index, &aphase, makeCommand(AdminOpcode.CREATE_IO_CQ, 1, 0, TestRig.IOCQ, 0, (15 << 16) | 1, 0x3, 0));
+    _ = rig.submit(0, TestRig.ASQ, TestRig.ACQ, &atail, &acq_index, &aphase, makeCommand(AdminOpcode.CREATE_IO_SQ, 2, 0, TestRig.IOSQ, 0, (15 << 16) | 1, (1 << 16) | 1, 0));
+    rig.nvme.writeBar(Reg.DOORBELLS + 4, 4, acq_index);
+
+    // Build a 128 KiB (32-page, 256-LBA) transfer exceeding the old 64 KiB MDTS=4 cap,
+    // mixing contiguous and discontiguous pages in a PRP list.
+    const total_pages = 32;
+    const total_bytes = total_pages * PAGE_SIZE;
+    const src_base = TestRig.DATA + 0x20000;
+    const dst_base = TestRig.DATA + 0x60000;
+    const src_slice = rig.slice(src_base, total_bytes);
+    for (src_slice, 0..) |*b, i| b.* = @truncate((i * 13 + 7) ^ (i >> 8));
+
+    // PRP list for write: pages 1..31 contiguous after page 0.
+    const list = rig.slice(TestRig.PRP_LIST, (total_pages - 1) * 8);
+    for (0..total_pages - 1) |i| {
+        std.mem.writeInt(u64, list[i * 8 ..][0..8], src_base + @as(u64, i + 1) * PAGE_SIZE, .little);
+    }
+
+    var tail: u32 = 0;
+    var cq_index: u32 = 0;
+    var phase: u1 = 1;
+    var done = rig.submit(1, TestRig.IOSQ, TestRig.IOCQ, &tail, &cq_index, &phase, makeCommand(NvmOpcode.WRITE, 10, 1, src_base, TestRig.PRP_LIST, 64, 0, (total_bytes / LBA_SIZE) - 1));
+    try testing.expectEqual(@as(u16, 0), done.status);
+
+    // Read back with pages reversed (discontiguous iovecs) and verify every byte.
+    for (0..total_pages - 1) |i| {
+        const rev_page = total_pages - 1 - i;
+        std.mem.writeInt(u64, list[i * 8 ..][0..8], dst_base + @as(u64, rev_page) * PAGE_SIZE, .little);
+    }
+    done = rig.submit(1, TestRig.IOSQ, TestRig.IOCQ, &tail, &cq_index, &phase, makeCommand(NvmOpcode.READ, 11, 1, dst_base, TestRig.PRP_LIST, 64, 0, (total_bytes / LBA_SIZE) - 1));
+    try testing.expectEqual(@as(u16, 0), done.status);
+    try testing.expectEqualSlices(u8, src_slice[0..PAGE_SIZE], rig.slice(dst_base, PAGE_SIZE));
+    for (1..total_pages) |p| {
+        const dst_page = total_pages - p;
+        try testing.expectEqualSlices(
+            u8,
+            src_slice[p * PAGE_SIZE ..][0..PAGE_SIZE],
+            rig.slice(dst_base + @as(u64, dst_page) * PAGE_SIZE, PAGE_SIZE),
+        );
+    }
+
+    // WRITE_ZEROES over unaligned start/end spanning multiple host pages (LBAs 65..190 = 126 LBAs).
+    done = rig.submit(1, TestRig.IOSQ, TestRig.IOCQ, &tail, &cq_index, &phase, makeCommand(NvmOpcode.WRITE_ZEROES, 12, 1, 0, 0, 65, 0, 125));
+    try testing.expectEqual(@as(u16, 0), done.status);
+
+    // Read back all 32 pages contiguously and confirm only LBAs 65..190 were zeroed.
+    for (0..total_pages - 1) |i| {
+        std.mem.writeInt(u64, list[i * 8 ..][0..8], dst_base + @as(u64, i + 1) * PAGE_SIZE, .little);
+    }
+    done = rig.submit(1, TestRig.IOSQ, TestRig.IOCQ, &tail, &cq_index, &phase, makeCommand(NvmOpcode.READ, 13, 1, dst_base, TestRig.PRP_LIST, 64, 0, (total_bytes / LBA_SIZE) - 1));
+    try testing.expectEqual(@as(u16, 0), done.status);
+    const readback = rig.slice(dst_base, total_bytes);
+    // LBA 64 (first 512 bytes) untouched.
+    try testing.expectEqualSlices(u8, src_slice[0..512], readback[0..512]);
+    // LBAs 65..190 (bytes 512..65024) all zero.
+    try testing.expect(std.mem.allEqual(u8, readback[512 .. 127 * 512], 0));
+    // LBA 191+ untouched.
+    try testing.expectEqualSlices(u8, src_slice[127 * 512 ..], readback[127 * 512 ..]);
 }

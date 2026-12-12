@@ -61,6 +61,10 @@ pub const FileOverlay = struct {
 pub const VM = struct {
     alloc: Allocator,
     created: bool,
+    /// Fast-path cached largest mapped region (main guest RAM).
+    ram_region: ?MemoryRegion = null,
+    /// Mapped guest physical memory regions, kept sorted by `guest_addr` for
+    /// O(log N) lookup and removal even with thousands of Venus blob mappings.
     regions: std.ArrayListUnmanaged(MemoryRegion),
     vcpus: std.ArrayListUnmanaged(*Vcpu),
     vcpu_lock: std.Io.Mutex = .init,
@@ -189,8 +193,8 @@ pub const VM = struct {
         try c.check(ret);
         errdefer _ = c.hv_vm_unmap(guest_addr, size);
 
-        // Track the region
-        try self.regions.append(self.alloc, .{
+        // Track the region in sorted order
+        try self.insertRegion(.{
             .host_addr = host_mem.ptr,
             .guest_addr = guest_addr,
             .size = size,
@@ -230,13 +234,68 @@ pub const VM = struct {
 
         // Track but don't free (host_addr ownership stays with caller)
         // We track it to ensure proper cleanup order
-        try self.regions.append(self.alloc, .{
+        try self.insertRegion(.{
             .host_addr = host_addr.ptr,
             .guest_addr = guest_addr,
             .size = host_addr.len,
             .flags = flags,
             .owned = false,
         });
+    }
+
+    /// Insert a region keeping `self.regions` sorted ascending by `guest_addr`.
+    fn insertRegion(self: *VM, region: MemoryRegion) Allocator.Error!void {
+        const items = self.regions.items;
+        // Fast path: monotonic append (common for RAM + bump-allocated Venus blobs).
+        if (items.len == 0 or items[items.len - 1].guest_addr <= region.guest_addr) {
+            try self.regions.append(self.alloc, region);
+        } else {
+            const idx = lowerBoundRegion(items, region.guest_addr);
+            try self.regions.insert(self.alloc, idx, region);
+        }
+        if (self.ram_region == null or region.size > self.ram_region.?.size) {
+            self.ram_region = region;
+        }
+    }
+
+    fn lowerBoundRegion(items: []const MemoryRegion, guest_addr: u64) usize {
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].guest_addr < guest_addr) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        return lo;
+    }
+
+    fn findRegionContaining(self: *const VM, guest_addr: u64) ?MemoryRegion {
+        if (self.ram_region) |ram| {
+            if (guest_addr >= ram.guest_addr and guest_addr - ram.guest_addr < ram.size) {
+                return ram;
+            }
+        }
+        const items = self.regions.items;
+        if (items.len == 0) return null;
+        var lo: usize = 0;
+        var hi: usize = items.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            if (items[mid].guest_addr <= guest_addr) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo == 0) return null;
+        const candidate = items[lo - 1];
+        if (guest_addr - candidate.guest_addr < candidate.size) {
+            return candidate;
+        }
+        return null;
     }
 
     /// Unmap memory from guest.
@@ -260,16 +319,26 @@ pub const VM = struct {
         const ret = c.hv_vm_unmap(guest_addr, size);
         try c.check(ret);
 
-        // Remove from tracking
-        var i: usize = 0;
-        while (i < self.regions.items.len) {
-            if (self.regions.items[i].guest_addr == guest_addr) {
-                const region = self.regions.swapRemove(i);
-                // Only unmap memory this VM owns; mapExisting regions are
-                // caller-owned.
-                if (region.owned) std.posix.munmap(@alignCast(region.host_addr[0..region.size]));
-            } else {
-                i += 1;
+        // Remove from sorted tracking via binary search.
+        const idx = lowerBoundRegion(self.regions.items, guest_addr);
+        var removed_ram = false;
+        while (idx < self.regions.items.len and self.regions.items[idx].guest_addr == guest_addr) {
+            const region = self.regions.orderedRemove(idx);
+            if (self.ram_region) |ram| {
+                if (ram.guest_addr == region.guest_addr and ram.size == region.size) {
+                    removed_ram = true;
+                }
+            }
+            // Only unmap memory this VM owns; mapExisting regions are
+            // caller-owned.
+            if (region.owned) std.posix.munmap(@alignCast(region.host_addr[0..region.size]));
+        }
+        if (removed_ram) {
+            self.ram_region = null;
+            for (self.regions.items) |region| {
+                if (self.ram_region == null or region.size > self.ram_region.?.size) {
+                    self.ram_region = region;
+                }
             }
         }
     }
@@ -277,15 +346,9 @@ pub const VM = struct {
     /// Translate guest physical address to host pointer.
     /// Returns null if address is not in any mapped region.
     pub fn guestToHost(self: *const VM, guest_addr: u64) ?*u8 {
-        for (self.regions.items) |region| {
-            if (guest_addr >= region.guest_addr and
-                guest_addr < region.guest_addr + region.size)
-            {
-                const offset = guest_addr - region.guest_addr;
-                return @ptrCast(&region.host_addr[offset]);
-            }
-        }
-        return null;
+        const region = self.findRegionContaining(guest_addr) orelse return null;
+        const offset: usize = @intCast(guest_addr - region.guest_addr);
+        return @ptrCast(&region.host_addr[offset]);
     }
 
     /// Create a vCPU for this VM.
@@ -309,16 +372,11 @@ pub const VM = struct {
 
     /// Get host memory for a guest physical address.
     pub fn getHostMemory(self: *VM, guest_addr: u64, size: usize) ?[]u8 {
-        for (self.regions.items) |region| {
-            const region_end = region.guest_addr + region.size;
-            const addr_end = guest_addr + size;
-
-            if (guest_addr >= region.guest_addr and addr_end <= region_end) {
-                const offset = guest_addr - region.guest_addr;
-                return region.host_addr[offset .. offset + size];
-            }
-        }
-        return null;
+        _ = std.math.add(u64, guest_addr, size) catch return null;
+        const region = self.findRegionContaining(guest_addr) orelse return null;
+        const offset: usize = @intCast(guest_addr - region.guest_addr);
+        if (size > region.size - offset) return null;
+        return region.host_addr[offset .. offset + size];
     }
 };
 
@@ -345,4 +403,49 @@ test "MemoryFlags presets" {
     try std.testing.expect(MEM_READ_WRITE_EXEC.read);
     try std.testing.expect(MEM_READ_WRITE_EXEC.write);
     try std.testing.expect(MEM_READ_WRITE_EXEC.exec);
+}
+
+test "VM sorted regions lookup handles RAM fast path, 1000 blobs, and overflow" {
+    var ram_buf = [_]u8{0xAA} ** 4096;
+    var blob_buf = [_]u8{0xBB} ** 4096;
+
+    var vm = VM{
+        .alloc = std.testing.allocator,
+        .created = false,
+        .regions = .empty,
+        .vcpus = .empty,
+    };
+    defer vm.regions.deinit(std.testing.allocator);
+
+    // Insert RAM + 1000 out-of-order regions to exercise sorted insertion & binary search.
+    try vm.insertRegion(.{
+        .host_addr = &ram_buf,
+        .guest_addr = 0x4000_0000,
+        .size = ram_buf.len,
+        .flags = MEM_READ_WRITE,
+        .owned = false,
+    });
+    for (0..1000) |i| {
+        const rev = 999 - i;
+        try vm.insertRegion(.{
+            .host_addr = &blob_buf,
+            .guest_addr = 0x1_0000_0000 + @as(u64, rev) * 0x4000,
+            .size = 4096,
+            .flags = MEM_READ_WRITE,
+            .owned = false,
+        });
+    }
+
+    // Verify RAM fast-path hit and bounds check.
+    try std.testing.expectEqual(@as(usize, 64), vm.getHostMemory(0x4000_0100, 64).?.len);
+    try std.testing.expect(vm.getHostMemory(0x4000_0FF0, 64) == null);
+    try std.testing.expect(vm.getHostMemory(std.math.maxInt(u64), 16) == null);
+
+    // Verify first, middle, and tail blob regions + gap returns null.
+    try std.testing.expect(vm.guestToHost(0x1_0000_0000) == &blob_buf[0]);
+    try std.testing.expect(vm.guestToHost(0x1_0000_0000 + 500 * 0x4000 + 16) == &blob_buf[16]);
+    try std.testing.expect(vm.guestToHost(0x1_0000_0000 + 999 * 0x4000 + 4095) == &blob_buf[4095]);
+    try std.testing.expect(vm.guestToHost(0x1_0000_0000 + 500 * 0x4000 + 4096) == null);
+    try std.testing.expect(vm.getHostMemory(0x1_0000_0000 + 999 * 0x4000, 4096) != null);
+    try std.testing.expect(vm.getHostMemory(0x1_0000_0000 + 999 * 0x4000 + 4000, 200) == null);
 }
