@@ -655,7 +655,7 @@ pub const Gpu = struct {
     /// a destroyed/recreated target can never leave a dangling ref behind.
     scanout3d_direct: bool = false,
     /// Preserve a readback alongside direct-present for non-Metal consumers.
-    cpu_scanout_required: bool = false,
+    cpu_scanout_required: std.atomic.Value(bool) = .init(false),
     /// Count of submit_3d commands seen (used to log the first few for
     /// bring-up diagnostics without flooding the log).
     submit3d_seen: u32 = 0,
@@ -973,7 +973,11 @@ pub const Gpu = struct {
 
     /// Retain host-readable pixels even when an IOSurface is available.
     pub fn setCpuScanoutRequired(self: *Gpu, required: bool) void {
-        self.cpu_scanout_required = required;
+        self.cpu_scanout_required.store(required, .release);
+    }
+
+    pub fn isCpuScanoutRequired(self: *const Gpu) bool {
+        return self.cpu_scanout_required.load(.acquire);
     }
 
     pub fn presentationGeneration(self: *const Gpu) u64 {
@@ -1723,7 +1727,7 @@ pub const Gpu = struct {
         self.scanout3d_direct = self.gpu_device.scanoutSurfaceRef(id) != null;
         self.scanout3d_w = res.width;
         self.scanout3d_h = res.height;
-        if (self.scanout3d_direct and !self.cpu_scanout_required) return;
+        if (self.scanout3d_direct and !self.cpu_scanout_required.load(.acquire)) return;
 
         // Fallback: read the rendered pixels back into a host buffer.
         const needed = @as(usize, res.width) * res.height * 4;

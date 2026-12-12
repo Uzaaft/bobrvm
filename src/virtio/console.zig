@@ -76,6 +76,7 @@ const InputBuffer = struct {
     head: usize = 0,
     count: usize = 0,
     has_data: std.atomic.Value(bool) = .init(false),
+    drained_bytes: std.atomic.Value(u64) = .init(0),
 
     fn hasPending(self: *const InputBuffer) bool {
         return self.has_data.load(.acquire);
@@ -110,11 +111,12 @@ const InputBuffer = struct {
         return copy_len;
     }
 
-    fn consume(self: *InputBuffer, count: usize) void {
+    pub fn consume(self: *InputBuffer, count: usize) void {
         assert(count <= self.count);
         assert(self.count <= self.storage.len);
         self.head = (self.head + count) % self.storage.len;
         self.count -= count;
+        if (count > 0) _ = self.drained_bytes.fetchAdd(count, .release);
         if (self.count == 0) {
             self.head = 0;
             self.has_data.store(false, .release);
@@ -180,6 +182,9 @@ pub const Console = struct {
     /// input thread appends, the vCPU thread drains.
     input_buffer: InputBuffer,
     input_mutex: std.Io.Mutex,
+    /// Atomic mirror of port-0 receive queue readiness so host threads can
+    /// query rxActive() without holding machine_lock.
+    rx_ready: std.atomic.Value(bool) = .init(false),
 
     /// Callback for output data.
     output: ?Output,
@@ -371,6 +376,7 @@ pub const Console = struct {
     pub fn reset(self: *Console) void {
         self.flushTx();
         self.transport.reset();
+        self.rx_ready.store(false, .release);
         self.receive_last_avail = 0;
         self.transmit_last_avail = 0;
         @memset(&self.mp_last_avail, 0);
@@ -406,6 +412,23 @@ pub const Console = struct {
         _ = self.input_buffer.append(data);
     }
 
+    /// Free bytes remaining in the port-0 input buffer before queueInput drops data.
+    pub fn inputAvailable(self: *Console) usize {
+        self.input_mutex.lockUncancelable(global.io());
+        defer self.input_mutex.unlock(global.io());
+        return INPUT_BUFFER_MAX -| self.input_buffer.count;
+    }
+
+    /// True once the guest driver has initialized the port-0 receive queue.
+    pub fn rxActive(self: *const Console) bool {
+        return self.rx_ready.load(.acquire);
+    }
+
+    /// Monotonic count of bytes drained from the port-0 RX buffer by the guest.
+    pub fn rxDrainCount(self: *const Console) u64 {
+        return self.input_buffer.drained_bytes.load(.acquire);
+    }
+
     /// Handle MMIO read.
     pub fn read(self: *Console, offset: u12) u32 {
         // Config space starts at 0x100
@@ -423,6 +446,7 @@ pub const Console = struct {
             return;
         }
         self.transport.write(offset, value);
+        self.rx_ready.store(self.transport.queues[@intFromEnum(QueueIdx.receive)].ready, .release);
     }
 
     fn readConfig(self: *Console, offset: u12) u32 {
@@ -860,6 +884,7 @@ pub const Console = struct {
     /// Called from the vCPU loop so all guest-memory access stays on one
     /// thread.
     pub fn pollReceive(self: *Console) void {
+        self.rx_ready.store(self.transport.queues[@intFromEnum(QueueIdx.receive)].ready, .release);
         self.processReceiveQueue();
         if (self.ports.len > 0) {
             self.processControlRx();
