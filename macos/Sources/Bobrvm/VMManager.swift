@@ -2,17 +2,100 @@ import AppKit
 import Combine
 import Foundation
 
+public enum VMManagerError: LocalizedError {
+    case diskMissing(String)
+    case cannotDuplicateMacOS
+    case vmMustBeStopped
+    case snapshotsRequireHypervisor
+    case snapshotsUnsupportedForUSB
+    case snapshotRequiresRunningVM
+    case snapshotRestoreRequiresStoppedVM
+    case snapshotNotFound(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .diskMissing(let path):
+            let filename = URL(fileURLWithPath: path).lastPathComponent
+            return "The virtual disk \"\(filename)\" could not be found at \(path)."
+        case .cannotDuplicateMacOS:
+            return "Duplicating macOS virtual machines is not supported."
+        case .vmMustBeStopped:
+            return "Stop the virtual machine before performing this operation."
+        case .snapshotsRequireHypervisor:
+            return "Managed snapshots are supported only on Bobrvm Hypervisor virtual machines."
+        case .snapshotsUnsupportedForUSB:
+            return "Snapshots are not supported when USB devices are attached."
+        case .snapshotRequiresRunningVM:
+            return "Start the virtual machine before taking a snapshot."
+        case .snapshotRestoreRequiresStoppedVM:
+            return "Stop the virtual machine before restoring a snapshot."
+        case .snapshotNotFound(let name):
+            return "The snapshot \"\(name)\" could not be found on disk."
+        }
+    }
+}
+
+public struct VMSnapshotRecord: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: UUID
+    public let vmID: UUID
+    public let name: String
+    public let createdAt: Date
+    public let quiesced: Bool
+    public let sizeBytes: Int64
+
+    public var formattedSize: String {
+        ByteFormatting.formatBytes(sizeBytes)
+    }
+
+    public init(
+        id: UUID,
+        vmID: UUID,
+        name: String,
+        createdAt: Date,
+        quiesced: Bool,
+        sizeBytes: Int64
+    ) {
+        self.id = id
+        self.vmID = vmID
+        self.name = name
+        self.createdAt = createdAt
+        self.quiesced = quiesced
+        self.sizeBytes = sizeBytes
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case vmID
+        case name
+        case createdAt
+        case quiesced
+        case sizeBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        vmID = try container.decodeIfPresent(UUID.self, forKey: .vmID) ?? UUID()
+        name = try container.decode(String.self, forKey: .name)
+        createdAt = try container.decode(Date.self, forKey: .createdAt)
+        quiesced = try container.decodeIfPresent(Bool.self, forKey: .quiesced) ?? false
+        sizeBytes = try container.decodeIfPresent(Int64.self, forKey: .sizeBytes) ?? 0
+    }
+}
+
 @MainActor
 public final class VMManager: ObservableObject {
     private static let logger = BobrvmLogging.logger(for: VMManager.self)
 
     @Published public var vms: [VMInstance] = []
+    @Published public private(set) var snapshotsByVM: [UUID: [VMSnapshotRecord]] = [:]
     @Published public var showingCreateVM = false
     @Published public var vmPendingEdit: VMInstance?
 
     weak var app: App?
 
     private let frameReadySubject = PassthroughSubject<Void, Never>()
+    private var restartingVMIDs: Set<UUID> = []
     public var frameReadyPublisher: AnyPublisher<Void, Never> {
         frameReadySubject.eraseToAnyPublisher()
     }
@@ -44,15 +127,40 @@ public final class VMManager: ObservableObject {
                 guestSystem: stored.effectiveGuestSystem,
                 backend: stored.effectiveBackend,
                 creationDate: stored.effectiveCreationDate,
-                macOSPlatform: stored.macOSPlatform
+                macOSPlatform: stored.macOSPlatform,
+                fpsLimit: stored.effectiveFpsLimit,
+                throttleBackgroundFps: stored.effectiveThrottleBackgroundFps,
+                displaySizingMode: stored.effectiveDisplaySizingMode,
+                virtioDriversISOPath: Self.existingOptionalPath(stored.virtioDriversISOPath),
+                unattendedISOPath: Self.existingOptionalPath(stored.unattendedISOPath)
             )
             vms.append(instance)
+            snapshotsByVM[instance.id] = Self.loadSnapshotsFromDisk(for: instance.id)
             if BobrvmLogging.infoEnabled {
                 Self.logger.info("Loaded VM: \(stored.name)")
             }
         }
     }
 
+    public func uniqueVMName(base: String) -> String {
+        Self.uniqueName(base: base, existingNames: vms.map(\.name))
+    }
+
+    public static func uniqueName(base: String, existingNames: [String]) -> String {
+        let trimmed = base.trimmingCharacters(in: .whitespacesAndNewlines)
+        let root = trimmed.isEmpty ? "Virtual Machine" : trimmed
+        let taken = Set(existingNames.map { $0.lowercased() })
+        if !taken.contains(root.lowercased()) {
+            return root
+        }
+        var suffix = 2
+        while taken.contains("\(root) \(suffix)".lowercased()) {
+            suffix += 1
+        }
+        return "\(root) \(suffix)"
+    }
+
+    @discardableResult
     public func createVM(
         name: String,
         config: VMConfig,
@@ -60,13 +168,25 @@ public final class VMManager: ObservableObject {
         isoPath: String? = nil,
         retinaEnabled: Bool = true,
         guestSystem: GuestSystem = .linux,
-        backend: VMBackend? = nil
-    ) throws {
+        backend: VMBackend? = nil,
+        fpsLimit: Int = AppPreferences.defaultFpsLimit,
+        throttleBackgroundFps: Bool = AppPreferences.defaultThrottleBackgroundFps,
+        displaySizingMode: DisplaySizingMode = .matchWindow,
+        virtioDriversISOPath: String? = nil,
+        unattendedISOPath: String? = nil
+    ) throws -> VMInstance {
         guard guestSystem != .macOS, let app else {
             throw BobrvmError.invalidArgument
         }
 
-        let config = GuestHardwareDefaults.resolve(for: guestSystem).applying(to: config)
+        let resolvedVirtioISO = Self.existingOptionalPath(virtioDriversISOPath)
+        let resolvedUnattendedISO = Self.existingOptionalPath(unattendedISOPath)
+        let config = Self.applyingAuxiliaryOpticalMedia(
+            to: GuestHardwareDefaults.resolve(for: guestSystem).applying(to: config),
+            guestSystem: guestSystem,
+            unattendedISOPath: resolvedUnattendedISO,
+            virtioDriversISOPath: resolvedVirtioISO
+        )
         let selectedBackend = backend ?? VMBackend.defaultValue(for: guestSystem)
         let runtimeConfig = try ssh.applying(to: config)
         try selectedBackend.validate(guestSystem: guestSystem, config: runtimeConfig)
@@ -81,19 +201,27 @@ public final class VMManager: ObservableObject {
                 isoPath: isoPath,
                 retinaEnabled: retinaEnabled,
                 guestSystem: guestSystem,
-                backend: selectedBackend
+                backend: selectedBackend,
+                fpsLimit: max(0, fpsLimit),
+                throttleBackgroundFps: throttleBackgroundFps,
+                displaySizingMode: displaySizingMode,
+                virtioDriversISOPath: resolvedVirtioISO,
+                unattendedISOPath: resolvedUnattendedISO
             )
             try VMStorage.saveVM(instance)
             vms.append(instance)
+            snapshotsByVM[instance.id] = []
             if BobrvmLogging.infoEnabled {
                 Self.logger.info("Saved VM configuration: \(name)")
             }
+            return instance
         } catch {
             vm?.destroy()
             throw error
         }
     }
 
+    @discardableResult
     public func createMacOSVM(
         name: String,
         ipswPath: String?,
@@ -104,7 +232,7 @@ public final class VMManager: ObservableObject {
         diskSizeGB: Int,
         retinaEnabled: Bool,
         progress: @escaping @MainActor (Double) -> Void
-    ) async throws {
+    ) async throws -> VMInstance {
         guard let app else { throw BobrvmError.invalidArgument }
 
         let id = UUID()
@@ -133,23 +261,163 @@ public final class VMManager: ObservableObject {
                 retinaEnabled: retinaEnabled,
                 guestSystem: .macOS,
                 backend: .virtualization,
-                macOSPlatform: result.metadata
+                macOSPlatform: result.metadata,
+                fpsLimit: AppPreferences.defaultFpsLimit,
+                throttleBackgroundFps: AppPreferences.defaultThrottleBackgroundFps,
+                displaySizingMode: .matchWindow
             )
             try VMStorage.saveVM(instance)
             vms.append(instance)
+            snapshotsByVM[instance.id] = []
             if BobrvmLogging.infoEnabled {
                 Self.logger.info("Installed macOS virtual machine: \(name)")
             }
+            return instance
         } catch {
             try? FileManager.default.removeItem(at: bundleURL)
             throw error
         }
     }
 
+    /// Duplicates a stopped non-macOS VM with an APFS copy-on-write clone of its disk and NVRAM.
+    @discardableResult
+    public func duplicateVM(_ instance: VMInstance) throws -> VMInstance {
+        guard instance.guestSystem != .macOS else {
+            throw VMManagerError.cannotDuplicateMacOS
+        }
+        guard instance.state == .stopped else {
+            throw VMManagerError.vmMustBeStopped
+        }
+        guard let app else {
+            throw BobrvmError.invalidArgument
+        }
+        if instance.isDiskMissing, let missingPath = instance.config.diskPath {
+            throw VMManagerError.diskMissing(missingPath)
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: DiskManager.appSupportDir, withIntermediateDirectories: true)
+
+        let newID = UUID()
+        let newName = uniqueVMName(base: instance.name)
+        var newConfig = instance.config
+        newConfig.networkMAC = VMConfig().networkMAC
+        var newSSH = instance.ssh
+        if newSSH.automatic {
+            newSSH.port = 0
+        }
+
+        var createdFiles: [URL] = []
+        do {
+            if let sourceDiskPath = instance.config.diskPath, !sourceDiskPath.isEmpty {
+                let sourceURL = URL(fileURLWithPath: sourceDiskPath)
+                let ext = sourceURL.pathExtension.isEmpty ? "raw" : sourceURL.pathExtension
+                let clonedDiskURL = DiskManager.appSupportDir.appendingPathComponent(
+                    "\(newID.uuidString).\(ext)"
+                )
+                try fm.copyItem(at: sourceURL, to: clonedDiskURL)
+                createdFiles.append(clonedDiskURL)
+                newConfig.diskPath = clonedDiskURL.path
+            }
+
+            if let sourceVarsPath = instance.config.varsPath, !sourceVarsPath.isEmpty {
+                let clonedVarsURL = DiskManager.appSupportDir.appendingPathComponent(
+                    "\(newID.uuidString)_vars.fd"
+                )
+                if fm.fileExists(atPath: sourceVarsPath) {
+                    try fm.copyItem(
+                        at: URL(fileURLWithPath: sourceVarsPath),
+                        to: clonedVarsURL
+                    )
+                    createdFiles.append(clonedVarsURL)
+                }
+                newConfig.varsPath = clonedVarsURL.path
+            }
+
+            var clonedUnattendedPath: String? = nil
+            if let sourceUnattended = Self.existingOptionalPath(instance.unattendedISOPath) {
+                let unattendedDir = WindowsUnattendedBuilder.unattendedDirectory
+                try fm.createDirectory(at: unattendedDir, withIntermediateDirectories: true)
+                let clonedISO = unattendedDir.appendingPathComponent(
+                    "\(newID.uuidString)-autounattend.iso"
+                )
+                try fm.copyItem(at: URL(fileURLWithPath: sourceUnattended), to: clonedISO)
+                createdFiles.append(clonedISO)
+                clonedUnattendedPath = clonedISO.path
+            }
+            let resolvedVirtioISO = Self.existingOptionalPath(instance.virtioDriversISOPath)
+
+            newConfig = Self.applyingAuxiliaryOpticalMedia(
+                to: GuestHardwareDefaults.resolve(for: instance.guestSystem).applying(
+                    to: newConfig
+                ),
+                guestSystem: instance.guestSystem,
+                unattendedISOPath: clonedUnattendedPath,
+                virtioDriversISOPath: resolvedVirtioISO
+            )
+            let runtimeConfig = try newSSH.applying(to: newConfig)
+            try instance.backend.validate(guestSystem: instance.guestSystem, config: runtimeConfig)
+            let vm =
+                instance.backend == .hypervisor ? try app.createVM(config: runtimeConfig) : nil
+
+            let duplicated = VMInstance(
+                id: newID,
+                name: newName,
+                config: newConfig,
+                ssh: newSSH,
+                app: app,
+                vm: vm,
+                isoPath: instance.isoPath,
+                retinaEnabled: instance.retinaEnabled,
+                guestSystem: instance.guestSystem,
+                backend: instance.backend,
+                fpsLimit: instance.fpsLimit,
+                throttleBackgroundFps: instance.throttleBackgroundFps,
+                displaySizingMode: instance.displaySizingMode,
+                virtioDriversISOPath: resolvedVirtioISO,
+                unattendedISOPath: clonedUnattendedPath
+            )
+            do {
+                try VMStorage.saveVM(duplicated)
+            } catch {
+                vm?.destroy()
+                throw error
+            }
+            vms.append(duplicated)
+            snapshotsByVM[duplicated.id] = []
+            if BobrvmLogging.infoEnabled {
+                Self.logger.info("Duplicated VM \(instance.name) -> \(newName)")
+            }
+            return duplicated
+        } catch {
+            for file in createdFiles {
+                try? fm.removeItem(at: file)
+            }
+            throw error
+        }
+    }
+
     public func deleteVM(_ instance: VMInstance) async {
         vms.removeAll { $0.id == instance.id }
+        snapshotsByVM.removeValue(forKey: instance.id)
         VMStorage.deleteVM(id: instance.id)
         await instance.destroyForDeletion()
+
+        let fm = FileManager.default
+        let vmSnapshotsDir = Self.snapshotsDirectory(for: instance.id)
+        if fm.fileExists(atPath: vmSnapshotsDir.path) {
+            try? fm.removeItem(at: vmSnapshotsDir)
+        }
+        if let unattendedPath = instance.unattendedISOPath {
+            let unattendedURL = URL(fileURLWithPath: unattendedPath)
+                .standardizedFileURL.resolvingSymlinksInPath()
+            let managedRoot =
+                WindowsUnattendedBuilder.unattendedDirectory
+                .standardizedFileURL.resolvingSymlinksInPath().path + "/"
+            if unattendedURL.path.hasPrefix(managedRoot) {
+                try? fm.removeItem(at: unattendedURL)
+            }
+        }
     }
 
     public func updateVM(
@@ -174,7 +442,12 @@ public final class VMManager: ObservableObject {
         gpu3DEnabled: Bool? = nil,
         diskReadOnly: Bool? = nil,
         soundEnabled: Bool? = nil,
-        sharedFolderReadOnly: Bool? = nil
+        sharedFolderReadOnly: Bool? = nil,
+        fpsLimit: Int? = nil,
+        throttleBackgroundFps: Bool? = nil,
+        displaySizingMode: DisplaySizingMode? = nil,
+        virtioDriversISOPath: String? = nil,
+        unattendedISOPath: String? = nil
     ) throws {
         guard instance.state == .stopped else {
             throw BobrvmError.invalidState
@@ -185,6 +458,7 @@ public final class VMManager: ObservableObject {
         }
 
         let effectiveSharedFolder = backend == .hypervisor ? sharedFolderPath : nil
+        let isVirtualization = backend == .virtualization
         var newConfig = VMConfig(
             memoryBytes: UInt64(memoryGB) * 1024 * 1024 * 1024,
             vcpuCount: UInt8(vcpuCount),
@@ -204,9 +478,9 @@ public final class VMManager: ObservableObject {
             sharedFolderPath: effectiveSharedFolder,
             firmwarePath: instance.config.firmwarePath,
             varsPath: instance.config.varsPath,
-            kernelPath: instance.config.kernelPath,
-            initrdPath: instance.config.initrdPath,
-            cmdline: instance.config.cmdline,
+            kernelPath: isVirtualization ? nil : instance.config.kernelPath,
+            initrdPath: isVirtualization ? nil : instance.config.initrdPath,
+            cmdline: isVirtualization ? nil : instance.config.cmdline,
             diskPath: instance.config.diskPath,
             diskReadOnly: diskReadOnly ?? instance.config.diskReadOnly,
             isoPath: isoPath,
@@ -214,7 +488,20 @@ public final class VMManager: ObservableObject {
         )
 
         newConfig = GuestHardwareDefaults.resolve(for: instance.guestSystem).applying(to: newConfig)
-        if let boot { newConfig = try boot.applying(to: newConfig) }
+        if let boot, !isVirtualization { newConfig = try boot.applying(to: newConfig) }
+
+        let resolvedVirtioISO: String? =
+            if let virtioDriversISOPath {
+                Self.normalizedOptionalPath(virtioDriversISOPath)
+            } else {
+                instance.virtioDriversISOPath
+            }
+        let resolvedUnattendedISO: String? =
+            if let unattendedISOPath {
+                Self.normalizedOptionalPath(unattendedISOPath)
+            } else {
+                instance.unattendedISOPath
+            }
 
         try replaceVM(
             instance,
@@ -223,7 +510,12 @@ public final class VMManager: ObservableObject {
             ssh: ssh,
             isoPath: isoPath,
             retinaEnabled: retinaEnabled,
-            backend: backend
+            backend: backend,
+            fpsLimit: max(0, fpsLimit ?? instance.fpsLimit),
+            throttleBackgroundFps: throttleBackgroundFps ?? instance.throttleBackgroundFps,
+            displaySizingMode: displaySizingMode ?? instance.displaySizingMode,
+            virtioDriversISOPath: resolvedVirtioISO,
+            unattendedISOPath: resolvedUnattendedISO
         )
 
         if BobrvmLogging.infoEnabled {
@@ -247,12 +539,118 @@ public final class VMManager: ObservableObject {
             ssh: instance.ssh,
             isoPath: path,
             retinaEnabled: instance.retinaEnabled,
-            backend: instance.backend
+            backend: instance.backend,
+            fpsLimit: instance.fpsLimit,
+            throttleBackgroundFps: instance.throttleBackgroundFps,
+            displaySizingMode: instance.displaySizingMode,
+            virtioDriversISOPath: instance.virtioDriversISOPath,
+            unattendedISOPath: instance.unattendedISOPath
         )
 
         if BobrvmLogging.infoEnabled {
             Self.logger.info("Updated ISO media for VM: \(instance.name)")
         }
+    }
+
+    public func updateVirtioDriversISO(_ instance: VMInstance, path: String?) throws {
+        guard instance.guestSystem != .macOS else {
+            throw BobrvmError.invalidArgument
+        }
+        try replaceVM(
+            instance,
+            name: instance.name,
+            config: instance.config,
+            ssh: instance.ssh,
+            isoPath: instance.isoPath,
+            retinaEnabled: instance.retinaEnabled,
+            backend: instance.backend,
+            fpsLimit: instance.fpsLimit,
+            throttleBackgroundFps: instance.throttleBackgroundFps,
+            displaySizingMode: instance.displaySizingMode,
+            virtioDriversISOPath: Self.normalizedOptionalPath(path),
+            unattendedISOPath: instance.unattendedISOPath
+        )
+    }
+
+    public func clearUnattendedISO(for instance: VMInstance) throws {
+        guard instance.guestSystem != .macOS else {
+            throw BobrvmError.invalidArgument
+        }
+        try replaceVM(
+            instance,
+            name: instance.name,
+            config: instance.config,
+            ssh: instance.ssh,
+            isoPath: instance.isoPath,
+            retinaEnabled: instance.retinaEnabled,
+            backend: instance.backend,
+            fpsLimit: instance.fpsLimit,
+            throttleBackgroundFps: instance.throttleBackgroundFps,
+            displaySizingMode: instance.displaySizingMode,
+            virtioDriversISOPath: instance.virtioDriversISOPath,
+            unattendedISOPath: nil
+        )
+    }
+
+    @discardableResult
+    public func restartVM(_ vm: VMInstance) async throws -> Bool {
+        guard vms.contains(where: { $0 === vm }) else { return false }
+        guard restartingVMIDs.insert(vm.id).inserted else { return false }
+        defer { restartingVMIDs.remove(vm.id) }
+
+        await vm.stopAndWait()
+        guard !Task.isCancelled else { return false }
+        guard vms.contains(where: { $0 === vm }) else { return false }
+        guard vm.state == .stopped else { throw BobrvmError.invalidState }
+        try vm.start()
+        return true
+    }
+
+    /// Updates FPS limit, background throttling, display sizing mode, and/or Retina in any VM state.
+    public func updateDisplayPerformance(
+        _ instance: VMInstance,
+        fpsLimit: Int? = nil,
+        throttleBackgroundFps: Bool? = nil,
+        displaySizingMode: DisplaySizingMode? = nil,
+        retinaEnabled: Bool? = nil
+    ) throws {
+        let nextFps = max(0, fpsLimit ?? instance.fpsLimit)
+        let nextThrottle = throttleBackgroundFps ?? instance.throttleBackgroundFps
+        let nextMode = displaySizingMode ?? instance.displaySizingMode
+        let nextRetina = retinaEnabled ?? instance.retinaEnabled
+
+        if instance.backend == .virtualization,
+            instance.state != .stopped,
+            nextRetina != instance.retinaEnabled
+        {
+            throw BobrvmError.invalidState
+        }
+
+        let previousFps = instance.fpsLimit
+        let previousThrottle = instance.throttleBackgroundFps
+        let previousMode = instance.displaySizingMode
+        let previousRetina = instance.retinaEnabled
+
+        instance.applyDisplayPerformance(
+            fpsLimit: nextFps,
+            throttleBackgroundFps: nextThrottle,
+            displaySizingMode: nextMode,
+            retinaEnabled: nextRetina
+        )
+
+        do {
+            try VMStorage.saveVM(instance)
+        } catch {
+            instance.applyDisplayPerformance(
+                fpsLimit: previousFps,
+                throttleBackgroundFps: previousThrottle,
+                displaySizingMode: previousMode,
+                retinaEnabled: previousRetina
+            )
+            throw error
+        }
+
+        objectWillChange.send()
     }
 
     public func updateLiveSettings(
@@ -307,6 +705,235 @@ public final class VMManager: ObservableObject {
         }
     }
 
+    // MARK: - Managed Named Snapshots
+
+    public func snapshots(for vm: VMInstance) -> [VMSnapshotRecord] {
+        if let cached = snapshotsByVM[vm.id] {
+            return cached
+        }
+        let loaded = Self.loadSnapshotsFromDisk(for: vm.id)
+        snapshotsByVM[vm.id] = loaded
+        return loaded
+    }
+
+    public func createNamedSnapshot(
+        for vm: VMInstance,
+        name: String,
+        quiesced: Bool = false
+    ) async throws -> VMSnapshotRecord {
+        guard vm.backend == .hypervisor else {
+            throw VMManagerError.snapshotsRequireHypervisor
+        }
+        guard !vm.config.usbEnabled else {
+            throw VMManagerError.snapshotsUnsupportedForUSB
+        }
+        guard vm.state == .running else {
+            throw VMManagerError.snapshotRequiresRunningVM
+        }
+
+        let snapshotID = UUID()
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveName = trimmed.isEmpty ? Self.defaultSnapshotName() : trimmed
+        let directory = Self.snapshotDirectory(vmID: vm.id, snapshotID: snapshotID)
+
+        let fm = FileManager.default
+        try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        do {
+            try await vm.snapshot(to: directory, quiesced: quiesced)
+            let sizeBytes = await Task.detached(priority: .utility) {
+                Self.directoryAllocatedBytes(at: directory)
+            }.value
+
+            let record = VMSnapshotRecord(
+                id: snapshotID,
+                vmID: vm.id,
+                name: effectiveName,
+                createdAt: Date(),
+                quiesced: quiesced,
+                sizeBytes: sizeBytes
+            )
+            let metadataURL = directory.appendingPathComponent("snapshot.json")
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(record)
+            try data.write(to: metadataURL, options: .atomic)
+
+            var list = snapshots(for: vm)
+            list.insert(record, at: 0)
+            snapshotsByVM[vm.id] = list
+            if BobrvmLogging.infoEnabled {
+                Self.logger.info("Created named snapshot \(effectiveName) for VM \(vm.name)")
+            }
+            return record
+        } catch {
+            try? fm.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    public func restoreNamedSnapshot(
+        _ snapshot: VMSnapshotRecord,
+        for vm: VMInstance
+    ) async throws {
+        guard vm.backend == .hypervisor else {
+            throw VMManagerError.snapshotsRequireHypervisor
+        }
+        guard !vm.config.usbEnabled else {
+            throw VMManagerError.snapshotsUnsupportedForUSB
+        }
+        guard vm.state == .stopped else {
+            throw VMManagerError.snapshotRestoreRequiresStoppedVM
+        }
+        let directory = Self.snapshotDirectory(vmID: vm.id, snapshotID: snapshot.id)
+        guard FileManager.default.fileExists(atPath: directory.path) else {
+            throw VMManagerError.snapshotNotFound(snapshot.name)
+        }
+        try vm.restoreSnapshot(from: directory)
+    }
+
+    public func deleteNamedSnapshot(
+        _ snapshot: VMSnapshotRecord,
+        for vm: VMInstance
+    ) throws {
+        let directory = Self.snapshotDirectory(vmID: vm.id, snapshotID: snapshot.id)
+        if FileManager.default.fileExists(atPath: directory.path) {
+            try FileManager.default.removeItem(at: directory)
+        }
+        var list = snapshots(for: vm)
+        list.removeAll { $0.id == snapshot.id }
+        snapshotsByVM[vm.id] = list
+    }
+
+    private static var snapshotsRootDir: URL {
+        DiskManager.appSupportDir.appendingPathComponent("snapshots", isDirectory: true)
+    }
+
+    private static func snapshotsDirectory(for vmID: UUID) -> URL {
+        snapshotsRootDir.appendingPathComponent(vmID.uuidString, isDirectory: true)
+    }
+
+    private static func snapshotDirectory(vmID: UUID, snapshotID: UUID) -> URL {
+        snapshotsDirectory(for: vmID).appendingPathComponent(
+            snapshotID.uuidString,
+            isDirectory: true
+        )
+    }
+
+    private static func loadSnapshotsFromDisk(for vmID: UUID) -> [VMSnapshotRecord] {
+        let fm = FileManager.default
+        let vmDir = snapshotsDirectory(for: vmID)
+        guard fm.fileExists(atPath: vmDir.path),
+            let subdirs = try? fm.contentsOfDirectory(
+                at: vmDir,
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
+        else {
+            return []
+        }
+
+        let isoDecoder = JSONDecoder()
+        isoDecoder.dateDecodingStrategy = .iso8601
+        let fallbackDecoder = JSONDecoder()
+
+        var records: [VMSnapshotRecord] = []
+        var seenIDs: Set<UUID> = []
+        for dir in subdirs {
+            let values = try? dir.resourceValues(forKeys: [.isDirectoryKey])
+            guard values?.isDirectory == true else { continue }
+            guard let dirID = UUID(uuidString: dir.lastPathComponent) else { continue }
+            let metaURL = dir.appendingPathComponent("snapshot.json")
+            guard let data = try? Data(contentsOf: metaURL) else { continue }
+            let decoded =
+                (try? isoDecoder.decode(VMSnapshotRecord.self, from: data))
+                ?? (try? fallbackDecoder.decode(VMSnapshotRecord.self, from: data))
+            guard let decoded, decoded.id == dirID else { continue }
+            guard seenIDs.insert(decoded.id).inserted else { continue }
+            let normalized = VMSnapshotRecord(
+                id: decoded.id,
+                vmID: vmID,
+                name: decoded.name,
+                createdAt: decoded.createdAt,
+                quiesced: decoded.quiesced,
+                sizeBytes: decoded.sizeBytes
+            )
+            records.append(normalized)
+        }
+        return records.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    private nonisolated static func directoryAllocatedBytes(at directory: URL) -> Int64 {
+        let fm = FileManager.default
+        guard
+            let enumerator = fm.enumerator(
+                at: directory,
+                includingPropertiesForKeys: [
+                    .totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey,
+                ],
+                options: [.skipsHiddenFiles]
+            )
+        else {
+            return 0
+        }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard
+                let values = try? fileURL.resourceValues(forKeys: [
+                    .totalFileAllocatedSizeKey, .fileSizeKey, .isRegularFileKey,
+                ]),
+                values.isRegularFile == true
+            else { continue }
+            total += Int64(values.totalFileAllocatedSize ?? values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    private static func defaultSnapshotName() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd HH:mm"
+        return "Snapshot \(formatter.string(from: Date()))"
+    }
+
+    fileprivate nonisolated static func normalizedOptionalPath(_ path: String?) -> String? {
+        guard let trimmed = path?.trimmingCharacters(in: .whitespacesAndNewlines),
+            !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    fileprivate nonisolated static func existingOptionalPath(_ path: String?) -> String? {
+        guard let normalized = normalizedOptionalPath(path) else {
+            return nil
+        }
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir),
+            !isDir.boolValue
+        else {
+            return nil
+        }
+        return normalized
+    }
+
+    nonisolated static func applyingAuxiliaryOpticalMedia(
+        to config: VMConfig,
+        guestSystem: GuestSystem,
+        unattendedISOPath: String?,
+        virtioDriversISOPath: String?
+    ) -> VMConfig {
+        var result = config
+        if guestSystem == .windows && result.usbEnabled {
+            result.disk3OpticalPath = existingOptionalPath(unattendedISOPath)
+            result.disk4OpticalPath = existingOptionalPath(virtioDriversISOPath)
+        } else {
+            result.disk3OpticalPath = nil
+            result.disk4OpticalPath = nil
+        }
+        return result
+    }
+
     private func replaceVM(
         _ instance: VMInstance,
         name: String,
@@ -314,7 +941,12 @@ public final class VMManager: ObservableObject {
         ssh: SSHSettings,
         isoPath: String?,
         retinaEnabled: Bool,
-        backend: VMBackend
+        backend: VMBackend,
+        fpsLimit: Int,
+        throttleBackgroundFps: Bool,
+        displaySizingMode: DisplaySizingMode,
+        virtioDriversISOPath: String?,
+        unattendedISOPath: String?
     ) throws {
         guard instance.state == .stopped else {
             throw BobrvmError.invalidState
@@ -325,7 +957,15 @@ public final class VMManager: ObservableObject {
         }
 
         guard let app else { throw BobrvmError.invalidArgument }
-        let runtimeConfig = try ssh.applying(to: config)
+        let resolvedVirtioISO = Self.existingOptionalPath(virtioDriversISOPath)
+        let resolvedUnattendedISO = Self.existingOptionalPath(unattendedISOPath)
+        let resolvedConfig = Self.applyingAuxiliaryOpticalMedia(
+            to: config,
+            guestSystem: instance.guestSystem,
+            unattendedISOPath: resolvedUnattendedISO,
+            virtioDriversISOPath: resolvedVirtioISO
+        )
+        let runtimeConfig = try ssh.applying(to: resolvedConfig)
         try backend.validate(guestSystem: instance.guestSystem, config: runtimeConfig)
         let newVM =
             backend == .hypervisor
@@ -334,7 +974,7 @@ public final class VMManager: ObservableObject {
         let updatedInstance = VMInstance(
             id: instance.id,
             name: name,
-            config: config,
+            config: resolvedConfig,
             ssh: ssh,
             app: app,
             vm: newVM,
@@ -343,7 +983,12 @@ public final class VMManager: ObservableObject {
             guestSystem: instance.guestSystem,
             backend: backend,
             creationDate: instance.creationDate,
-            macOSPlatform: instance.macOSPlatform
+            macOSPlatform: instance.macOSPlatform,
+            fpsLimit: fpsLimit,
+            throttleBackgroundFps: throttleBackgroundFps,
+            displaySizingMode: displaySizingMode,
+            virtioDriversISOPath: resolvedVirtioISO,
+            unattendedISOPath: resolvedUnattendedISO
         )
 
         do {
@@ -386,9 +1031,20 @@ protocol VMRuntime: AnyObject {
 
 extension VMRuntime {
     func stopAndWait() async {
-        while state != .stopped {
-            stop()
-            try? await Task.sleep(for: .milliseconds(50))
+        await stopAndWait(timeout: .seconds(15))
+    }
+
+    func stopAndWait(timeout: Duration) async {
+        guard state != .stopped else { return }
+        guard !Task.isCancelled else { return }
+        stop()
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        while state != .stopped && !Task.isCancelled && ContinuousClock.now < deadline {
+            do {
+                try await Task.sleep(for: .milliseconds(50))
+            } catch {
+                break
+            }
         }
     }
 }
@@ -428,6 +1084,11 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
     private var runtime: (any VMRuntime)?
     public let isoPath: String?
     @Published public private(set) var retinaEnabled: Bool
+    @Published public private(set) var fpsLimit: Int
+    @Published public private(set) var throttleBackgroundFps: Bool
+    @Published public private(set) var displaySizingMode: DisplaySizingMode
+    @Published public private(set) var virtioDriversISOPath: String?
+    @Published public private(set) var unattendedISOPath: String?
     public let guestSystem: GuestSystem
     public let backend: VMBackend
     public let creationDate: Date
@@ -503,7 +1164,12 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
         guestSystem: GuestSystem = .linux,
         backend: VMBackend? = nil,
         creationDate: Date = Date(),
-        macOSPlatform: MacOSPlatformMetadata? = nil
+        macOSPlatform: MacOSPlatformMetadata? = nil,
+        fpsLimit: Int = 0,
+        throttleBackgroundFps: Bool = false,
+        displaySizingMode: DisplaySizingMode = .matchWindow,
+        virtioDriversISOPath: String? = nil,
+        unattendedISOPath: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -513,6 +1179,11 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
         self.runtime = vm
         self.isoPath = isoPath
         self.retinaEnabled = retinaEnabled
+        self.fpsLimit = max(0, fpsLimit)
+        self.throttleBackgroundFps = throttleBackgroundFps
+        self.displaySizingMode = displaySizingMode
+        self.virtioDriversISOPath = virtioDriversISOPath
+        self.unattendedISOPath = unattendedISOPath
         self.guestSystem = guestSystem
         self.backend = backend ?? VMBackend.defaultValue(for: guestSystem)
         self.creationDate = creationDate
@@ -549,6 +1220,38 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
         Int(config.gpuMemoryBytes / (1024 * 1024))
     }
 
+    public var isDiskMissing: Bool {
+        guard let diskPath = config.diskPath, !diskPath.isEmpty else { return false }
+        return !FileManager.default.fileExists(atPath: diskPath)
+    }
+
+    public var diskCapacityBytes: Int64? {
+        guard let diskPath = config.diskPath, !diskPath.isEmpty, !isDiskMissing else {
+            return nil
+        }
+        return DiskManager.logicalSize(path: diskPath)
+    }
+
+    public var diskAllocatedBytes: Int64? {
+        guard let diskPath = config.diskPath, !diskPath.isEmpty, !isDiskMissing else {
+            return nil
+        }
+        return DiskManager.allocatedSize(path: diskPath)
+    }
+
+    public var formattedDiskSummary: String? {
+        if isDiskMissing { return "Disk missing" }
+        guard let capacity = diskCapacityBytes else { return nil }
+        return ByteFormatting.formatDiskUsage(
+            allocatedBytes: diskAllocatedBytes,
+            capacityBytes: capacity
+        )
+    }
+
+    public var supportsSnapshots: Bool {
+        backend == .hypervisor && !config.usbEnabled
+    }
+
     public var guestToolsStatus: GuestToolsStatus {
         runtimeVM?.guestToolsStatus ?? .disconnected
     }
@@ -570,7 +1273,27 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
     }
 
     public func start() throws {
-        try backend.validate(guestSystem: guestSystem, config: ssh.applying(to: config))
+        if isDiskMissing, let diskPath = config.diskPath {
+            throw VMManagerError.diskMissing(diskPath)
+        }
+        let resolvedConfig = VMManager.applyingAuxiliaryOpticalMedia(
+            to: config,
+            guestSystem: guestSystem,
+            unattendedISOPath: unattendedISOPath,
+            virtioDriversISOPath: virtioDriversISOPath
+        )
+        if state == .stopped,
+            resolvedConfig.disk3OpticalPath != config.disk3OpticalPath
+                || resolvedConfig.disk4OpticalPath != config.disk4OpticalPath
+        {
+            config = resolvedConfig
+            unattendedISOPath = resolvedConfig.disk3OpticalPath
+            virtioDriversISOPath = resolvedConfig.disk4OpticalPath
+            runtime?.destroy()
+            runtime = nil
+            runtimeStateCancellable = nil
+        }
+        try backend.validate(guestSystem: guestSystem, config: ssh.applying(to: resolvedConfig))
         let runtime: any VMRuntime
         if let existing = self.runtime {
             runtime = existing
@@ -586,6 +1309,9 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
         guard backend == .hypervisor, state == .stopped else {
             throw BobrvmError.invalidState
         }
+        guard !config.usbEnabled else {
+            throw VMManagerError.snapshotsUnsupportedForUSB
+        }
         try backend.validate(guestSystem: guestSystem, config: ssh.applying(to: config))
         if runtime == nil {
             runtime = try makeRuntime()
@@ -597,6 +1323,10 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
 
     public func stop() {
         runtime?.stop()
+    }
+
+    public func stopAndWait() async {
+        await runtime?.stopAndWait()
     }
 
     public func pause() {
@@ -629,11 +1359,17 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
     }
 
     public func snapshot(to directory: URL, quiesced: Bool) async throws {
+        guard !config.usbEnabled else {
+            throw VMManagerError.snapshotsUnsupportedForUSB
+        }
         guard let vm = runtimeVM else { throw BobrvmError.invalidState }
         try await vm.snapshot(to: directory, quiesced: quiesced)
     }
 
     public func snapshotQuiesced(to directory: URL) async throws {
+        guard !config.usbEnabled else {
+            throw VMManagerError.snapshotsUnsupportedForUSB
+        }
         guard let vm = runtimeVM else { throw BobrvmError.invalidState }
         try await vm.snapshotQuiesced(to: directory)
     }
@@ -658,6 +1394,18 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
     func restoreLiveSettings(name: String, config: VMConfig, retinaEnabled: Bool) {
         self.name = name
         self.config = config
+        self.retinaEnabled = retinaEnabled
+    }
+
+    func applyDisplayPerformance(
+        fpsLimit: Int,
+        throttleBackgroundFps: Bool,
+        displaySizingMode: DisplaySizingMode,
+        retinaEnabled: Bool
+    ) {
+        self.fpsLimit = max(0, fpsLimit)
+        self.throttleBackgroundFps = throttleBackgroundFps
+        self.displaySizingMode = displaySizingMode
         self.retinaEnabled = retinaEnabled
     }
 
@@ -750,6 +1498,11 @@ enum VMStorage {
         let backend: VMBackend?
         var createdAt: Date?
         let macOSPlatform: MacOSPlatformMetadata?
+        let fpsLimit: Int?
+        let throttleBackgroundFps: Bool?
+        let displaySizingMode: DisplaySizingMode?
+        let virtioDriversISOPath: String?
+        let unattendedISOPath: String?
 
         var effectiveGuestSystem: GuestSystem {
             guestSystem ?? .linux
@@ -761,6 +1514,18 @@ enum VMStorage {
 
         var effectiveCreationDate: Date {
             createdAt ?? .distantPast
+        }
+
+        var effectiveFpsLimit: Int {
+            max(0, fpsLimit ?? 0)
+        }
+
+        var effectiveThrottleBackgroundFps: Bool {
+            throttleBackgroundFps ?? false
+        }
+
+        var effectiveDisplaySizingMode: DisplaySizingMode {
+            displaySizingMode ?? .matchWindow
         }
 
         var vmConfig: VMConfig {
@@ -815,7 +1580,12 @@ enum VMStorage {
                 isoPath: isoPath,
                 isoReadOnly: true
             )
-            return GuestHardwareDefaults.resolve(for: effectiveGuestSystem).applying(to: config)
+            return VMManager.applyingAuxiliaryOpticalMedia(
+                to: GuestHardwareDefaults.resolve(for: effectiveGuestSystem).applying(to: config),
+                guestSystem: effectiveGuestSystem,
+                unattendedISOPath: unattendedISOPath,
+                virtioDriversISOPath: virtioDriversISOPath
+            )
         }
 
         @MainActor
@@ -850,6 +1620,11 @@ enum VMStorage {
             self.backend = instance.backend
             self.createdAt = instance.creationDate
             self.macOSPlatform = instance.macOSPlatform
+            self.fpsLimit = instance.fpsLimit
+            self.throttleBackgroundFps = instance.throttleBackgroundFps
+            self.displaySizingMode = instance.displaySizingMode
+            self.virtioDriversISOPath = instance.virtioDriversISOPath
+            self.unattendedISOPath = instance.unattendedISOPath
         }
     }
 
@@ -864,7 +1639,7 @@ enum VMStorage {
         let stored = StoredVM(from: instance)
         let data = try JSONEncoder().encode(stored)
         let filePath = configDir.appendingPathComponent("\(instance.id.uuidString).json")
-        try data.write(to: filePath)
+        try data.write(to: filePath, options: .atomic)
     }
 
     static func loadAllVMs() -> [StoredVM] {
@@ -897,10 +1672,6 @@ enum VMStorage {
                     forKeys: [.creationDateKey, .contentModificationDateKey]
                 )
                 stored.createdAt = values?.creationDate ?? values?.contentModificationDate
-            }
-
-            if let diskPath = stored.diskPath, !fm.fileExists(atPath: diskPath) {
-                continue
             }
 
             results.append(stored)

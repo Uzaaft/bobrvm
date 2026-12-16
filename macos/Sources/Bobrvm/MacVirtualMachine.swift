@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import SwiftUI
 import Virtualization
+import os
 
 public enum GuestSystem: String, Codable, CaseIterable {
   case linux
@@ -244,12 +245,19 @@ enum MacOSRestoreService {
   #endif
 }
 
-private final class RestoreImageDownloader: NSObject, URLSessionDownloadDelegate {
+private final class RestoreImageDownloader: NSObject, URLSessionDownloadDelegate,
+  @unchecked Sendable
+{
+  private struct State {
+    var continuation: CheckedContinuation<URL, Error>?
+    var session: URLSession?
+    var finished = false
+    var cancelled = false
+  }
+
   private let destination: URL
   private let progress: @MainActor (Double) -> Void
-  private var continuation: CheckedContinuation<URL, Error>?
-  private var session: URLSession?
-  private var finished = false
+  private let state = OSAllocatedUnfairLock(initialState: State())
   private var progressTimeNsLast: UInt64 = 0
 
   private static let progressIntervalNs: UInt64 = 100_000_000
@@ -264,6 +272,7 @@ private final class RestoreImageDownloader: NSObject, URLSessionDownloadDelegate
     to destination: URL,
     progress: @escaping @MainActor (Double) -> Void
   ) async throws -> URL {
+    try Task.checkCancellation()
     let downloader = RestoreImageDownloader(destination: destination, progress: progress)
     return try await downloader.start(source: source)
   }
@@ -271,23 +280,37 @@ private final class RestoreImageDownloader: NSObject, URLSessionDownloadDelegate
   private func start(source: URL) async throws -> URL {
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        self.continuation = continuation
+        let shouldCancel = state.withLock { s -> Bool in
+          if s.cancelled {
+            s.finished = true
+            return true
+          }
+          s.continuation = continuation
 
-        let configuration = URLSessionConfiguration.default
-        configuration.timeoutIntervalForRequest = 120
-        configuration.timeoutIntervalForResource = 24 * 60 * 60
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-        let session = URLSession(
-          configuration: configuration,
-          delegate: self,
-          delegateQueue: queue
-        )
-        self.session = session
-        session.downloadTask(with: source).resume()
+          let configuration = URLSessionConfiguration.default
+          configuration.timeoutIntervalForRequest = 120
+          configuration.timeoutIntervalForResource = 24 * 60 * 60
+          let queue = OperationQueue()
+          queue.maxConcurrentOperationCount = 1
+          let session = URLSession(
+            configuration: configuration,
+            delegate: self,
+            delegateQueue: queue
+          )
+          s.session = session
+          session.downloadTask(with: source).resume()
+          return false
+        }
+        if shouldCancel {
+          continuation.resume(throwing: CancellationError())
+        }
       }
     } onCancel: {
-      self.session?.invalidateAndCancel()
+      let sessionToCancel = self.state.withLock { s -> URLSession? in
+        s.cancelled = true
+        return s.session
+      }
+      sessionToCancel?.invalidateAndCancel()
     }
   }
 
@@ -315,8 +338,30 @@ private final class RestoreImageDownloader: NSObject, URLSessionDownloadDelegate
     downloadTask: URLSessionDownloadTask,
     didFinishDownloadingTo location: URL
   ) {
+    if state.withLock({ $0.cancelled }) {
+      finish(.failure(CancellationError()))
+      return
+    }
+    if let http = downloadTask.response as? HTTPURLResponse,
+      !(200..<300).contains(http.statusCode)
+    {
+      finish(.failure(BaseOSStoreError.httpFailure(http.statusCode)))
+      return
+    }
     do {
-      try FileManager.default.moveItem(at: location, to: destination)
+      let fm = FileManager.default
+      try fm.createDirectory(
+        at: destination.deletingLastPathComponent(),
+        withIntermediateDirectories: true
+      )
+      if state.withLock({ $0.cancelled }) {
+        finish(.failure(CancellationError()))
+        return
+      }
+      if fm.fileExists(atPath: destination.path) {
+        try fm.removeItem(at: destination)
+      }
+      try fm.moveItem(at: location, to: destination)
       finish(.success(destination))
     } catch {
       finish(.failure(error))
@@ -329,17 +374,27 @@ private final class RestoreImageDownloader: NSObject, URLSessionDownloadDelegate
     didCompleteWithError error: Error?
   ) {
     if let error {
-      finish(.failure(error))
+      let isCancelled =
+        state.withLock { $0.cancelled }
+        || (error as? URLError)?.code == .cancelled
+        || (error as NSError).code == NSURLErrorCancelled
+      finish(.failure(isCancelled ? CancellationError() : error))
     }
   }
 
   private func finish(_ result: Result<URL, Error>) {
-    guard !finished else { return }
-    finished = true
+    let pair: (URLSession?, CheckedContinuation<URL, Error>?)? = state.withLock { s in
+      guard !s.finished else { return nil }
+      s.finished = true
+      let session = s.session
+      let continuation = s.continuation
+      s.session = nil
+      s.continuation = nil
+      return (session, continuation)
+    }
+    guard let (session, continuation) = pair else { return }
     session?.finishTasksAndInvalidate()
-    session = nil
     continuation?.resume(with: result)
-    continuation = nil
   }
 }
 
