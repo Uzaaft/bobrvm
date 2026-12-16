@@ -206,15 +206,18 @@ pub const RenderThread = struct {
 
     pub fn start(self: *RenderThread) !void {
         assert(!self.running.load(.acquire));
+        assert(self.thread == null);
 
         log.info("starting renderer thread", .{});
 
+        self.resetStoppedState(true);
         self.running.store(true, .release);
+        errdefer self.running.store(false, .release);
         self.thread = try std.Thread.spawn(.{ .stack_size = stack_size_bytes }, threadMain, .{self});
     }
 
     pub fn stop(self: *RenderThread) void {
-        if (!self.running.load(.acquire)) return;
+        if (!self.running.load(.acquire) and self.thread == null) return;
 
         log.info("stopping renderer thread", .{});
 
@@ -227,7 +230,30 @@ pub const RenderThread = struct {
             self.thread = null;
         }
 
+        self.resetStoppedState(false);
+
         log.debug("renderer thread stopped", .{});
+    }
+
+    /// Clear stale shutdown messages and generation state while the thread is
+    /// stopped, preserving any pending resize dimensions.
+    fn resetStoppedState(self: *RenderThread, request_frame_on_resize: bool) void {
+        self.clear_presented = false;
+        self.last_generation = std.math.maxInt(u64);
+        self.last_cursor_generation = std.math.maxInt(u64);
+        self.frame_requested.store(false, .release);
+
+        while (self.mailbox.pop()) |msg| {
+            switch (msg) {
+                .resize => |size| {
+                    self.size = size;
+                    if (request_frame_on_resize) {
+                        self.frame_requested.store(true, .release);
+                    }
+                },
+                .shutdown => {},
+            }
+        }
     }
 
     pub fn send(self: *RenderThread, msg: Message) void {
@@ -448,4 +474,92 @@ test "RenderThread state messages request a frame" {
 
     try std.testing.expectEqual(Size{ .width = 800, .height = 600 }, rt.size);
     try std.testing.expect(rt.frame_requested.load(.acquire));
+}
+
+test "RenderThread restart after stop during drawFrame stays alive" {
+    const Context = struct {
+        rt: *RenderThread,
+        calls: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        entered_first_draw: Wakeup = .{},
+        release_first_draw: Wakeup = .{},
+        second_draw_done: Wakeup = .{},
+
+        fn lock(userdata: ?*anyopaque) ?Scanout {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            const call = self.calls.fetchAdd(1, .acq_rel) + 1;
+            var gen: u64 = std.math.maxInt(u64);
+            var cursor_gen: u64 = std.math.maxInt(u64);
+            if (call == 1) {
+                self.rt.last_generation = 42;
+                self.rt.last_cursor_generation = 7;
+                gen = 42;
+                cursor_gen = 7;
+                self.entered_first_draw.notify();
+                self.release_first_draw.wait();
+            } else if (call == 2) {
+                self.second_draw_done.notify();
+            }
+            // Matching generations short-circuit drawFrame before touching Metal.
+            return .{
+                .data = &.{},
+                .width = 64,
+                .height = 64,
+                .generation = gen,
+                .cursor = .{
+                    .data = &.{},
+                    .width = 0,
+                    .height = 0,
+                    .hot_x = 0,
+                    .hot_y = 0,
+                    .x = 0,
+                    .y = 0,
+                    .generation = cursor_gen,
+                },
+            };
+        }
+
+        fn unlock(_: ?*anyopaque) void {}
+    };
+
+    var dummy: u32 = 0;
+    const ptr: *anyopaque = @ptrCast(&dummy);
+    var rt = RenderThread.init(ptr, ptr, ptr);
+    var ctx = Context{ .rt = &rt };
+    rt.setScanoutSource(Context.lock, Context.unlock, &ctx);
+
+    // Resize before start() must survive resetStoppedState and trigger draw 1.
+    rt.resize(64, 64);
+    try rt.start();
+    ctx.entered_first_draw.wait();
+
+    // Stop while the render thread is blocked inside drawFrame(), so runLoop()
+    // exits on running == false without popping .shutdown from the mailbox.
+    const stopper = try std.Thread.spawn(.{}, RenderThread.stop, .{&rt});
+    while (true) {
+        if (!rt.running.load(.acquire)) {
+            rt.mailbox.mutex.lockUncancelable(global.io());
+            const queued = rt.mailbox.len;
+            rt.mailbox.mutex.unlock(global.io());
+            if (queued > 0) break;
+        }
+        std.atomic.spinLoopHint();
+    }
+    ctx.release_first_draw.notify();
+    stopper.join();
+
+    // stop() must have drained the stale .shutdown and reset generation state.
+    try std.testing.expect(rt.mailbox.pop() == null);
+    try std.testing.expect(!rt.frame_requested.load(.acquire));
+    try std.testing.expectEqual(std.math.maxInt(u64), rt.last_generation);
+    try std.testing.expectEqual(std.math.maxInt(u64), rt.last_cursor_generation);
+
+    // start() must also tolerate any stale .shutdown left before restart.
+    rt.mailbox.push(.shutdown);
+    try rt.start();
+    rt.requestFrame();
+    ctx.second_draw_done.wait();
+
+    try std.testing.expect(rt.running.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 2), ctx.calls.load(.acquire));
+    rt.stop();
 }

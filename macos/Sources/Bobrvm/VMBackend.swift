@@ -211,9 +211,12 @@ final class LinuxVirtualMachine: ObservableObject {
         guard state == .stopped else { return }
         let runtime = try runtime ?? makeRuntime()
         self.runtime = runtime
-        stateCancellable = runtime.$state.sink { [weak self] state in
-            self?.state = state
-        }
+        stateCancellable = runtime.$state
+            .removeDuplicates()
+            .sink { [weak self] state in
+                guard let self, self.state != state else { return }
+                self.state = state
+            }
         try runtime.start()
     }
 

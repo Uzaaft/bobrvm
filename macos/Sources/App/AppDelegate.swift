@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BobrvmAppDelegate {
     private var app: App?
     private var pasteboardChangeCount = NSPasteboard.general.changeCount
     private var pasteboardTimer: Timer?
+    private var didBecomeActiveObserver: NSObjectProtocol?
     private var bobrvmInitialized = false
     private var touchIDRequests: [TouchIDRequestKey: LAContext] = [:]
 
@@ -34,6 +35,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BobrvmAppDelegate {
         }
         touchIDRequests.removeAll()
         pasteboardTimer?.invalidate()
+        pasteboardTimer = nil
+        if let didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(didBecomeActiveObserver)
+            self.didBecomeActiveObserver = nil
+        }
         vmManager.stopAllVMs()
         if bobrvmInitialized {
             bobrvm_deinit()
@@ -46,15 +52,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BobrvmAppDelegate {
         vmManager.notifyFrameReady()
     }
 
-    func appReadClipboard(_: App) -> String? {
-        NSPasteboard.general.string(forType: .string)
-    }
-
-    func app(_: App, didRequestWriteClipboard text: String) {
+    func app(_ app: App, didRequestWriteClipboard text: String) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
         pasteboardChangeCount = pasteboard.changeCount
+        app.updateCachedClipboard(text)
     }
 
     func app(
@@ -147,18 +150,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BobrvmAppDelegate {
 
     private func startPasteboardMonitoring() {
         pasteboardTimer?.invalidate()
+        if let didBecomeActiveObserver {
+            NotificationCenter.default.removeObserver(didBecomeActiveObserver)
+        }
         pasteboardChangeCount = NSPasteboard.general.changeCount
+        app?.updateCachedClipboard(NSPasteboard.general.string(forType: .string))
+        didBecomeActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.syncPasteboardIfChanged()
+            }
+        }
         pasteboardTimer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) {
             [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, let app = self.app else { return }
                 app.refreshGuestToolsStatus()
-                let changeCount = NSPasteboard.general.changeCount
-                guard changeCount != self.pasteboardChangeCount else { return }
-                self.pasteboardChangeCount = changeCount
-                app.notifyHostClipboardChanged()
+                self.syncPasteboardIfChanged()
             }
         }
+    }
+
+    private func syncPasteboardIfChanged() {
+        guard let app else { return }
+        let changeCount = NSPasteboard.general.changeCount
+        guard changeCount != pasteboardChangeCount else { return }
+        pasteboardChangeCount = changeCount
+        let clipboardText = NSPasteboard.general.string(forType: .string)
+        app.updateCachedClipboard(clipboardText)
+        app.notifyHostClipboardChanged()
     }
 }
 

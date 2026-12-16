@@ -1636,13 +1636,10 @@ pub const Gpu = struct {
         }
         self.frame_generation +%= 1; // new scanout target: force a present
         _ = self.presentation_generation.fetchAdd(1, .release);
-        // A page flip IS a new frame. Compositors that drive KMS (niri and
-        // every other Wayland compositor) flip between buffers with
-        // SET_SCANOUT and never call RESOURCE_FLUSH, so without this the
-        // frame callback only ever fired for the boot console.
-        if (cmd.resource_id != 0) {
-            if (self.frame_ready) |frame_ready| frame_ready.call();
-        }
+        // A page flip (or scanout disable via resource_id == 0) changes what
+        // should be presented. Without a continuous display link, every
+        // scanout transition must wake the renderer thread directly.
+        if (self.frame_ready) |frame_ready| frame_ready.call();
         return .resp_ok_nodata;
     }
 
@@ -1667,6 +1664,7 @@ pub const Gpu = struct {
             self.frame_generation +%= 1;
             _ = self.presentation_generation.fetchAdd(1, .release);
             log.info("set_scanout_blob: disable", .{});
+            if (self.frame_ready) |frame_ready| frame_ready.call();
             return .resp_ok_nodata;
         }
 
@@ -1690,6 +1688,7 @@ pub const Gpu = struct {
         self.scanout_rect = .{ .x = cmd.r.x, .y = cmd.r.y, .width = cmd.r.width, .height = cmd.r.height };
         self.frame_generation +%= 1;
         _ = self.presentation_generation.fetchAdd(1, .release);
+        if (self.frame_ready) |frame_ready| frame_ready.call();
         return .resp_ok_nodata;
     }
 
@@ -3522,4 +3521,88 @@ test "3D scanout capacity amortizes incremental growth" {
     try testing.expectEqual(@as(usize, 10_240), counted.allocated_bytes);
     try testing.expectEqual(@as(usize, 0), counted.resize_index);
     try testing.expectEqual(@as(usize, 6144), gpu.scanout3d_data.len);
+}
+
+test "cmdSetScanout invokes frame_ready on both enable and disable" {
+    const gpu = try Gpu.init(testing.allocator, false);
+    defer gpu.deinit();
+
+    const Ready = struct {
+        var calls: usize = 0;
+        fn call(_: ?*anyopaque) void {
+            calls += 1;
+        }
+    };
+    Ready.calls = 0;
+    gpu.setFrameCallback(FrameReady.initRaw(Ready.call, null));
+
+    const create = ResourceCreate2D{
+        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .resource_id = 1,
+        .format = 2,
+        .width = 640,
+        .height = 480,
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdResourceCreate2D(std.mem.asBytes(&create)));
+
+    const enable = SetScanout{
+        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .r = .{ .width = 640, .height = 480 },
+        .scanout_id = 0,
+        .resource_id = 1,
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanout(std.mem.asBytes(&enable)));
+    try testing.expectEqual(@as(usize, 1), Ready.calls);
+
+    const disable = SetScanout{
+        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .r = .{},
+        .scanout_id = 0,
+        .resource_id = 0,
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanout(std.mem.asBytes(&disable)));
+    try testing.expectEqual(@as(usize, 2), Ready.calls);
+    try testing.expect(gpu.scanout() == null);
+}
+
+test "cmdSetScanoutBlob invokes frame_ready on both enable and disable" {
+    const gpu = try Gpu.init(testing.allocator, false);
+    defer gpu.deinit();
+
+    const Ready = struct {
+        var calls: usize = 0;
+        fn call(_: ?*anyopaque) void {
+            calls += 1;
+        }
+    };
+    Ready.calls = 0;
+    gpu.setFrameCallback(FrameReady.initRaw(Ready.call, null));
+
+    const enable = SetScanoutBlob{
+        .header = .{ .type = @intFromEnum(CmdType.set_scanout_blob) },
+        .r = .{ .width = 640, .height = 480 },
+        .scanout_id = 0,
+        .resource_id = 7,
+        .width = 640,
+        .height = 480,
+        .format = 1,
+        .strides = .{ 640 * 4, 0, 0, 0 },
+        .offsets = .{ 0, 0, 0, 0 },
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&enable)));
+    try testing.expectEqual(@as(usize, 1), Ready.calls);
+
+    const disable = SetScanoutBlob{
+        .header = .{ .type = @intFromEnum(CmdType.set_scanout_blob) },
+        .r = .{},
+        .scanout_id = 0,
+        .resource_id = 0,
+        .width = 0,
+        .height = 0,
+        .format = 0,
+        .strides = .{ 0, 0, 0, 0 },
+        .offsets = .{ 0, 0, 0, 0 },
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&disable)));
+    try testing.expectEqual(@as(usize, 2), Ready.calls);
 }

@@ -39,6 +39,7 @@ pub fn Runtime(comptime Backend: type) type {
         }
 
         pub fn start(self: *Self) Backend.StartError!void {
+            self.tick();
             if (self.state != .stopped and self.state != .paused) {
                 return error.InvalidState;
             }
@@ -150,4 +151,63 @@ test "runtime specializes lifecycle without a vtable" {
     runtime.requestStop();
     runtime.tick();
     try std.testing.expectEqual(State.stopped, runtime.state);
+}
+
+test "runtime start reconciles external backend stop before state check" {
+    const Backend = struct {
+        starts: u8 = 0,
+        current: ?State = null,
+
+        pub const Config = struct {};
+        pub const InitError = error{};
+        pub const StartError = error{ InvalidState, StartFailed };
+
+        pub fn init(_: *const Config) InitError!@This() {
+            return .{};
+        }
+        pub fn deinit(_: *@This()) void {}
+        pub fn start(self: *@This()) StartError!void {
+            self.starts += 1;
+            self.current = .running;
+        }
+        pub fn requestStop(self: *@This()) void {
+            self.current = .stopped;
+        }
+        pub fn pause(self: *@This()) void {
+            self.current = .paused;
+        }
+        pub fn resumeVM(self: *@This()) void {
+            self.current = .running;
+        }
+        pub fn tick(_: *@This()) void {}
+        pub fn state(self: *@This()) ?State {
+            return self.current;
+        }
+        pub fn displayView(_: *@This()) ?*anyopaque {
+            return null;
+        }
+    };
+
+    var runtime = try Runtime(Backend).init(&.{});
+    defer runtime.deinit();
+
+    try runtime.start();
+    runtime.tick();
+    try std.testing.expectEqual(State.running, runtime.state);
+    try std.testing.expectEqual(@as(u8, 1), runtime.backend.starts);
+
+    // Still running in backend: start must still fail with InvalidState.
+    try std.testing.expectError(error.InvalidState, runtime.start());
+    try std.testing.expectEqual(@as(u8, 1), runtime.backend.starts);
+
+    // Simulate external guest-initiated shutdown without an intervening tick.
+    runtime.backend.current = .stopped;
+    try std.testing.expectEqual(State.running, runtime.state);
+
+    // Runtime.start() ticks first, reconciles to .stopped, and cleanly restarts.
+    try runtime.start();
+    try std.testing.expectEqual(State.starting, runtime.state);
+    try std.testing.expectEqual(@as(u8, 2), runtime.backend.starts);
+    runtime.tick();
+    try std.testing.expectEqual(State.running, runtime.state);
 }
