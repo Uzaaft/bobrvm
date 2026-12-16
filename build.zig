@@ -504,6 +504,77 @@ pub fn build(b: *std.Build) !void {
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
 
+    // Reproducible microbenchmark suite (`zig build bench -Doptimize=ReleaseFast`).
+    const bench_lib_module = b.createModule(.{
+        .root_source_file = b.path("src/lib.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bench_lib_module.addIncludePath(b.path("include"));
+    if (target.result.os.tag == .macos) {
+        bench_lib_module.addImport("objc", objc_dependency.?.module("objc"));
+        if (environmentVariable(b, "SDKROOT")) |sdk| {
+            const framework_path = b.fmt("{s}/System/Library/Frameworks", .{sdk});
+            const include_path = b.fmt("{s}/usr/include", .{sdk});
+            const library_path = b.fmt("{s}/usr/lib", .{sdk});
+            bench_lib_module.addFrameworkPath(.{ .cwd_relative = framework_path });
+            bench_lib_module.addSystemIncludePath(.{ .cwd_relative = include_path });
+            bench_lib_module.addLibraryPath(.{ .cwd_relative = library_path });
+        }
+        bench_lib_module.linkFramework("Hypervisor", .{});
+        bench_lib_module.linkFramework("Metal", .{});
+        bench_lib_module.linkFramework("QuartzCore", .{});
+        bench_lib_module.linkFramework("IOSurface", .{});
+        bench_lib_module.linkFramework("CoreFoundation", .{});
+        bench_lib_module.linkFramework("Foundation", .{});
+        bench_lib_module.linkFramework("AppKit", .{});
+        bench_lib_module.linkFramework("Virtualization", .{});
+        bench_lib_module.linkSystemLibrary("objc", .{});
+        bench_lib_module.linkSystemLibrary("proc", .{});
+    }
+    wireVenus(bench_lib_module, build_options, gpu_venus, virgl_lib);
+    if (target.result.os.tag == .linux) {
+        bench_lib_module.linkSystemLibrary("alsa", .{});
+        if (gpu_virglrenderer) bench_lib_module.linkSystemLibrary("virglrenderer", .{});
+    }
+
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("tests/bench_suite.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    bench_module.addImport("bobrvm", bench_lib_module);
+
+    const bench_exe = b.addExecutable(.{
+        .name = "bobrvm-bench",
+        .root_module = bench_module,
+    });
+    const bench_step = b.step("bench", "Run the microbenchmark suite");
+    if (target.result.os.tag == .macos and !is_nix_build) {
+        const install_bench = b.addInstallArtifact(bench_exe, .{});
+        const bench_bin_path = b.getInstallPath(.bin, "bobrvm-bench");
+        const sign_bench = b.addSystemCommand(&.{
+            "codesign",
+            "--sign",
+            "-",
+            "--entitlements",
+            "cli.entitlements",
+            "--force",
+            bench_bin_path,
+        });
+        sign_bench.step.dependOn(&install_bench.step);
+        const run_bench = b.addSystemCommand(&.{bench_bin_path});
+        if (b.args) |args| run_bench.addArgs(args);
+        run_bench.step.dependOn(&sign_bench.step);
+        bench_step.dependOn(&run_bench.step);
+    } else {
+        const run_bench = b.addRunArtifact(bench_exe);
+        if (b.args) |args| run_bench.addArgs(args);
+        bench_step.dependOn(&run_bench.step);
+    }
+
     // Semantic analysis of the whole test graph for the Linux host,
     // without linking (macOS-only externs cannot link for that
     // target). This is what catches Linux-only compile rot — code
