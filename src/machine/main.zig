@@ -233,6 +233,10 @@ pub const MachineConfig = struct {
     enable_usb: bool = false,
     /// Expose disk2 as read-only USB optical media with 2048-byte sectors.
     disk2_optical: bool = false,
+    /// Additional read-only USB optical media on xHCI port 4; requires enable_usb.
+    disk3_optical_path: ?[]const u8 = null,
+    /// Additional read-only USB optical media on xHCI port 5; requires enable_usb.
+    disk4_optical_path: ?[]const u8 = null,
 
     /// Present a QEMU ramfb (linear framebuffer in guest RAM) through fw_cfg
     /// instead of a virtio-gpu PCI device. Windows' boot manager draws into
@@ -664,6 +668,8 @@ pub const Machine = struct {
         };
 
     pub fn init(alloc: Allocator, config: MachineConfig) Error!*Machine {
+        if ((config.disk3_optical_path != null or config.disk4_optical_path != null) and
+            !config.enable_usb) return error.Unsupported;
         if ((config.disk2_optical and !config.enable_usb) or
             (config.enable_usb and !config.isFirmwareBoot())) return error.InvalidUsbConfiguration;
         if (config.enable_usb and config.restore_path != null) return error.Unsupported;
@@ -4239,16 +4245,39 @@ pub const Machine = struct {
             .{ .keyboard = .{ .implementation = .{} } },
             .{ .tablet = .{ .implementation = .{} } },
             null,
+            null,
+            null,
+        };
+        var handed_off = false;
+        errdefer if (!handed_off) {
+            for (&devices) |*entry| if (entry.*) |*attached| attached.deinit();
         };
         if (self.config.disk2_optical) {
             if (self.config.disk2_path) |path| devices[2] = .{ .optical = .{
-                .implementation = .{ .media = try usb.Optical.Media.init(path) },
+                .implementation = .{
+                    .media = try usb.Optical.Media.init(path),
+                    .serial = "B0B200000001",
+                },
             } };
         }
-        const device = pci.Xhci.init(self.alloc, self.guestMemory(), devices) catch |err| {
-            for (&devices) |*entry| if (entry.*) |*attached| attached.deinit();
-            return err;
-        };
+        if (self.config.disk3_optical_path) |path| {
+            devices[3] = .{ .optical = .{
+                .implementation = .{
+                    .media = try usb.Optical.Media.init(path),
+                    .serial = "B0B200000002",
+                },
+            } };
+        }
+        if (self.config.disk4_optical_path) |path| {
+            devices[4] = .{ .optical = .{
+                .implementation = .{
+                    .media = try usb.Optical.Media.init(path),
+                    .serial = "B0B200000003",
+                },
+            } };
+        }
+        const device = try pci.Xhci.init(self.alloc, self.guestMemory(), devices);
+        handed_off = true;
         errdefer device.deinit();
         device.irq = .{ .function = usbIrq, .userdata = self };
         try self.ecam_host.?.addDevice(PCI_SLOT_USB, 0, .{ .config = device.config, .present = true });
@@ -5734,4 +5763,166 @@ test "erasePflashSlices handles empty, sub-page, and sub-worker-window tails saf
     };
     noop_job.run();
     try testing.expect(std.mem.allEqual(u8, &untouched, 0));
+}
+
+test "Machine.init rejects extra USB optical media paths without enable_usb" {
+    const testing = std.testing;
+
+    try testing.expectError(error.Unsupported, Machine.init(testing.allocator, .{
+        .firmware_path = "/tmp/firmware.fd",
+        .enable_usb = false,
+        .disk3_optical_path = "/tmp/unattended.iso",
+    }));
+    try testing.expectError(error.Unsupported, Machine.init(testing.allocator, .{
+        .firmware_path = "/tmp/firmware.fd",
+        .enable_usb = false,
+        .disk4_optical_path = "/tmp/virtio-drivers.iso",
+    }));
+
+    const machine = try Machine.init(testing.allocator, .{
+        .firmware_path = "/tmp/firmware.fd",
+        .enable_usb = true,
+        .disk3_optical_path = "/tmp/unattended.iso",
+        .disk4_optical_path = "/tmp/virtio-drivers.iso",
+    });
+    defer machine.deinit();
+    try testing.expectEqualStrings("/tmp/unattended.iso", machine.config.disk3_optical_path.?);
+    try testing.expectEqualStrings("/tmp/virtio-drivers.iso", machine.config.disk4_optical_path.?);
+}
+
+test "Machine.initUsb attaches disk3 and disk4 optical media and cleans up on failure" {
+    const testing = std.testing;
+    const io = global.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const iso_bytes: [2048]u8 = @splat(0);
+    {
+        const f3 = try tmp.dir.createFile(io, "unattended.iso", .{});
+        defer f3.close(io);
+        try f3.writePositionalAll(io, &iso_bytes, 0);
+        const f4 = try tmp.dir.createFile(io, "virtio.iso", .{});
+        defer f4.close(io);
+        try f4.writePositionalAll(io, &iso_bytes, 0);
+    }
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    const iso3_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "unattended.iso" });
+    defer testing.allocator.free(iso3_path);
+    const iso4_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "virtio.iso" });
+    defer testing.allocator.free(iso4_path);
+    const missing_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "missing.iso" });
+    defer testing.allocator.free(missing_path);
+
+    // Both extra optical ISOs attach onto xHCI devices[3] and devices[4].
+    {
+        const machine = try Machine.init(testing.allocator, .{
+            .firmware_path = "/tmp/firmware.fd",
+            .enable_usb = true,
+            .disk3_optical_path = iso3_path,
+            .disk4_optical_path = iso4_path,
+        });
+        defer machine.deinit();
+        machine.ecam_host = try pci.EcamHost.init(testing.allocator, true);
+        try machine.initUsb();
+        const xhci = machine.xhci.?;
+        try testing.expect(xhci.devices[0] != null);
+        try testing.expect(xhci.devices[1] != null);
+        try testing.expect(xhci.devices[2] == null);
+        try testing.expect(xhci.devices[3] != null and xhci.devices[3].? == .optical);
+        try testing.expect(xhci.devices[4] != null and xhci.devices[4].? == .optical);
+    }
+
+    // Failure opening disk4 cleans up previously opened disk3 without leaking.
+    {
+        const machine = try Machine.init(testing.allocator, .{
+            .firmware_path = "/tmp/firmware.fd",
+            .enable_usb = true,
+            .disk3_optical_path = iso3_path,
+            .disk4_optical_path = missing_path,
+        });
+        defer machine.deinit();
+        machine.ecam_host = try pci.EcamHost.init(testing.allocator, true);
+        try testing.expectError(error.FileNotFound, machine.initUsb());
+        try testing.expect(machine.xhci == null);
+    }
+}
+
+test "Machine.initUsb assigns distinct BOT hex serials to simultaneous USB optical drives" {
+    const testing = std.testing;
+    const usb = @import("../usb/device.zig");
+    const io = global.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const iso_bytes: [2048]u8 = @splat(0);
+    const names = [_][]const u8{ "install.iso", "unattended.iso", "virtio.iso" };
+    for (names) |name| {
+        const file = try tmp.dir.createFile(io, name, .{});
+        defer file.close(io);
+        try file.writePositionalAll(io, &iso_bytes, 0);
+    }
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    const iso2_path = try std.fs.path.join(testing.allocator, &.{ dir_path, names[0] });
+    defer testing.allocator.free(iso2_path);
+    const iso3_path = try std.fs.path.join(testing.allocator, &.{ dir_path, names[1] });
+    defer testing.allocator.free(iso3_path);
+    const iso4_path = try std.fs.path.join(testing.allocator, &.{ dir_path, names[2] });
+    defer testing.allocator.free(iso4_path);
+
+    const machine = try Machine.init(testing.allocator, .{
+        .firmware_path = "/tmp/firmware.fd",
+        .enable_usb = true,
+        .disk2_path = iso2_path,
+        .disk2_optical = true,
+        .disk3_optical_path = iso3_path,
+        .disk4_optical_path = iso4_path,
+    });
+    defer machine.deinit();
+    machine.ecam_host = try pci.EcamHost.init(testing.allocator, true);
+    try machine.initUsb();
+
+    const xhci = machine.xhci.?;
+    const get_serial = usb.Setup{
+        .request_type = 0x80,
+        .request = 6,
+        .value = 0x0303,
+        .index = 0x0409,
+        .length = 256,
+    };
+
+    var serial_bufs: [3][64]u8 = undefined;
+    var serials: [3][]const u8 = undefined;
+    for ([_]usize{ 2, 3, 4 }, 0..) |port_index, slot| {
+        var reply: [256]u8 = undefined;
+        const len = try xhci.devices[port_index].?.control(get_serial, &reply);
+        try testing.expect(len >= 2 + 12 * 2);
+        try testing.expectEqual(@as(u8, @intCast(len)), reply[0]);
+        try testing.expectEqual(@as(u8, 3), reply[1]);
+        try testing.expectEqual(@as(usize, 0), (len - 2) % 2);
+
+        const char_count = (len - 2) / 2;
+        try testing.expect(char_count >= 12);
+        try testing.expect(char_count <= serial_bufs[slot].len);
+        for (0..char_count) |i| {
+            const ch = reply[2 + i * 2];
+            try testing.expectEqual(@as(u8, 0), reply[2 + i * 2 + 1]);
+            const is_upper_hex = (ch >= '0' and ch <= '9') or (ch >= 'A' and ch <= 'F');
+            try testing.expect(is_upper_hex);
+            serial_bufs[slot][i] = ch;
+        }
+        serials[slot] = serial_bufs[slot][0..char_count];
+    }
+
+    try testing.expect(!std.mem.eql(u8, serials[0], serials[1]));
+    try testing.expect(!std.mem.eql(u8, serials[0], serials[2]));
+    try testing.expect(!std.mem.eql(u8, serials[1], serials[2]));
+
+    // Verify comptime serial fallback still works for HID devices.
+    var kbd_reply: [256]u8 = undefined;
+    const kbd_len = try xhci.devices[0].?.control(get_serial, &kbd_reply);
+    try testing.expectEqual(@as(usize, 2 + usb.Keyboard.serial.len * 2), kbd_len);
 }

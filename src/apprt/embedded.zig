@@ -20,6 +20,13 @@ const renderer = @import("../renderer/main.zig");
 
 const log = std.log.scoped(.apprt);
 const clipboard_scratch_bytes = 4 * 1024;
+const iosurface_lock_read_only: u32 = 0x00000001;
+
+extern "c" fn IOSurfaceLock(buffer: *anyopaque, options: u32, seed: ?*u32) callconv(.c) i32;
+extern "c" fn IOSurfaceUnlock(buffer: *anyopaque, options: u32, seed: ?*u32) callconv(.c) i32;
+extern "c" fn IOSurfaceGetBaseAddress(buffer: *anyopaque) callconv(.c) ?[*]u8;
+extern "c" fn IOSurfaceGetBytesPerRow(buffer: *anyopaque) callconv(.c) usize;
+extern "c" fn IOSurfaceGetAllocSize(buffer: *anyopaque) callconv(.c) usize;
 
 /// Runtime configuration with platform callbacks.
 /// Passed from Swift to Zig at app creation.
@@ -122,10 +129,16 @@ pub const VMConfig = extern struct {
     storage_nvme: bool = false,
     enable_usb: bool = false,
     disk2_optical: bool = false,
+    /// Additional read-only USB optical media (port 4); requires enable_usb.
+    disk3_optical_path: ?[*:0]const u8 = null,
+    /// Additional read-only USB optical media (port 5); requires enable_usb.
+    disk4_optical_path: ?[*:0]const u8 = null,
 
     /// Validate configuration for sanity.
     pub fn validate(self: VMConfig) bool {
-        if (self.disk2_optical and !self.enable_usb) return false;
+        if ((self.disk2_optical or
+            optionalString(self.disk3_optical_path) != null or
+            optionalString(self.disk4_optical_path) != null) and !self.enable_usb) return false;
         if (self.enable_usb and (optionalString(self.firmware_path) == null or
             optionalString(self.kernel_path) != null)) return false;
         assert(config_policy.memory_bytes_default > 0);
@@ -176,7 +189,7 @@ pub const VMConfig = extern struct {
         return self.copyOwned(storage);
     }
 
-    fn ownedStrings(self: VMConfig) [8]?[]const u8 {
+    fn ownedStrings(self: VMConfig) [10]?[]const u8 {
         assert(@sizeOf(@TypeOf(self.firmware_path)) == @sizeOf(?*const anyopaque));
         assert(@sizeOf(@TypeOf(self.disk2_path)) == @sizeOf(?*const anyopaque));
         return .{
@@ -188,6 +201,8 @@ pub const VMConfig = extern struct {
             optionalString(self.disk_path),
             optionalString(self.disk2_path),
             optionalString(self.shared_dir),
+            optionalString(self.disk3_optical_path),
+            optionalString(self.disk4_optical_path),
         };
     }
 
@@ -215,7 +230,7 @@ pub const VMConfig = extern struct {
             }
         }
         assert(storage.len == expected);
-        assert(strings.len == 8);
+        assert(strings.len == 10);
 
         var owned_strings: [strings.len]?[]const u8 = @splat(null);
         var offset: usize = 0;
@@ -257,6 +272,8 @@ pub const VMConfig = extern struct {
             .storage_nvme = self.storage_nvme,
             .enable_usb = self.enable_usb,
             .disk2_optical = self.disk2_optical,
+            .disk3_optical_path = owned_strings[8],
+            .disk4_optical_path = owned_strings[9],
         };
     }
 };
@@ -295,6 +312,8 @@ pub const OwnedVMConfig = struct {
     storage_nvme: bool = false,
     enable_usb: bool = false,
     disk2_optical: bool = false,
+    disk3_optical_path: ?[]const u8 = null,
+    disk4_optical_path: ?[]const u8 = null,
 
     pub fn deinit(self: *OwnedVMConfig, alloc: Allocator) void {
         if (self.string_storage.len > 0) alloc.free(self.string_storage);
@@ -785,6 +804,8 @@ pub const VM = struct {
                 .storage_nvme = self.config.storage_nvme,
                 .enable_usb = self.config.enable_usb,
                 .disk2_optical = self.config.disk2_optical,
+                .disk3_optical_path = self.config.disk3_optical_path,
+                .disk4_optical_path = self.config.disk4_optical_path,
                 .display_width = if (self.config.display_width != 0)
                     self.config.display_width
                 else
@@ -1364,6 +1385,85 @@ pub const Surface = struct {
         self.render.requestFrame();
     }
 
+    pub fn setFpsLimit(self: *Surface, max_fps: u32) void {
+        self.render.setFpsLimit(max_fps);
+    }
+
+    pub fn currentFps(self: *const Surface) u32 {
+        return self.render.currentFps();
+    }
+
+    pub fn frameTimeUs(self: *const Surface) u32 {
+        return self.render.frameTimeUs();
+    }
+
+    /// Copy the active guest scanout into caller-owned tightly-packed RGBA
+    /// bytes under `scanout_mutex`. Passing `out_rgba == null` queries the
+    /// dimensions without copying pixels.
+    pub fn copyScanoutRgba(
+        self: *Surface,
+        out_rgba: ?[*]u8,
+        out_len: usize,
+        out_width: *u32,
+        out_height: *u32,
+    ) bool {
+        if (self.vm.stopping.load(.acquire)) return false;
+        const hw = self.vm.hw_machine orelse return false;
+        const gpu = hw.gpu orelse return false;
+        const view = gpu.lockScanout() orelse return false;
+        defer gpu.unlockScanout();
+
+        return copyScanoutViewRgba(view, out_rgba, out_len, out_width, out_height);
+    }
+
+    fn copyScanoutViewRgba(
+        view: anytype,
+        out_rgba: ?[*]u8,
+        out_len: usize,
+        out_width: *u32,
+        out_height: *u32,
+    ) bool {
+        if (view.width == 0 or view.height == 0) return false;
+        out_width.* = view.width;
+        out_height.* = view.height;
+        const dst_ptr = out_rgba orelse return true;
+
+        if (comptime builtin.os.tag == .macos) {
+            if (view.surface) |surf| {
+                if (IOSurfaceLock(surf, iosurface_lock_read_only, null) != 0) return false;
+                defer _ = IOSurfaceUnlock(surf, iosurface_lock_read_only, null);
+                const base = IOSurfaceGetBaseAddress(surf) orelse return false;
+                const bpr = IOSurfaceGetBytesPerRow(surf);
+                const alloc_size = IOSurfaceGetAllocSize(surf);
+                return copyBgraRectToRgba(
+                    base[0..alloc_size],
+                    bpr,
+                    view.src_x,
+                    view.src_y,
+                    view.width,
+                    view.height,
+                    dst_ptr[0..out_len],
+                );
+            }
+        }
+
+        if (view.data.len > 0) {
+            const full_w = if (view.full_width != 0) view.full_width else view.width;
+            const src_stride = std.math.mul(usize, @as(usize, full_w), 4) catch return false;
+            return copyBgraRectToRgba(
+                view.data,
+                src_stride,
+                view.src_x,
+                view.src_y,
+                view.width,
+                view.height,
+                dst_ptr[0..out_len],
+            );
+        }
+
+        return false;
+    }
+
     // -------------------------------------------------------------------------
     // Input Handling
     // -------------------------------------------------------------------------
@@ -1406,6 +1506,46 @@ pub const Surface = struct {
         hw.injectScroll(delta_x, delta_y);
     }
 };
+
+fn copyBgraRectToRgba(
+    src: []const u8,
+    src_stride: usize,
+    src_x: u32,
+    src_y: u32,
+    width: u32,
+    height: u32,
+    dst: []u8,
+) bool {
+    if (width == 0 or height == 0) return false;
+    const row_bytes = std.math.mul(usize, @as(usize, width), 4) catch return false;
+    const total_bytes = std.math.mul(usize, row_bytes, @as(usize, height)) catch return false;
+    if (dst.len < total_bytes) return false;
+
+    const x_offset = std.math.mul(usize, @as(usize, src_x), 4) catch return false;
+    const row_end = std.math.add(usize, x_offset, row_bytes) catch return false;
+    if (row_end > src_stride) return false;
+
+    const last_row = std.math.add(usize, @as(usize, src_y), @as(usize, height) - 1) catch
+        return false;
+    const last_row_off = std.math.mul(usize, last_row, src_stride) catch return false;
+    const max_read = std.math.add(usize, last_row_off, row_end) catch return false;
+    if (max_read > src.len) return false;
+
+    for (0..height) |row| {
+        const src_row_off = (@as(usize, src_y) + row) * src_stride + x_offset;
+        const dst_row_off = row * row_bytes;
+        const src_row = src[src_row_off..][0..row_bytes];
+        const dst_row = dst[dst_row_off..][0..row_bytes];
+        var px: usize = 0;
+        while (px < row_bytes) : (px += 4) {
+            dst_row[px + 0] = src_row[px + 2];
+            dst_row[px + 1] = src_row[px + 1];
+            dst_row[px + 2] = src_row[px + 0];
+            dst_row[px + 3] = 0xFF;
+        }
+    }
+    return true;
+}
 
 fn pointerAxis(value: f64, content_scale: f64, surface_pixels: u32) i32 {
     assert(content_scale > 0.0);
@@ -1760,10 +1900,26 @@ test "USB configuration validates firmware and survives ownership transfer" {
     try testing.expect(!config.validate());
     config.firmware_path = "/tmp/firmware.fd";
     try testing.expect(config.validate());
+
+    // Extra USB optical media slots also require enable_usb and survive single-allocation dupe.
+    var extra_no_usb: VMConfig = .{
+        .firmware_path = "/tmp/firmware.fd",
+        .disk3_optical_path = "/tmp/unattended.iso",
+    };
+    try testing.expect(!extra_no_usb.validate());
+    extra_no_usb.disk3_optical_path = null;
+    extra_no_usb.disk4_optical_path = "/tmp/virtio-drivers.iso";
+    try testing.expect(!extra_no_usb.validate());
+
+    config.disk3_optical_path = "/tmp/unattended.iso";
+    config.disk4_optical_path = "/tmp/virtio-drivers.iso";
+    try testing.expect(config.validate());
     var owned = try config.dupe(testing.allocator);
     defer owned.deinit(testing.allocator);
     try testing.expect(owned.enable_usb);
     try testing.expect(owned.disk2_optical);
+    try testing.expectEqualStrings("/tmp/unattended.iso", owned.disk3_optical_path.?);
+    try testing.expectEqualStrings("/tmp/virtio-drivers.iso", owned.disk4_optical_path.?);
 }
 
 test "console output coalesces per-byte writes into one wakeup and chunked drain" {
@@ -2063,4 +2219,130 @@ test "VM.restoreSnapshot rejects enable_usb without clobbering writable disk" {
     const actual = try file_compat.readToEndAlloc(disk_file, alloc, 128);
     defer alloc.free(actual);
     try std.testing.expectEqualStrings(live_contents, actual);
+}
+
+test "copyBgraRectToRgba swizzles sub-rect BGRA pixels to opaque RGBA" {
+    // 4x3 BGRA source; extract 2x2 sub-rect at (1, 1).
+    var src: [4 * 3 * 4]u8 = @splat(0);
+    // Pixel (1, 1): B=0x11, G=0x22, R=0x33, A=0x00 (BGRX)
+    const p11 = (1 * 4 + 1) * 4;
+    src[p11 + 0] = 0x11;
+    src[p11 + 1] = 0x22;
+    src[p11 + 2] = 0x33;
+    src[p11 + 3] = 0x00;
+    // Pixel (2, 2): B=0xAA, G=0xBB, R=0xCC, A=0x44
+    const p22 = (2 * 4 + 2) * 4;
+    src[p22 + 0] = 0xAA;
+    src[p22 + 1] = 0xBB;
+    src[p22 + 2] = 0xCC;
+    src[p22 + 3] = 0x44;
+
+    var dst: [2 * 2 * 4]u8 = @splat(0);
+    try std.testing.expect(copyBgraRectToRgba(&src, 4 * 4, 1, 1, 2, 2, &dst));
+    try std.testing.expectEqualSlices(u8, &.{ 0x33, 0x22, 0x11, 0xFF }, dst[0..4]);
+    try std.testing.expectEqualSlices(u8, &.{ 0xCC, 0xBB, 0xAA, 0xFF }, dst[12..16]);
+
+    // Reject undersized destination or out-of-bounds rect.
+    try std.testing.expect(!copyBgraRectToRgba(&src, 4 * 4, 1, 1, 2, 2, dst[0..15]));
+    try std.testing.expect(!copyBgraRectToRgba(&src, 4 * 4, 3, 1, 2, 2, &dst));
+}
+
+test "Surface FPS limit, telemetry, and screenshot C ABI smoke" {
+    const main_c = @import("../main_c.zig");
+
+    // Null handle safety.
+    main_c.bobrvm_surface_set_fps_limit(null, 60);
+    try std.testing.expectEqual(@as(u32, 0), main_c.bobrvm_surface_fps(null));
+    try std.testing.expectEqual(@as(u32, 0), main_c.bobrvm_surface_frame_time_us(null));
+    var w: u32 = 0;
+    var h: u32 = 0;
+    try std.testing.expect(!main_c.bobrvm_surface_copy_rgba(null, null, 0, &w, &h));
+
+    var runtime = RuntimeConfig{};
+    const app = try App.create(&runtime);
+    defer app.destroy();
+    const cfg = VMConfig{ .memory_bytes = 1024, .vcpu_count = 1 };
+    const vm = try app.createVM(&cfg);
+    defer vm.destroy();
+    const dummy: *anyopaque = @ptrFromInt(1);
+    const surface = try vm.createSurface(dummy, dummy, dummy);
+    defer surface.destroy();
+
+    main_c.bobrvm_surface_set_fps_limit(surface, 48);
+    try std.testing.expectEqual(@as(u32, 48), surface.render.fpsLimit());
+    main_c.bobrvm_surface_set_fps_limit(surface, 0);
+    try std.testing.expectEqual(@as(u32, 0), surface.render.fpsLimit());
+    try std.testing.expectEqual(@as(u32, 0), main_c.bobrvm_surface_fps(surface));
+    try std.testing.expectEqual(@as(u32, 0), main_c.bobrvm_surface_frame_time_us(surface));
+    try std.testing.expect(!main_c.bobrvm_surface_copy_rgba(surface, null, 0, &w, &h));
+}
+
+test "copyScanoutRgba prefers direct IOSurface over stale scanout3d_data" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const iosurface = @import("../gpu/iosurface.zig");
+
+    // Create a padded 6x2 BGRA IOSurface (row stride >= 24, 16-byte aligned to 32).
+    const width: u32 = 6;
+    const height: u32 = 2;
+    const surf = iosurface.IOSurface.createBGRAPadded(width, height) orelse return error.SkipZigTest;
+    defer surf.release();
+
+    // Write live 3D pixels into the IOSurface: pixel (0,0) = BGRX(0x10, 0x20, 0x30, 0x00),
+    // pixel (5,1) = BGRX(0x40, 0x50, 0x60, 0x00).
+    @memset(surf.base[0 .. surf.bytes_per_row * height], 0);
+    surf.base[0] = 0x10;
+    surf.base[1] = 0x20;
+    surf.base[2] = 0x30;
+    surf.base[3] = 0x00;
+    const last_off = surf.bytes_per_row + 5 * 4;
+    surf.base[last_off + 0] = 0x40;
+    surf.base[last_off + 1] = 0x50;
+    surf.base[last_off + 2] = 0x60;
+    surf.base[last_off + 3] = 0x00;
+
+    // Populate a stale CPU scanout3d_data buffer with sentinel bytes (0xEE).
+    var stale_data: [width * height * 4]u8 = @splat(0xEE);
+
+    const View = struct {
+        data: []const u8,
+        width: u32,
+        height: u32,
+        src_x: u32 = 0,
+        src_y: u32 = 0,
+        full_width: u32 = 0,
+        full_height: u32 = 0,
+        surface: ?*anyopaque = null,
+    };
+
+    var out_w: u32 = 0;
+    var out_h: u32 = 0;
+    var dst: [width * height * 4]u8 = @splat(0);
+
+    // Direct IOSurface active alongside stale scanout3d_data -> must read live IOSurface!
+    const direct_view = View{
+        .data = &stale_data,
+        .width = width,
+        .height = height,
+        .full_width = width,
+        .full_height = height,
+        .surface = surf.ref,
+    };
+    try std.testing.expect(Surface.copyScanoutViewRgba(direct_view, &dst, dst.len, &out_w, &out_h));
+    try std.testing.expectEqual(width, out_w);
+    try std.testing.expectEqual(height, out_h);
+    try std.testing.expectEqualSlices(u8, &.{ 0x30, 0x20, 0x10, 0xFF }, dst[0..4]);
+    const dst_last = (1 * width + 5) * 4;
+    try std.testing.expectEqualSlices(u8, &.{ 0x60, 0x50, 0x40, 0xFF }, dst[dst_last..][0..4]);
+
+    // When surface is null, must fall back to CPU data slice.
+    const fallback_view = View{
+        .data = &stale_data,
+        .width = width,
+        .height = height,
+        .full_width = width,
+        .full_height = height,
+        .surface = null,
+    };
+    try std.testing.expect(Surface.copyScanoutViewRgba(fallback_view, &dst, dst.len, &out_w, &out_h));
+    try std.testing.expectEqualSlices(u8, &.{ 0xEE, 0xEE, 0xEE, 0xFF }, dst[0..4]);
 }

@@ -57,22 +57,26 @@ pub fn Function(comptime Implementation: type) type {
                     std.mem.writeInt(u16, out[10..12], Implementation.product_id, .little);
                     return 18;
                 },
-                3 => return stringDescriptor(@truncate(value), out),
+                3 => return self.stringDescriptor(@truncate(value), out),
                 else => return self.implementation.descriptor(kind, out),
             }
         }
 
-        fn stringDescriptor(index: u8, out: *[256]u8) protocol.Error!usize {
+        fn stringDescriptor(self: *const @This(), index: u8, out: *[256]u8) protocol.Error!usize {
             if (index == 0) {
                 out[0..4].* = .{ 4, 3, 9, 4 };
                 return 4;
             }
-            const value = switch (index) {
+            const value: []const u8 = switch (index) {
                 1 => "bobrvm",
                 2 => Implementation.product,
-                3 => Implementation.serial,
+                3 => if (@hasField(Implementation, "serial"))
+                    self.implementation.serial
+                else
+                    Implementation.serial,
                 else => return error.Stall,
             };
+            std.debug.assert(2 + 2 * value.len <= std.math.maxInt(u8));
             out[0] = @intCast(2 + 2 * value.len);
             out[1] = 3;
             for (value, 0..) |byte, i| out[2 + i * 2] = byte;
