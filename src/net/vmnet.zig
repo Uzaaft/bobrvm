@@ -118,20 +118,47 @@ pub fn writeBatch(self: *Interface, frames: []const []u8) void {
     _ = vmnet_write(self.handle.?, &packets, &count);
 }
 
-/// Bounded batch per wakeup. Rearm our pipe if more packets may be waiting.
+/// Bounded multi-batch drain per wakeup. Rearm our pipe if more packets may be waiting.
 pub fn read(self: *Interface, socket: c_int) void {
-    var frames: [32][protocol.frame_bytes_max]u8 = undefined;
-    var iov: [32]std.posix.iovec = undefined;
-    var packets: [32]Packet = undefined;
+    const batch_size = 32;
+    const max_rounds = 2;
+    var frames: [batch_size][protocol.frame_bytes_max]u8 = undefined;
+    var iov: [batch_size]std.posix.iovec = undefined;
+    var packets: [batch_size]Packet = undefined;
     for (&frames, &iov, &packets) |*frame, *vector, *packet| {
         vector.* = .{ .base = frame, .len = frame.len };
         packet.* = .{ .size = frame.len, .iov = vector };
     }
-    var count: c_int = packets.len;
-    if (vmnet_read(self.handle.?, &packets, &count) != 1000 or count < 0 or count > packets.len) return;
-    for (packets[0..@intCast(count)]) |packet| {
-        if (packet.size < 14 or packet.size > protocol.frame_bytes_max) continue;
-        _ = std.c.send(socket, packet.iov.base, packet.size, std.posix.MSG.DONTWAIT);
+
+    var more_waiting = false;
+    for (0..max_rounds) |round| {
+        if (round > 0) {
+            for (&frames, &iov, &packets) |*frame, *vector, *packet| {
+                vector.len = frame.len;
+                packet.size = frame.len;
+                packet.count = 1;
+                packet.flags = 0;
+            }
+        }
+        var count: c_int = packets.len;
+        if (vmnet_read(self.handle.?, &packets, &count) != 1000 or count <= 0 or count > packets.len) {
+            more_waiting = false;
+            break;
+        }
+        var socket_full = false;
+        for (packets[0..@intCast(count)]) |packet| {
+            if (packet.size < 14 or packet.size > protocol.frame_bytes_max) continue;
+            const sent = std.c.send(socket, packet.iov.base, packet.size, std.posix.MSG.DONTWAIT);
+            if (sent < 0) {
+                const err = std.c.errno(@as(c_int, -1));
+                if (err == .AGAIN or err == .NOBUFS) {
+                    socket_full = true;
+                    break;
+                }
+            }
+        }
+        more_waiting = count == packets.len;
+        if (!more_waiting or socket_full) break;
     }
-    if (count == packets.len) self.wake.signal();
+    if (more_waiting) self.wake.signal();
 }
