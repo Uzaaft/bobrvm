@@ -20,6 +20,7 @@ pub const create = @import("create.zig");
 pub const list = @import("list.zig");
 pub const start = @import("start.zig");
 pub const delete = @import("delete.zig");
+pub const checkpoint = @import("checkpoint.zig");
 pub const docker = @import("docker.zig");
 pub const docker_host = @import("docker_host.zig");
 pub const install_cli = @import("install_cli.zig");
@@ -42,8 +43,15 @@ pub const Subcommand = enum {
     suspend_vm,
     create,
     list,
+    info,
     start,
+    stop,
     delete,
+    snapshot,
+    screenshot,
+    input,
+    display,
+    cp,
     install_cli,
     docker_host,
     help,
@@ -82,13 +90,20 @@ pub fn dispatch(alloc: Allocator, minimal: std.process.Init.Minimal) !void {
         .ssh => try ssh.execute(alloc, &args),
         .mcp => try mcp.execute(alloc, &args, minimal.environ),
         .vz_run => try vz.execute(alloc, &args),
-        .status => try ctl.execute(alloc, .status),
-        .halt => try ctl.execute(alloc, .halt),
-        .suspend_vm => try ctl.execute(alloc, .@"suspend"),
+        .status => try executeCtlVerb(alloc, .status, &args),
+        .halt => try executeCtlVerb(alloc, .halt, &args),
+        .suspend_vm => try executeCtlVerb(alloc, .@"suspend", &args),
         .create => try create.execute(alloc, &args),
-        .list => try list.execute(alloc),
+        .list => try list.execute(alloc, &args),
+        .info => try start.executeInfo(alloc, &args),
         .start => try start.execute(alloc, &args),
+        .stop => try start.executeStop(alloc, &args),
         .delete => try delete.execute(alloc, &args),
+        .snapshot => try checkpoint.executeSnapshot(alloc, &args),
+        .screenshot => try start.executeScreenshot(alloc, &args),
+        .input => try start.executeInput(alloc, &args),
+        .display => try start.executeDisplay(alloc, &args),
+        .cp => try start.executeCp(alloc, &args),
         .install_cli => try install_cli.execute(alloc, &args),
         .docker_host => try docker_host.execute(alloc, &args, minimal.environ),
         .help => {
@@ -102,7 +117,43 @@ pub fn dispatch(alloc: Allocator, minimal: std.process.Init.Minimal) !void {
     }
 }
 
-fn parseSubcommand(str: []const u8) ?Subcommand {
+pub fn parseCtlVerbJson(args: anytype) !?bool {
+    var json = false;
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return null;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+        } else {
+            log.warn("unknown argument: {s}", .{arg});
+            return error.InvalidArgument;
+        }
+    }
+    return json;
+}
+
+fn executeCtlVerb(
+    alloc: Allocator,
+    verb: ctl.Verb,
+    args: *std.process.Args.Iterator,
+) !void {
+    const json = (try parseCtlVerbJson(args)) orelse {
+        printCtlVerbHelp(verb);
+        return;
+    };
+    try ctl.executeWithOptions(alloc, verb, json);
+}
+
+fn printCtlVerbHelp(verb: ctl.Verb) void {
+    const text = switch (verb) {
+        .status => "Usage: bobrvm status [--json]\n\nShow the project's detached runner and warm state.\n",
+        .halt => "Usage: bobrvm halt [--json]\n\nStop the project's detached runner.\n",
+        .@"suspend" => "Usage: bobrvm suspend [--json]\n\nSave the detached runner's warm state and stop it.\n",
+    };
+    _ = std.c.write(std.posix.STDOUT_FILENO, text.ptr, text.len);
+}
+
+pub fn parseSubcommand(str: []const u8) ?Subcommand {
     const map = std.StaticStringMap(Subcommand).initComptime(.{
         .{ "run", .run },
         .{ "up", .up },
@@ -120,9 +171,17 @@ fn parseSubcommand(str: []const u8) ?Subcommand {
         .{ "create", .create },
         .{ "list", .list },
         .{ "ls", .list },
+        .{ "info", .info },
         .{ "start", .start },
+        .{ "stop", .stop },
         .{ "delete", .delete },
         .{ "rm", .delete },
+        .{ "snapshot", .snapshot },
+        .{ "snap", .snapshot },
+        .{ "screenshot", .screenshot },
+        .{ "input", .input },
+        .{ "display", .display },
+        .{ "cp", .cp },
         .{ "install-cli", .install_cli },
         .{ "docker-host", .docker_host },
         .{ "help", .help },
@@ -141,35 +200,55 @@ fn printUsage() void {
         \\
         \\Usage: bobrvm <command> [options]
         \\
-        \\Commands:
-        \\  up               Boot the project's bobrvm.toml (resumes warm state)
-        \\  fork             Run a disposable clone of the project's warm state
-        \\  exec -- <cmd>    Run a command in a disposable clone and print output
-        \\  ssh              SSH into the project's guest via a forwarded port
-        \\  status           Show the project's detached runner and warm state
-        \\  suspend          Save the detached runner's state and stop it
-        \\  halt             Stop the project's detached runner
-        \\  bench-warm       Measure warm-restore latency over N trials
-        \\  bench-command    Measure command latency and runtime energy
-        \\  bench-host       Measure macOS CPU, wakeups, memory, I/O, and energy
-        \\  mcp              Serve sandboxes to AI agents over MCP (stdio)
-        \\  vz-run           Boot on Virtualization.framework (lite engine, experimental)
-        \\  run              Run a VM directly with options
-        \\  create <name>    Create a named VM configuration
-        \\  list, ls         List saved VM configurations
-        \\  start <name>     Start a saved VM by name
-        \\  delete, rm       Delete a saved VM configuration
-        \\  install-cli      Install app-bundled CLI symlinks safely
-        \\  docker-host      Manage the shared VZ-backed Docker runtime
-        \\  help             Show this help message
-        \\  version          Show version information
+        \\VM Library & Control Commands (CLI + Bobrvm App VMs):
+        \\  list, ls [--json]                List all CLI and Bobrvm App VMs
+        \\  info <vm> [--json]               Show VM details, live status, and snapshots
+        \\  create <name> [opts] [--json]    Create a named VM configuration
+        \\  start <vm> [--snapshot <snap>]   Start a CLI or App VM by name or UUID
+        \\  stop <vm> [--force] [--json]     Stop a running VM over its control socket
+        \\  delete, rm <vm> [--json]         Delete a CLI or App VM configuration
+        \\  snapshot <list|create|restore|delete> <vm> [name] [--quiesced] [--json]
+        \\                                   Manage named snapshots shared with Bobrvm.app
+        \\  screenshot <vm> [-o out.png] [--region x,y,w,h] [--grid] [--max-width N]
+        \\                  [--if-changed-since G] [--json]
+        \\                                   Capture a live PNG framebuffer screenshot
+        \\  input <vm> <type|key|move|click|scroll> ... [--json]
+        \\                                   Inject keyboard, mouse, or scroll input
+        \\  display <vm> <WxH[@scale]> [--json]
+        \\                                   Set fixed display resolution and scale
+        \\  cp <vm>:<remote> <local> | <local> <vm>:<remote> [--json]
+        \\                                   Copy files between host and guest
+        \\
+        \\Project & Sandbox Commands:
+        \\  up [--fresh] [--detach] [--json] Boot the project's bobrvm.toml
+        \\  fork [--isolate-host] [--json]   Run a disposable clone of warm state
+        \\  exec [--vm <vm>] [--json] -- <cmd>
+        \\                                   Run a command in a VM or disposable clone
+        \\  ssh                              SSH into the project's guest via forwarded port
+        \\  status [--json]                  Show the project's detached runner & warm state
+        \\  suspend [--json]                 Save the detached runner's state and stop it
+        \\  halt [--json]                    Stop the project's detached runner
+        \\  mcp [--vm <vm>]                  Serve VMs & sandboxes over MCP (stdio)
+        \\
+        \\Direct Run, Benchmarks & Utilities:
+        \\  run [options]                    Run a VM directly with options
+        \\  vz-run                           Boot on Virtualization.framework (lite)
+        \\  bench-warm                       Measure warm-restore latency over N trials
+        \\  bench-command                    Measure command latency and runtime energy
+        \\  bench-host                       Measure macOS CPU, wakeups, memory, I/O, energy
+        \\  install-cli                      Install app-bundled CLI symlinks safely
+        \\  docker-host                      Manage the shared VZ-backed Docker runtime
+        \\  help                             Show this help message
+        \\  version                          Show version information
         \\
         \\Examples:
-        \\  bobrvm up
-        \\  bobrvm run --memory 1024 --disk root.raw
-        \\  bobrvm create myvm --memory 2048 --disk vm.raw
+        \\  bobrvm list --json
+        \\  bobrvm info "Ubuntu Desktop" --json
         \\  bobrvm start myvm
-        \\  bobrvm list
+        \\  bobrvm screenshot myvm -o screen.png --grid
+        \\  bobrvm input myvm click 640 400
+        \\  bobrvm cp myvm:/etc/os-release ./os-release
+        \\  bobrvm snapshot create myvm before-test --quiesced --json
         \\
         \\Run 'bobrvm <command> --help' for command-specific help.
         \\
@@ -180,4 +259,40 @@ fn printUsage() void {
 fn printVersion() void {
     const version = "bobrvm 0.1.0\n";
     _ = std.c.write(std.posix.STDOUT_FILENO, version.ptr, version.len);
+}
+
+test "main: parseSubcommand maps all new agent-first subcommands" {
+    try std.testing.expectEqual(@as(?Subcommand, .info), parseSubcommand("info"));
+    try std.testing.expectEqual(@as(?Subcommand, .stop), parseSubcommand("stop"));
+    try std.testing.expectEqual(@as(?Subcommand, .snapshot), parseSubcommand("snapshot"));
+    try std.testing.expectEqual(@as(?Subcommand, .snapshot), parseSubcommand("snap"));
+    try std.testing.expectEqual(@as(?Subcommand, .screenshot), parseSubcommand("screenshot"));
+    try std.testing.expectEqual(@as(?Subcommand, .input), parseSubcommand("input"));
+    try std.testing.expectEqual(@as(?Subcommand, .display), parseSubcommand("display"));
+    try std.testing.expectEqual(@as(?Subcommand, .cp), parseSubcommand("cp"));
+    try std.testing.expectEqual(@as(?Subcommand, null), parseSubcommand("not-a-command"));
+}
+
+test "main: parseCtlVerbJson parses --json, --help, and rejects unknown flags" {
+    const SliceIter = struct {
+        items: []const []const u8,
+        idx: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.idx >= self.items.len) return null;
+            defer self.idx += 1;
+            return self.items[self.idx];
+        }
+    };
+
+    var it1 = SliceIter{ .items = &.{"--json"} };
+    try std.testing.expectEqual(@as(?bool, true), try parseCtlVerbJson(&it1));
+
+    var it2 = SliceIter{ .items = &.{} };
+    try std.testing.expectEqual(@as(?bool, false), try parseCtlVerbJson(&it2));
+
+    var it3 = SliceIter{ .items = &.{"-h"} };
+    try std.testing.expectEqual(@as(?bool, null), try parseCtlVerbJson(&it3));
+
+    var it4 = SliceIter{ .items = &.{"--wat"} };
+    try std.testing.expectError(error.InvalidArgument, parseCtlVerbJson(&it4));
 }

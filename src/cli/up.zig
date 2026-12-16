@@ -21,30 +21,54 @@ extern "c" fn kill(pid: std.c.pid_t, signal: c_int) c_int;
 
 const SIGTERM: c_int = 15;
 
+pub const Options = struct {
+    fresh: bool = false,
+    detach: bool = false,
+    detached_child: bool = false,
+    json: bool = false,
+};
+
+pub const JsonOutput = struct {
+    status: []const u8,
+    name: []const u8,
+    detached: bool,
+    pid: ?std.c.pid_t = null,
+    state_dir: []const u8,
+    console_log: ?[]const u8 = null,
+    warm_state: bool = false,
+};
+
+pub fn parseArgs(args: anytype) !?Options {
+    var opts = Options{};
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return null;
+        } else if (std.mem.eql(u8, arg, "--fresh")) {
+            opts.fresh = true;
+        } else if (std.mem.eql(u8, arg, "--detach") or std.mem.eql(u8, arg, "-d")) {
+            opts.detach = true;
+        } else if (std.mem.eql(u8, arg, "--detached-child")) {
+            opts.detached_child = true;
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            opts.json = true;
+        } else {
+            log.warn("unknown argument: {s}", .{arg});
+            return error.InvalidArgument;
+        }
+    }
+    return opts;
+}
+
 pub fn execute(
     alloc: Allocator,
     args: *std.process.Args.Iterator,
     environ: std.process.Environ,
 ) !void {
-    var fresh = false;
-    var detach = false;
-    var detached_child = false;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            printHelp();
-            return;
-        } else if (std.mem.eql(u8, arg, "--fresh")) {
-            fresh = true;
-        } else if (std.mem.eql(u8, arg, "--detach") or std.mem.eql(u8, arg, "-d")) {
-            detach = true;
-        } else if (std.mem.eql(u8, arg, "--detached-child")) {
-            detached_child = true;
-        } else {
-            log.err("unknown argument: {s}", .{arg});
-            return error.InvalidArgument;
-        }
-    }
-    if (detached_child) try detachSession();
+    const opts = (try parseArgs(args)) orelse {
+        printHelp();
+        return;
+    };
+    if (opts.detached_child) try detachSession();
 
     // Everything project-related (paths, config strings) lives in one
     // arena that outlives the whole run; runner.run only borrows.
@@ -58,17 +82,18 @@ pub fn execute(
 
     const root = (try project.findRoot(arena, cwd)) orelse {
         log.err("no {s} found in {s} or any parent directory", .{ project.FILE_NAME, cwd });
-        printHelp();
+        if (!opts.json) printHelp();
         return error.NoProjectFile;
     };
 
     var proj = try project.load(arena, root);
-    return startProject(
+    return startProjectWithOptions(
         alloc,
         arena,
         &proj,
-        fresh,
-        detach,
+        opts.fresh,
+        opts.detach,
+        opts.json,
         environ,
         &.{ "up", "--detached-child" },
     );
@@ -89,6 +114,65 @@ pub fn startProject(
     environ: std.process.Environ,
     detached_args: []const []const u8,
 ) !void {
+    return startProjectWithOptions(
+        alloc,
+        arena,
+        proj,
+        fresh,
+        detach,
+        false,
+        environ,
+        detached_args,
+    );
+}
+
+fn validateStartOptions(engine: project.Engine, detach: bool, json_output: bool) !void {
+    if (engine == .vz and !detach and json_output) {
+        return error.InvalidArgument;
+    }
+}
+
+fn buildNativeRunOptions(json_output: bool) runner.RunOptions {
+    return .{ .console_to_stderr = json_output };
+}
+
+fn runNativeLoop(
+    alloc: Allocator,
+    config: *const @import("Config.zig"),
+    json_output: bool,
+    run_once: anytype,
+    requested_reset: anytype,
+) !void {
+    // Mirror runner.run's PSCI SYSTEM_RESET reboot loop while routing guest
+    // console output to stderr whenever --json owns stdout.
+    const options = buildNativeRunOptions(json_output);
+    var current = config.*;
+    while (true) {
+        try run_once(alloc, &current, options);
+        if (!requested_reset()) return;
+        if (current.restore_path != null) return;
+        if (current.disk2_path != null and std.c.getenv("BOBRVM_EJECT_DISK2_ON_RESET") != null) {
+            log.info("ejecting --disk2 after reset", .{});
+            current.disk2_path = null;
+        }
+        log.info("guest requested a reset: rebooting", .{});
+    }
+}
+
+fn startProjectWithOptions(
+    alloc: Allocator,
+    arena: Allocator,
+    proj: *project.Project,
+    fresh: bool,
+    detach: bool,
+    json_output: bool,
+    environ: std.process.Environ,
+    detached_args: []const []const u8,
+) !void {
+    validateStartOptions(proj.engine, detach, json_output) catch |err| {
+        log.err("bobrvm up --json with engine = \"vz\" requires --detach", .{});
+        return err;
+    };
     try project.ensureStateDir(proj);
     log.info("project {s} ({s}); state in {s}", .{
         proj.config.name, proj.file_path, proj.state_dir,
@@ -103,15 +187,19 @@ pub fn startProject(
         }
     }
 
-    if (detach) return detachedUp(alloc, arena, proj, environ, detached_args);
+    if (detach) {
+        return detachedUp(alloc, arena, proj, json_output, environ, detached_args);
+    }
 
+    const warm_present = project.fileExists(proj.warm_image);
     if (proj.engine == .vz) {
         global.state.init();
         defer global.state.deinit();
-        return vz.upProject(arena, proj);
+        try vz.upProject(arena, proj);
+        return;
     }
 
-    if (project.fileExists(proj.warm_image)) {
+    if (warm_present) {
         proj.config.restore_path = proj.warm_image;
         log.info("up: {s} — resuming warm state (Ctrl-B z saves it again on quit)", .{
             proj.config.name,
@@ -122,7 +210,22 @@ pub fn startProject(
         });
     }
 
-    try runner.run(alloc, &proj.config);
+    try runNativeLoop(
+        alloc,
+        &proj.config,
+        json_output,
+        runner.runWithOptions,
+        runner.lastRunRequestedReset,
+    );
+    if (json_output) {
+        try writeJson(arena, .{
+            .status = "exited",
+            .name = proj.config.name,
+            .detached = false,
+            .state_dir = proj.state_dir,
+            .warm_state = project.fileExists(proj.warm_image),
+        });
+    }
 }
 
 /// Start a detached runner: a copy of this binary running plain `up`
@@ -132,6 +235,7 @@ fn detachedUp(
     alloc: Allocator,
     arena: Allocator,
     proj: *const project.Project,
+    json_output: bool,
     environ: std.process.Environ,
     detached_args: []const []const u8,
 ) !void {
@@ -174,10 +278,34 @@ fn detachedUp(
     const pid_text = try std.fmt.allocPrint(arena, "{d}\n", .{child.id.?});
     try pid_file.writePositionalAll(io, pid_text, 0);
 
+    if (json_output) {
+        try writeJson(arena, .{
+            .status = "started",
+            .name = proj.config.name,
+            .detached = true,
+            .pid = child.id.?,
+            .state_dir = proj.state_dir,
+            .console_log = log_path,
+            .warm_state = project.fileExists(proj.warm_image),
+        });
+        return;
+    }
+
     log.info("up: {s} — detached (pid {d}); console in {s}", .{
         proj.config.name, child.id.?, log_path,
     });
     log.info("manage it with: bobrvm status | bobrvm suspend | bobrvm halt", .{});
+}
+
+pub fn formatJson(alloc: Allocator, output: JsonOutput) ![]u8 {
+    return std.json.Stringify.valueAlloc(alloc, output, .{});
+}
+
+fn writeJson(alloc: Allocator, output: JsonOutput) !void {
+    const encoded = try formatJson(alloc, output);
+    defer alloc.free(encoded);
+    _ = std.c.write(std.posix.STDOUT_FILENO, encoded.ptr, encoded.len);
+    _ = std.c.write(std.posix.STDOUT_FILENO, "\n", 1);
 }
 
 fn waitForDetached(io: std.Io, pid: std.c.pid_t) !void {
@@ -194,7 +322,7 @@ fn waitForDetached(io: std.Io, pid: std.c.pid_t) !void {
 
 fn printHelp() void {
     const help =
-        \\Usage: bobrvm up [--fresh] [--detach]
+        \\Usage: bobrvm up [--fresh] [--detach] [--json]
         \\
         \\Boot the project described by the nearest bobrvm.toml (searched
         \\from the current directory upward). Quit with Ctrl-B z to save
@@ -204,6 +332,7 @@ fn printHelp() void {
         \\  --fresh        Discard the saved warm state and boot cold
         \\  -d, --detach   Run in the background; manage with bobrvm
         \\                 status / suspend / halt
+        \\  --json         Emit machine-readable JSON to stdout
         \\
         \\bobrvm.toml keys:
         \\  name = "webapp"            memory = 2048         cpus = 1
@@ -227,4 +356,72 @@ fn printHelp() void {
         \\
     ;
     _ = std.c.write(std.posix.STDOUT_FILENO, help.ptr, help.len);
+}
+
+test "up: parseArgs supports --fresh, --detach, --json" {
+    const SliceIter = struct {
+        items: []const []const u8,
+        idx: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.idx >= self.items.len) return null;
+            defer self.idx += 1;
+            return self.items[self.idx];
+        }
+    };
+
+    var it = SliceIter{ .items = &.{ "--fresh", "-d", "--json" } };
+    const opts = (try parseArgs(&it)).?;
+    try std.testing.expect(opts.fresh);
+    try std.testing.expect(opts.detach);
+    try std.testing.expect(opts.json);
+}
+
+test "up: formatJson produces valid JSON" {
+    const alloc = std.testing.allocator;
+    const json = try formatJson(alloc, .{
+        .status = "started",
+        .name = "webapp",
+        .detached = true,
+        .pid = 4242,
+        .state_dir = "/tmp/state",
+        .console_log = "/tmp/state/console.log",
+        .warm_state = true,
+    });
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice(JsonOutput, alloc, json, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("started", parsed.value.status);
+    try std.testing.expectEqual(@as(?std.c.pid_t, 4242), parsed.value.pid);
+    try std.testing.expect(parsed.value.warm_state);
+}
+
+test "up: foreground --json routes native console to stderr and rejects foreground vz" {
+    try std.testing.expectError(error.InvalidArgument, validateStartOptions(.vz, false, true));
+    try validateStartOptions(.vz, true, true);
+    try validateStartOptions(.vz, false, false);
+    try validateStartOptions(.native, false, true);
+
+    try std.testing.expect(buildNativeRunOptions(true).console_to_stderr);
+    try std.testing.expect(!buildNativeRunOptions(false).console_to_stderr);
+
+    const Mock = struct {
+        var calls: usize = 0;
+        var seen_stderr: [2]bool = .{ false, false };
+
+        fn runOnce(_: Allocator, _: *const @import("Config.zig"), opts: runner.RunOptions) !void {
+            if (calls < seen_stderr.len) seen_stderr[calls] = opts.console_to_stderr;
+            calls += 1;
+        }
+
+        fn requestedReset() bool {
+            return calls == 1;
+        }
+    };
+    Mock.calls = 0;
+    Mock.seen_stderr = .{ false, false };
+    const cfg = @import("Config.zig"){};
+    try runNativeLoop(std.testing.allocator, &cfg, true, Mock.runOnce, Mock.requestedReset);
+    try std.testing.expectEqual(@as(usize, 2), Mock.calls);
+    try std.testing.expect(Mock.seen_stderr[0]);
+    try std.testing.expect(Mock.seen_stderr[1]);
 }
