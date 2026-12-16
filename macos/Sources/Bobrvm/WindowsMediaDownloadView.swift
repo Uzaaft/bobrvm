@@ -8,17 +8,27 @@ struct WindowsMediaDownloadView: View {
     let onDownloaded: (URL) -> Void
 
     @State private var downloadProgress: Double?
+    @State private var downloadedByteCount: Int64 = 0
+    @State private var expectedByteCount: Int64 = 0
+    @State private var isLoadingPage = true
     @State private var errorMessage: String?
     @State private var currentHost: String?
 
     var body: some View {
         NavigationStack {
             WindowsMediaWebView(
+                onLoadingChanged: { isLoadingPage = $0 },
                 onDownloadStarted: {
                     errorMessage = nil
                     downloadProgress = 0
+                    downloadedByteCount = 0
+                    expectedByteCount = 0
                 },
-                onDownloadProgress: { downloadProgress = $0 },
+                onDownloadProgress: { fraction, completed, expected in
+                    downloadProgress = fraction
+                    downloadedByteCount = completed
+                    expectedByteCount = expected
+                },
                 onHostChanged: { currentHost = $0 },
                 onDownloaded: { url in
                     onDownloaded(url)
@@ -26,11 +36,13 @@ struct WindowsMediaDownloadView: View {
                 },
                 onFailed: { error in
                     downloadProgress = nil
+                    downloadedByteCount = 0
+                    expectedByteCount = 0
                     errorMessage = error.localizedDescription
                 }
             )
-            .navigationTitle("Download Windows 11")
-            .navigationSubtitle(currentHost ?? "Loading…")
+            .navigationTitle("Download Windows 11 (ARM64)")
+            .navigationSubtitle(currentHost ?? "Loading Microsoft download page…")
             .safeAreaInset(edge: .bottom) {
                 downloadStatus
             }
@@ -45,10 +57,12 @@ struct WindowsMediaDownloadView: View {
             }
         }
         .frame(
-            minWidth: 780,
-            idealWidth: 960,
-            minHeight: 580,
-            idealHeight: 720
+            minWidth: 680,
+            idealWidth: 760,
+            maxWidth: 960,
+            minHeight: 520,
+            idealHeight: 620,
+            maxHeight: 760
         )
         .presentationSizing(.fitted)
         .alert(
@@ -69,29 +83,68 @@ struct WindowsMediaDownloadView: View {
         GlassEffectContainer(spacing: 12) {
             HStack(spacing: 12) {
                 if let downloadProgress {
-                    ProgressView(value: downloadProgress)
-                        .frame(width: 180)
-                    Text("Downloading… \(Int(downloadProgress * 100))%")
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .foregroundStyle(.tint)
+                            Text(downloadStatusText(progress: downloadProgress))
+                                .font(.callout.weight(.medium))
+                                .monospacedDigit()
+                        }
+                        if downloadProgress > 0 {
+                            ProgressView(value: downloadProgress)
+                                .progressViewStyle(.linear)
+                                .frame(width: 240)
+                        } else {
+                            ProgressView()
+                                .progressViewStyle(.linear)
+                                .frame(width: 240)
+                        }
+                    }
                 } else {
-                    Label(
-                        "Choose an edition, language, and the Arm64 download.",
-                        systemImage: "checkmark.shield"
-                    )
-                    .foregroundStyle(.secondary)
+                    HStack(spacing: 8) {
+                        if isLoadingPage {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "checkmark.shield")
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("Choose an edition, language, and the Arm64 ISO download.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
                 Spacer(minLength: 16)
                 Label(currentHost ?? "Loading…", systemImage: "globe")
                     .font(.caption)
-                    .foregroundStyle(.tertiary)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .glassEffect(.regular, in: .rect(cornerRadius: 20))
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .glassEffect(.regular, in: .rect(cornerRadius: 12))
         }
-        .padding(12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
         .accessibilityElement(children: .combine)
+    }
+
+    private func downloadStatusText(progress: Double) -> String {
+        let percent = Int((progress * 100).rounded())
+        if expectedByteCount > 0 {
+            let received = ByteCountFormatter.string(
+                fromByteCount: downloadedByteCount,
+                countStyle: .binary
+            )
+            let total = ByteCountFormatter.string(
+                fromByteCount: expectedByteCount,
+                countStyle: .binary
+            )
+            return "Downloading… \(received) of \(total) (\(percent)%)"
+        }
+        return progress > 0 ? "Downloading… \(percent)%" : "Starting download…"
     }
 
     private var isDownloading: Bool {
@@ -99,15 +152,17 @@ struct WindowsMediaDownloadView: View {
     }
 }
 
-private struct WindowsMediaWebView: NSViewRepresentable {
+struct WindowsMediaWebView: NSViewRepresentable {
+    let onLoadingChanged: (Bool) -> Void
     let onDownloadStarted: () -> Void
-    let onDownloadProgress: (Double) -> Void
+    let onDownloadProgress: (Double, Int64, Int64) -> Void
     let onHostChanged: (String?) -> Void
     let onDownloaded: (URL) -> Void
     let onFailed: (Error) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
+            onLoadingChanged: onLoadingChanged,
             onDownloadStarted: onDownloadStarted,
             onDownloadProgress: onDownloadProgress,
             onHostChanged: onHostChanged,
@@ -135,33 +190,88 @@ private struct WindowsMediaWebView: NSViewRepresentable {
 
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate {
         private struct DownloadState {
+            let download: WKDownload
             let destination: URL
             let observation: NSKeyValueObservation
         }
 
+        private let onLoadingChanged: (Bool) -> Void
         private let onDownloadStarted: () -> Void
-        private let onDownloadProgress: (Double) -> Void
+        private let onDownloadProgress: (Double, Int64, Int64) -> Void
         private let onHostChanged: (String?) -> Void
         private let onDownloaded: (URL) -> Void
         private let onFailed: (Error) -> Void
+        private let downloadDirectory: URL
         private var downloads: [ObjectIdentifier: DownloadState] = [:]
+        private var completedDestinations: Set<URL> = []
+        private var rejectedDownloads: Set<ObjectIdentifier> = []
 
         init(
+            onLoadingChanged: @escaping (Bool) -> Void,
             onDownloadStarted: @escaping () -> Void,
-            onDownloadProgress: @escaping (Double) -> Void,
+            onDownloadProgress: @escaping (Double, Int64, Int64) -> Void,
             onHostChanged: @escaping (String?) -> Void,
             onDownloaded: @escaping (URL) -> Void,
-            onFailed: @escaping (Error) -> Void
+            onFailed: @escaping (Error) -> Void,
+            downloadDirectory: URL = DiskManager.appSupportDir
+                .appendingPathComponent("InstallationMedia", isDirectory: true)
         ) {
+            self.onLoadingChanged = onLoadingChanged
             self.onDownloadStarted = onDownloadStarted
             self.onDownloadProgress = onDownloadProgress
             self.onHostChanged = onHostChanged
             self.onDownloaded = onDownloaded
             self.onFailed = onFailed
+            self.downloadDirectory = downloadDirectory
+        }
+
+        deinit {
+            let completed = completedDestinations
+            for state in downloads.values {
+                state.observation.invalidate()
+                let destination = state.destination.standardizedFileURL
+                let canRemove = !completed.contains(destination)
+                state.download.cancel { _ in
+                    if canRemove {
+                        try? FileManager.default.removeItem(at: destination)
+                    }
+                }
+                if canRemove {
+                    try? FileManager.default.removeItem(at: destination)
+                }
+            }
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didStartProvisionalNavigation navigation: WKNavigation!
+        ) {
+            onLoadingChanged(true)
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation?) {
             onHostChanged(webView.url?.host())
+        }
+
+        func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            onLoadingChanged(false)
+            onHostChanged(webView.url?.host())
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFail navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            onLoadingChanged(false)
+        }
+
+        func webView(
+            _ webView: WKWebView,
+            didFailProvisionalNavigation navigation: WKNavigation!,
+            withError error: Error
+        ) {
+            onLoadingChanged(false)
         }
 
         func webView(
@@ -215,12 +325,41 @@ private struct WindowsMediaWebView: NSViewRepresentable {
 
         func download(
             _ download: WKDownload,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            decisionHandler: @escaping (WKDownload.RedirectPolicy) -> Void
+        ) {
+            let id = ObjectIdentifier(download)
+            if downloads[id] == nil && !downloads.isEmpty {
+                rejectedDownloads.insert(id)
+                decisionHandler(.cancel)
+                return
+            }
+            guard request.url?.scheme?.lowercased() == "https",
+                Self.isMicrosoftHost(request.url?.host)
+            else {
+                rejectedDownloads.insert(id)
+                decisionHandler(.cancel)
+                onFailed(WindowsMediaDownloadError.untrustedDownload)
+                return
+            }
+            decisionHandler(.allow)
+        }
+
+        func download(
+            _ download: WKDownload,
             decideDestinationUsing response: URLResponse,
             suggestedFilename: String,
             completionHandler: @escaping (URL?) -> Void
         ) {
+            let id = ObjectIdentifier(download)
+            guard downloads.isEmpty else {
+                rejectedDownloads.insert(id)
+                completionHandler(nil)
+                return
+            }
             do {
-                let destination = try Self.downloadDestination(
+                let destination = try downloadDestination(
                     response: response,
                     suggestedFilename: suggestedFilename
                 )
@@ -228,17 +367,23 @@ private struct WindowsMediaWebView: NSViewRepresentable {
                     \.fractionCompleted,
                     options: [.initial, .new]
                 ) { [weak self] progress, _ in
+                    let fraction = progress.fractionCompleted
+                    let completed = progress.completedUnitCount
+                    let total = progress.totalUnitCount
                     DispatchQueue.main.async {
-                        self?.onDownloadProgress(progress.fractionCompleted)
+                        guard let self, self.downloads[id] != nil else { return }
+                        self.onDownloadProgress(fraction, completed, total)
                     }
                 }
-                downloads[ObjectIdentifier(download)] = DownloadState(
+                downloads[id] = DownloadState(
+                    download: download,
                     destination: destination,
                     observation: observation
                 )
                 onDownloadStarted()
                 completionHandler(destination)
             } catch {
+                rejectedDownloads.insert(id)
                 onFailed(error)
                 completionHandler(nil)
             }
@@ -246,8 +391,12 @@ private struct WindowsMediaWebView: NSViewRepresentable {
 
         func downloadDidFinish(_ download: WKDownload) {
             let id = ObjectIdentifier(download)
+            rejectedDownloads.remove(id)
             guard let state = downloads.removeValue(forKey: id) else { return }
-            onDownloadProgress(1)
+            state.observation.invalidate()
+            completedDestinations.insert(state.destination.standardizedFileURL)
+            let total = download.progress.totalUnitCount
+            onDownloadProgress(1, total, total)
             onDownloaded(state.destination)
         }
 
@@ -256,15 +405,42 @@ private struct WindowsMediaWebView: NSViewRepresentable {
             didFailWithError error: Error,
             resumeData: Data?
         ) {
-            downloads.removeValue(forKey: ObjectIdentifier(download))
-            onFailed(error)
+            let id = ObjectIdentifier(download)
+            let wasTracked: Bool
+            if let state = downloads.removeValue(forKey: id) {
+                wasTracked = true
+                state.observation.invalidate()
+                let destination = state.destination.standardizedFileURL
+                let stillOwned = downloads.values.contains {
+                    $0.destination.standardizedFileURL == destination
+                }
+                if !completedDestinations.contains(destination) && !stillOwned {
+                    try? FileManager.default.removeItem(at: destination)
+                }
+            } else {
+                wasTracked = false
+            }
+            if rejectedDownloads.remove(id) == nil && (wasTracked || downloads.isEmpty) {
+                onFailed(error)
+            }
         }
 
-        private static func downloadDestination(
+        private func isDestinationReserved(_ candidate: URL) -> Bool {
+            let normalized = candidate.standardizedFileURL
+            return FileManager.default.fileExists(atPath: normalized.path)
+                || downloads.values.contains {
+                    $0.destination.standardizedFileURL == normalized
+                }
+                || completedDestinations.contains(normalized)
+        }
+
+        private func downloadDestination(
             response: URLResponse,
             suggestedFilename: String
         ) throws -> URL {
-            guard let host = response.url?.host?.lowercased(), isMicrosoftHost(host) else {
+            guard response.url?.scheme?.lowercased() == "https",
+                Self.isMicrosoftHost(response.url?.host)
+            else {
                 throw WindowsMediaDownloadError.untrustedDownload
             }
 
@@ -273,30 +449,40 @@ private struct WindowsMediaWebView: NSViewRepresentable {
                 throw WindowsMediaDownloadError.unsupportedFile
             }
 
-            let directory = DiskManager.appSupportDir
-                .appendingPathComponent("InstallationMedia", isDirectory: true)
+            let directory = downloadDirectory
             try FileManager.default.createDirectory(
                 at: directory,
                 withIntermediateDirectories: true
             )
 
-            let preferred = directory.appendingPathComponent(filename)
-            guard FileManager.default.fileExists(atPath: preferred.path) else {
+            let preferred = directory.appendingPathComponent(filename).standardizedFileURL
+            if !isDestinationReserved(preferred) {
                 return preferred
             }
 
             let base = preferred.deletingPathExtension().lastPathComponent
-            let suffix = UUID().uuidString.prefix(8)
-            return directory.appendingPathComponent("\(base)-\(suffix).iso")
+            var suffix = 2
+            while true {
+                let candidate = directory
+                    .appendingPathComponent("\(base)-\(suffix).iso")
+                    .standardizedFileURL
+                if !isDestinationReserved(candidate) {
+                    return candidate
+                }
+                suffix += 1
+            }
         }
 
-        private static func isMicrosoftHost(_ host: String) -> Bool {
-            host == "microsoft.com" || host.hasSuffix(".microsoft.com")
+        static func isMicrosoftHost(_ host: String?) -> Bool {
+            guard let normalized = host?.lowercased(), !normalized.isEmpty else {
+                return false
+            }
+            return normalized == "microsoft.com" || normalized.hasSuffix(".microsoft.com")
         }
     }
 }
 
-private enum WindowsMediaDownloadError: LocalizedError {
+enum WindowsMediaDownloadError: LocalizedError {
     case untrustedDownload
     case unsupportedFile
 
