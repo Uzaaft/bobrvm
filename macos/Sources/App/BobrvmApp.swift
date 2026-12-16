@@ -23,7 +23,6 @@ struct BobrvmApp: SwiftUI.App {
             if let vmID {
                 VMWindowView(vmID: vmID)
                     .environmentObject(appDelegate.vmManager)
-                    .focusedSceneValue(\.isVMWindow, true)
             }
         }
         .windowToolbarStyle(.unifiedCompact)
@@ -33,7 +32,6 @@ struct BobrvmApp: SwiftUI.App {
             if let vmID {
                 VMConsoleWindowView(vmID: vmID)
                     .environmentObject(appDelegate.vmManager)
-                    .focusedSceneValue(\.isVMWindow, true)
             }
         }
         .windowToolbarStyle(.unified)
@@ -45,26 +43,12 @@ struct BobrvmApp: SwiftUI.App {
     }
 }
 
-private struct VMWindowFocusedValueKey: FocusedValueKey {
-    typealias Value = Bool
-}
-
-private extension FocusedValues {
-    var isVMWindow: Bool? {
-        get { self[VMWindowFocusedValueKey.self] }
-        set { self[VMWindowFocusedValueKey.self] = newValue }
-    }
-}
-
 private struct BobrvmCommands: Commands {
     @ObservedObject var vmManager: VMManager
-    @FocusedValue(\.isVMWindow) private var isVMWindow
 
     var body: some Commands {
         NewVirtualMachineCommands(vmManager: vmManager)
-        if isVMWindow == true {
-            MachineCommands(vmManager: vmManager)
-        }
+        MachineCommands(vmManager: vmManager)
     }
 }
 
@@ -107,7 +91,11 @@ private struct MachineCommands: Commands {
                 Label("Show Console", systemImage: "terminal")
             }
             .keyboardShortcut("c", modifiers: [.command, .shift])
-            .disabled(focusedVM == nil || focusedVM?.guestSystem == .macOS)
+            .disabled(
+                focusedVM == nil
+                    || focusedVM?.guestSystem == .macOS
+                    || focusedVM?.backend != .hypervisor
+            )
 
             Divider()
             configurationCommands
@@ -133,7 +121,7 @@ private struct MachineCommands: Commands {
             guard let vm = focusedVM else { return }
             attachISO(to: vm)
         } label: {
-            Label("Attach ISO…", systemImage: "opticaldisc.badge.plus")
+            Label("Attach ISO…", systemImage: "opticaldisc")
         }
         .disabled(!canChangeISO)
 
@@ -153,6 +141,22 @@ private struct MachineCommands: Commands {
 
     @ViewBuilder
     private var integrationCommands: some View {
+        Button {
+            guard let vm = focusedVM else { return }
+            takeSnapshot(of: vm, quiesced: false)
+        } label: {
+            Label("Take Snapshot", systemImage: "camera")
+        }
+        .disabled(!snapshotAvailable)
+
+        Button {
+            guard let vm = focusedVM else { return }
+            takeSnapshot(of: vm, quiesced: true)
+        } label: {
+            Label("Take Quiesced Snapshot", systemImage: "camera.badge.ellipsis")
+        }
+        .disabled(!snapshotAvailable || focusedVM?.isGuestManagementReady != true)
+
         Menu {
             if let vm = focusedVM {
                 guestToolsCommands(for: vm)
@@ -171,9 +175,14 @@ private struct MachineCommands: Commands {
         .disabled(focusedVM?.runtimeVM == nil)
     }
 
+    private var snapshotAvailable: Bool {
+        guard let vm = focusedVM else { return false }
+        return vm.state == .running && vm.supportsSnapshots
+    }
+
     private var guestToolsAvailable: Bool {
         guard let vm = focusedVM else { return false }
-        return vm.state == .running && vm.guestSystem != .macOS
+        return vm.state == .running && vm.backend == .hypervisor && vm.guestSystem != .macOS
     }
 
     @ViewBuilder
@@ -197,10 +206,6 @@ private struct MachineCommands: Commands {
             vm.trimGuestFilesystems()
         }
         .disabled(!vm.isGuestManagementReady)
-        Button("Create Quiesced Snapshot…", systemImage: "camera") {
-            createQuiescedSnapshot(of: vm)
-        }
-        .disabled(!vm.isGuestManagementReady)
         Divider()
         Button("Send File to Guest…", systemImage: "paperplane") {
             sendFile(to: vm)
@@ -217,7 +222,7 @@ private struct MachineCommands: Commands {
             Label("Start", systemImage: "play.fill")
         }
         .keyboardShortcut("r", modifiers: .command)
-        .disabled(focusedVM?.state != .stopped)
+        .disabled(focusedVM?.state != .stopped || focusedVM?.isDiskMissing == true)
 
         Button {
             guard let vm = focusedVM else { return }
@@ -283,17 +288,18 @@ private struct MachineCommands: Commands {
         }
     }
 
-    private func createQuiescedSnapshot(of vm: VMInstance) {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.canCreateDirectories = true
-        guard panel.runModal() == .OK, let directory = panel.url else { return }
+    private func takeSnapshot(of vm: VMInstance, quiesced: Bool) {
+        let stamp = Date().formatted(date: .abbreviated, time: .shortened)
+        let label = quiesced ? "Quiesced \(stamp)" : "Snapshot \(stamp)"
         Task {
             do {
-                try await vm.snapshotQuiesced(to: directory)
+                _ = try await vmManager.createNamedSnapshot(
+                    for: vm,
+                    name: label,
+                    quiesced: quiesced
+                )
             } catch {
-                presentNativeError(error, title: "Could Not Create Snapshot")
+                presentNativeError(error, title: "Could Not Take Snapshot")
             }
         }
     }
