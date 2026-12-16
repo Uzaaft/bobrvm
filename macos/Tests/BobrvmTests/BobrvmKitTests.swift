@@ -108,7 +108,7 @@ final class BobrvmKitTests: XCTestCase {
         XCTAssertEqual(entry.memoryMB, 1024)
         XCTAssertEqual(entry.cpuCount, 4)
         XCTAssertFalse(entry.diskExists)
-        XCTAssertEqual(entry.startCommand, "bobrvm start 'dev'\\''s vm'")
+        XCTAssertEqual(entry.startCommand, "bobrvm start 'cli:dev'\\''s vm'")
         XCTAssertEqual(try Data(contentsOf: file), data)
         XCTAssertEqual(try CLIInventoryEntry.read(directory: directory).first?.id, entry.id)
     }

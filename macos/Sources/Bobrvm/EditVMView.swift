@@ -8,6 +8,7 @@ private enum EditVMTab: String, CaseIterable, Identifiable {
     case storage
     case networkSharing
     case snapshots
+    case aiAgents
     case bootAdvanced
 
     var id: Self { self }
@@ -19,6 +20,7 @@ private enum EditVMTab: String, CaseIterable, Identifiable {
         case .storage: return "Storage"
         case .networkSharing: return "Network & Sharing"
         case .snapshots: return "Snapshots"
+        case .aiAgents: return "AI Agents"
         case .bootAdvanced: return "Boot & Advanced"
         }
     }
@@ -30,6 +32,7 @@ private enum EditVMTab: String, CaseIterable, Identifiable {
         case .storage: return "internaldrive.fill"
         case .networkSharing: return "network"
         case .snapshots: return "clock.arrow.circlepath"
+        case .aiAgents: return "sparkles"
         case .bootAdvanced: return "terminal.fill"
         }
     }
@@ -41,6 +44,7 @@ private enum EditVMTab: String, CaseIterable, Identifiable {
         case .storage: return .blue
         case .networkSharing: return .teal
         case .snapshots: return .orange
+        case .aiAgents: return .pink
         case .bootAdvanced: return .purple
         }
     }
@@ -157,6 +161,7 @@ struct EditVMView: View {
     @State private var newSnapshotName = ""
     @State private var snapshotQuiesced = false
     @State private var isSnapshotWorking = false
+    @State private var showAgentControlMask: Bool
 
     @State private var showingError = false
     @State private var errorMessage = ""
@@ -205,6 +210,9 @@ struct EditVMView: View {
             initialValue: Double(
                 vmInstance.config.diskPath.flatMap(DiskManager.sizeGB(path:)) ?? 8
             ))
+        _showAgentControlMask = State(
+            initialValue: AgentMaskPreferences.showsControlMask(for: vmInstance.id)
+        )
     }
 
     var body: some View {
@@ -233,6 +241,21 @@ struct EditVMView: View {
         }
         .onChange(of: vmInstance.retinaEnabled) { _, _ in
             displayDraft.syncUntouched(from: vmInstance)
+        }
+        .onReceive(
+            NotificationCenter.default.publisher(
+                for: AgentMaskPreferences.didChangeNotification
+            )
+        ) { notification in
+            if let changedID = notification.userInfo?[
+                AgentMaskPreferences.vmIDUserInfoKey
+            ] as? UUID,
+                changedID == vmInstance.id
+            {
+                showAgentControlMask = AgentMaskPreferences.showsControlMask(
+                    for: vmInstance.id
+                )
+            }
         }
         .alert("Error", isPresented: $showingError) {
             Button("OK") {}
@@ -293,7 +316,7 @@ struct EditVMView: View {
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                if isRunning && selectedTab != .snapshots {
+                if isRunning && selectedTab != .snapshots && selectedTab != .aiAgents {
                     LockedBadge(label: selectedTab == .hardwareDisplay ? "Partially Live" : "Running")
                 }
             }
@@ -301,7 +324,7 @@ struct EditVMView: View {
             .padding(.top, 16)
             .padding(.bottom, 12)
 
-            if isRunning && selectedTab != .snapshots {
+            if isRunning && selectedTab != .snapshots && selectedTab != .aiAgents {
                 RunningVMBanner(state: vmInstance.state)
                     .padding(.horizontal, 16)
                     .padding(.bottom, 8)
@@ -319,6 +342,8 @@ struct EditVMView: View {
                     networkSharingTab
                 case .snapshots:
                     snapshotsTab
+                case .aiAgents:
+                    aiAgentsTab
                 case .bootAdvanced:
                     bootAdvancedTab
                 }
@@ -794,6 +819,46 @@ struct EditVMView: View {
         .formStyle(.grouped)
         .contentMargins(.horizontal, 16, for: .scrollContent)
         .contentMargins(.vertical, 8, for: .scrollContent)
+    }
+
+    private var aiAgentsTab: some View {
+        let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? vmInstance.name : name
+        return Form {
+            MCPAgentsSectionView(
+                scope: .vm(id: vmInstance.id, name: displayName),
+                sectionTitle: "Scoped Single-VM MCP",
+                footerText:
+                    "Restricts the AI agent exclusively to \(displayName) "
+                    + "(--vm \(vmInstance.id.uuidString)), blocking access to other VMs.",
+                showScopedCommandCopy: true
+            )
+
+            Section {
+                Toggle(
+                    "Show Agent Control Mask when controlled remotely",
+                    isOn: $showAgentControlMask
+                )
+                .onChange(of: showAgentControlMask) { _, enabled in
+                    if AgentMaskPreferences.showsControlMask(for: vmInstance.id) != enabled {
+                        AgentMaskPreferences.setShowsControlMask(enabled, for: vmInstance.id)
+                    }
+                }
+            } header: {
+                Text("Agent Control & Safety")
+            } footer: {
+                Text(
+                    "Blocks accidental clicks and keyboard input into the VM display while an "
+                        + "AI agent is acting. Click Take Control at any time to dismiss the lock."
+                )
+            }
+        }
+        .formStyle(.grouped)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
+        .contentMargins(.vertical, 8, for: .scrollContent)
+        .onAppear {
+            showAgentControlMask = AgentMaskPreferences.showsControlMask(for: vmInstance.id)
+        }
     }
 
     private var bootAdvancedTab: some View {
