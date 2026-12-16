@@ -77,6 +77,9 @@ pub const Uart = struct {
     rx_head: usize = 0,
     rx_len: usize = 0,
     rx_has_data: std.atomic.Value(bool) = .init(false),
+    rx_consumed: std.atomic.Value(bool) = .init(false),
+    rx_irq_enabled: std.atomic.Value(bool) = .init(false),
+    rx_drain_count: std.atomic.Value(u64) = .init(0),
     rx_mutex: std.Io.Mutex = .init,
 
     // TX coalesce buffer (vCPU-thread-owned). Batches byte-at-a-time UARTDR
@@ -128,6 +131,23 @@ pub const Uart = struct {
         self.updateIrq();
     }
 
+    /// Free bytes remaining in the RX FIFO before queueInput drops data.
+    pub fn rxAvailable(self: *Uart) usize {
+        self.rx_mutex.lockUncancelable(global.io());
+        defer self.rx_mutex.unlock(global.io());
+        return RX_FIFO_SIZE -| self.rx_len;
+    }
+
+    /// True once the guest has enabled UART RX interrupts or read from UARTDR.
+    pub fn rxActive(self: *const Uart) bool {
+        return self.rx_irq_enabled.load(.acquire) or self.rx_consumed.load(.acquire);
+    }
+
+    /// Monotonic count of bytes drained from the RX FIFO by guest UARTDR reads.
+    pub fn rxDrainCount(self: *const Uart) u64 {
+        return self.rx_drain_count.load(.acquire);
+    }
+
     fn rxPop(self: *Uart) ?u8 {
         if (!self.rx_has_data.load(.acquire)) return null;
         self.rx_mutex.lockUncancelable(global.io());
@@ -139,6 +159,8 @@ pub const Uart = struct {
         const byte = self.rx_fifo[self.rx_head];
         self.rx_head = (self.rx_head + 1) % RX_FIFO_SIZE;
         self.rx_len -= 1;
+        self.rx_consumed.store(true, .release);
+        _ = self.rx_drain_count.fetchAdd(1, .release);
         if (self.rx_len == 0) self.rx_has_data.store(false, .release);
         return byte;
     }
@@ -218,6 +240,7 @@ pub const Uart = struct {
             Reg.UARTFBRD => self.fbrd = value,
             Reg.UARTIMSC => {
                 self.imsc = value;
+                self.rx_irq_enabled.store((value & (INT.RX | INT.RT)) != 0, .release);
                 self.updateIrq();
             },
             Reg.UARTIFLS => self.ifls = value,

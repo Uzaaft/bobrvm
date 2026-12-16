@@ -496,6 +496,9 @@ pub const Machine = struct {
 
     /// Virtio console device.
     console: ?*virtio.Console = null,
+    /// Persisted RX pacer shared across console-exec sessions on this machine.
+    console_rx_pacer_lock: std.Io.Mutex = .init,
+    console_rx_pacer: ConsoleRxPacer = .{},
 
     /// Typed bus registration for every active virtio-mmio slot.
     mmio_devices: [VIRTIO_SLOT_COUNT]?VirtioMmioDevice =
@@ -883,9 +886,10 @@ pub const Machine = struct {
     }
 
     /// Keep CPU pixels for a 3D scanout even when IOSurface direct-present is
-    /// available. Must be configured before start.
+    /// available. Forwards immediately if the GPU is already initialized.
     pub fn setFrameReadbackRequired(self: *Machine, required: bool) void {
         self.frame_readback_required = required;
+        if (self.gpu) |gpu| gpu.setCpuScanoutRequired(required);
     }
 
     /// Inject host input into the guest consoles. Thread-safe: buffers
@@ -896,6 +900,200 @@ pub const Machine = struct {
         self.machine_lock.unlock(global.io());
         if (self.console) |console| console.queueInput(data) catch {};
         self.signalHostPoll(HostPoll.console);
+    }
+
+    pub const ConsoleRxSnapshot = struct {
+        uart_drains: u64 = 0,
+        console_drains: u64 = 0,
+    };
+
+    /// Stateful RX pacer tracking per-device drain progression and sustained
+    /// full-buffer duration across calls so an inactive secondary console that
+    /// drains an initial pre-posted batch and then stalls at `avail == 0`
+    /// cannot deadlock writes to the active console, while a fast secondary
+    /// console can never bypass or overflow an active PL011 UART.
+    pub const ConsoleRxPacer = struct {
+        /// Monotonic elapsed duration with `avail == 0` and zero drain progress
+        /// on a device before treating it as stalled and bypassing it in favor
+        /// of the other active device.
+        pub const STALL_DURATION_NS: u64 = 150 * std.time.ns_per_ms;
+
+        base: ConsoleRxSnapshot = .{},
+        initialized: bool = false,
+        last_uart_drains: u64 = 0,
+        last_console_drains: u64 = 0,
+        uart_drains_at_last_console_drain: u64 = 0,
+        console_drains_at_last_uart_drain: u64 = 0,
+        uart_full_since_ns: ?u64 = null,
+        console_full_since_ns: ?u64 = null,
+
+        pub fn init(base: ConsoleRxSnapshot) ConsoleRxPacer {
+            return .{
+                .base = base,
+                .initialized = true,
+                .last_uart_drains = base.uart_drains,
+                .last_console_drains = base.console_drains,
+                .uart_drains_at_last_console_drain = base.uart_drains,
+                .console_drains_at_last_uart_drain = base.console_drains,
+            };
+        }
+
+        pub fn pace(
+            self: *ConsoleRxPacer,
+            uart_drains: u64,
+            console_drains: u64,
+            has_console: bool,
+            uart_avail: usize,
+            console_avail: usize,
+            is_initial_write: bool,
+            now_ns: u64,
+        ) usize {
+            if (!self.initialized) {
+                self.* = ConsoleRxPacer.init(.{
+                    .uart_drains = uart_drains,
+                    .console_drains = console_drains,
+                });
+            }
+
+            const uart_advanced = uart_drains > self.last_uart_drains;
+            if (uart_advanced) {
+                self.last_uart_drains = uart_drains;
+                self.console_drains_at_last_uart_drain = console_drains;
+            }
+            const console_advanced = has_console and console_drains > self.last_console_drains;
+            if (console_advanced) {
+                self.last_console_drains = console_drains;
+                self.uart_drains_at_last_console_drain = uart_drains;
+            }
+
+            if (!has_console) {
+                self.uart_full_since_ns = null;
+                self.console_full_since_ns = null;
+                return uart_avail;
+            }
+
+            if (uart_avail > 0 or uart_advanced) {
+                self.uart_full_since_ns = null;
+            } else if (console_avail > 0) {
+                self.uart_full_since_ns = self.uart_full_since_ns orelse now_ns;
+            }
+
+            if (console_avail > 0 or console_advanced) {
+                self.console_full_since_ns = null;
+            } else if (uart_avail > 0) {
+                self.console_full_since_ns = self.console_full_since_ns orelse now_ns;
+            }
+
+            const uart_stalled = if (self.uart_full_since_ns) |since_ns|
+                (now_ns -| since_ns) >= STALL_DURATION_NS
+            else
+                false;
+            const console_stalled = if (self.console_full_since_ns) |since_ns|
+                (now_ns -| since_ns) >= STALL_DURATION_NS
+            else
+                false;
+
+            const uart_outpaced_console =
+                uart_drains > self.base.uart_drains and
+                uart_drains > self.uart_drains_at_last_console_drain;
+            const console_outpaced_uart =
+                console_drains > self.base.console_drains and
+                console_drains > self.console_drains_at_last_uart_drain;
+
+            return paceConsoleRxAvailable(
+                uart_outpaced_console,
+                console_outpaced_uart,
+                uart_stalled,
+                console_stalled,
+                has_console,
+                uart_avail,
+                console_avail,
+                is_initial_write,
+            );
+        }
+    };
+
+    /// Snapshot cumulative RX drain counters for UART and virtio-console so a
+    /// session can detect which device is actively draining during writes.
+    pub fn consoleRxSnapshot(self: *const Machine) ConsoleRxSnapshot {
+        return .{
+            .uart_drains = self.uart.rxDrainCount(),
+            .console_drains = if (self.console) |c| c.rxDrainCount() else 0,
+        };
+    }
+
+    /// Compute effective free RX bytes given per-device drain activity and
+    /// sustained stall state. When both devices have free space, always paces
+    /// to `@min(uart_avail, console_avail)` so a secondary console cannot
+    /// overflow an active PL011 UART. A full device (`avail == 0`) is bypassed
+    /// only after remaining full without draining across the stall threshold
+    /// while the other device has space and is draining (or on the first chunk).
+    pub fn paceConsoleRxAvailable(
+        uart_draining: bool,
+        console_draining: bool,
+        uart_stalled: bool,
+        console_stalled: bool,
+        has_console: bool,
+        uart_avail: usize,
+        console_avail: usize,
+        is_initial_write: bool,
+    ) usize {
+        if (!has_console) return uart_avail;
+        if (uart_avail > 0 and console_avail > 0) return @min(uart_avail, console_avail);
+        if (uart_avail == 0 and console_avail > 0) {
+            if (uart_stalled and (console_draining or is_initial_write)) return console_avail;
+            return 0;
+        }
+        if (console_avail == 0 and uart_avail > 0) {
+            if (console_stalled and (uart_draining or is_initial_write)) return uart_avail;
+            return 0;
+        }
+        return 0;
+    }
+
+    /// Free bytes available for the next write in a session tracked by `pacer`.
+    pub fn consoleRxAvailableSince(
+        self: *Machine,
+        pacer: *ConsoleRxPacer,
+        is_initial_write: bool,
+    ) usize {
+        const uart_drains = self.uart.rxDrainCount();
+        const uart_avail = self.uart.rxAvailable();
+
+        var has_console = false;
+        var console_drains: u64 = 0;
+        var console_avail: usize = 0;
+        if (self.console) |console| {
+            has_console = true;
+            console_drains = console.rxDrainCount();
+            console_avail = console.inputAvailable();
+        }
+
+        return pacer.pace(
+            uart_drains,
+            console_drains,
+            has_console,
+            uart_avail,
+            console_avail,
+            is_initial_write,
+            monotonicNs(),
+        );
+    }
+
+    /// Free bytes available for the next write using the machine's persisted
+    /// RX pacer so stall tracking carries across both reused and fresh sessions.
+    pub fn consoleRxAvailableForSession(self: *Machine, is_initial_write: bool) usize {
+        const io = global.io();
+        self.console_rx_pacer_lock.lockUncancelable(io);
+        defer self.console_rx_pacer_lock.unlock(io);
+        return self.consoleRxAvailableSince(&self.console_rx_pacer, is_initial_write);
+    }
+
+    /// Free bytes available across active guest console RX buffers so chunked
+    /// writers can pace output without overflowing UART (4 KiB) or virtio-console
+    /// (64 KiB). Uses the machine's persisted RX pacer.
+    pub fn consoleRxAvailable(self: *Machine) usize {
+        return self.consoleRxAvailableForSession(false);
     }
 
     /// Update the guest-visible character-cell dimensions. PL011 has no size
@@ -1214,20 +1412,18 @@ pub const Machine = struct {
         while (true) {
             const poll = qga.execStatusRequest(pid);
             try self.waitForQgaResponse(qga, poll);
-            const result = qga.execResult();
+            var result = try qga.copyExecResult(self.alloc);
             if (result.status.exited) {
-                const stdout_copy = try self.alloc.dupe(u8, result.out);
-                errdefer self.alloc.free(stdout_copy);
-                const stderr_copy = try self.alloc.dupe(u8, result.err);
                 return .{
                     .exit_code = result.status.exit_code orelse -1,
                     .signal = result.status.signal,
-                    .stdout = stdout_copy,
-                    .stderr = stderr_copy,
+                    .stdout = result.out,
+                    .stderr = result.err,
                     .out_truncated = result.status.out_truncated,
                     .err_truncated = result.status.err_truncated,
                 };
             }
+            result.deinit(self.alloc);
             if (waited_ms >= timeout_ms) return error.ExecTimeout;
             std.Io.Clock.Duration.sleep(.{
                 .raw = .{ .nanoseconds = 20 * std.time.ns_per_ms },
@@ -1872,6 +2068,10 @@ pub const Machine = struct {
         var vstate: snapshot.VcpuState = undefined;
         @memcpy(std.mem.asBytes(&vstate), vdata);
         try snapshot.restoreVcpu(vcpu, &vstate);
+
+        self.console_rx_pacer_lock.lockUncancelable(global.io());
+        self.console_rx_pacer = .{};
+        self.console_rx_pacer_lock.unlock(global.io());
     }
 
     /// Register state handed to a restored secondary's thread; the
@@ -5848,7 +6048,6 @@ test "Machine.initUsb attaches disk3 and disk4 optical media and cleans up on fa
         try testing.expect(machine.xhci == null);
     }
 }
-
 test "Machine.initUsb assigns distinct BOT hex serials to simultaneous USB optical drives" {
     const testing = std.testing;
     const usb = @import("../usb/device.zig");
@@ -5925,4 +6124,191 @@ test "Machine.initUsb assigns distinct BOT hex serials to simultaneous USB optic
     var kbd_reply: [256]u8 = undefined;
     const kbd_len = try xhci.devices[0].?.control(get_serial, &kbd_reply);
     try testing.expectEqual(@as(usize, 2 + usb.Keyboard.serial.len * 2), kbd_len);
+}
+
+test "Machine.setFrameReadbackRequired propagates immediately to an initialized GPU" {
+    const testing = std.testing;
+    const hw = try Machine.init(testing.allocator, .{});
+    defer hw.deinit();
+
+    hw.gpu = try virtio.Gpu.initWithMemoryLimit(testing.allocator, false, hw.config.gpu_memory_bytes);
+    try testing.expect(!hw.gpu.?.isCpuScanoutRequired());
+
+    hw.setFrameReadbackRequired(true);
+    try testing.expect(hw.frame_readback_required);
+    try testing.expect(hw.gpu.?.isCpuScanoutRequired());
+
+    hw.setFrameReadbackRequired(false);
+    try testing.expect(!hw.frame_readback_required);
+    try testing.expect(!hw.gpu.?.isCpuScanoutRequired());
+}
+
+test "ConsoleRxPacer: paces to min while both have space and requires sustained stall duration" {
+    const testing = std.testing;
+    const ms = std.time.ns_per_ms;
+    const stall_ns = Machine.ConsoleRxPacer.STALL_DURATION_NS;
+    var pacer = Machine.ConsoleRxPacer.init(.{ .uart_drains = 0, .console_drains = 0 });
+
+    // Mode A check: even when console drains immediately before UART, both have space -> @min.
+    try testing.expectEqual(
+        @as(usize, 3840),
+        pacer.pace(0, 256, true, 3840, 65536, false, 1 * ms),
+    );
+    try testing.expectEqual(@as(?u64, null), pacer.uart_full_since_ns);
+    try testing.expectEqual(@as(?u64, null), pacer.console_full_since_ns);
+
+    // Mode B reproducer: after both drain, 30 rapid polls within 3 ms while uart_avail == 0
+    // must all return 0 (never bypass due to poll count alone).
+    try testing.expectEqual(
+        @as(usize, 4096),
+        pacer.pace(256, 256, true, 4096, 65536, false, 10 * ms),
+    );
+    const full_start_ns: u64 = 100 * ms;
+    for (0..30) |i| {
+        const now_ns = full_start_ns + i * 100 * std.time.ns_per_us;
+        try testing.expectEqual(
+            @as(usize, 0),
+            pacer.pace(256, 512, true, 0, 61696, false, now_ns),
+        );
+    }
+    try testing.expectEqual(@as(?u64, full_start_ns), pacer.uart_full_since_ns);
+
+    // Still blocked 1 ns before STALL_DURATION_NS.
+    try testing.expectEqual(
+        @as(usize, 0),
+        pacer.pace(256, 512, true, 0, 61696, false, full_start_ns + stall_ns - 1),
+    );
+
+    // Any UART drain progress resets uart_full_since_ns.
+    try testing.expectEqual(
+        @as(usize, 0),
+        pacer.pace(257, 512, true, 0, 61696, false, full_start_ns + stall_ns),
+    );
+    try testing.expectEqual(@as(?u64, null), pacer.uart_full_since_ns);
+
+    // Once console outpaces UART again and UART stays full for >= STALL_DURATION_NS
+    // with zero drain progress, pacer bypasses stalled UART.
+    const second_start_ns: u64 = full_start_ns + stall_ns + 50 * ms;
+    try testing.expectEqual(
+        @as(usize, 0),
+        pacer.pace(257, 768, true, 0, 61696, false, second_start_ns),
+    );
+    try testing.expectEqual(@as(?u64, second_start_ns), pacer.uart_full_since_ns);
+    try testing.expectEqual(
+        @as(usize, 0),
+        pacer.pace(257, 768, true, 0, 61696, false, second_start_ns + stall_ns - 1),
+    );
+    try testing.expectEqual(
+        @as(usize, 61696),
+        pacer.pace(257, 768, true, 0, 61696, false, second_start_ns + stall_ns),
+    );
+
+    // Symmetrical console stall: 25 polls within 3 ms do not bypass; drain resets timer;
+    // elapsed >= STALL_DURATION_NS while UART outpaced console bypasses console.
+    var con_pacer = Machine.ConsoleRxPacer.init(.{ .uart_drains = 0, .console_drains = 0 });
+    try testing.expectEqual(
+        @as(usize, 4096),
+        con_pacer.pace(256, 256, true, 4096, 65536, false, 1 * ms),
+    );
+    const con_start_ns: u64 = 50 * ms;
+    for (0..25) |i| {
+        const now_ns = con_start_ns + i * 100 * std.time.ns_per_us;
+        try testing.expectEqual(
+            @as(usize, 0),
+            con_pacer.pace(512, 256, true, 4096, 0, false, now_ns),
+        );
+    }
+    try testing.expectEqual(@as(?u64, con_start_ns), con_pacer.console_full_since_ns);
+    try testing.expectEqual(
+        @as(usize, 0),
+        con_pacer.pace(512, 257, true, 4096, 0, false, con_start_ns + stall_ns),
+    );
+    try testing.expectEqual(@as(?u64, null), con_pacer.console_full_since_ns);
+    const con_retry_ns: u64 = con_start_ns + stall_ns + 50 * ms;
+    try testing.expectEqual(
+        @as(usize, 0),
+        con_pacer.pace(768, 257, true, 4096, 0, false, con_retry_ns),
+    );
+    try testing.expectEqual(
+        @as(usize, 4096),
+        con_pacer.pace(768, 257, true, 4096, 0, false, con_retry_ns + stall_ns),
+    );
+
+    // Both stalled (neither outpaced the other): never bypasses even past STALL_DURATION_NS.
+    var stalled = Machine.ConsoleRxPacer.init(.{ .uart_drains = 10, .console_drains = 10 });
+    try testing.expectEqual(
+        @as(usize, 4096),
+        stalled.pace(266, 266, true, 4096, 65536, false, 1 * ms),
+    );
+    try testing.expectEqual(
+        @as(usize, 0),
+        stalled.pace(266, 266, true, 0, 61696, false, 10 * ms),
+    );
+    try testing.expectEqual(
+        @as(usize, 0),
+        stalled.pace(266, 266, true, 0, 61696, false, 10 * ms + stall_ns * 4),
+    );
+
+    // Default-constructed (machine-persisted) pacer lazy-initializes on first call,
+    // enforces full STALL_DURATION_NS even on initial writes, and preserves stalled
+    // state across both initial and follow-up chunks until the stalled device drains.
+    var persisted: Machine.ConsoleRxPacer = .{};
+    try testing.expectEqual(
+        @as(usize, 0),
+        persisted.pace(1, 0, true, 0, 65536, true, 100 * ms),
+    );
+    try testing.expectEqual(
+        @as(usize, 0),
+        persisted.pace(1, 0, true, 0, 65536, true, 100 * ms + stall_ns - 1),
+    );
+    try testing.expectEqual(
+        @as(usize, 65536),
+        persisted.pace(1, 0, true, 0, 65536, true, 100 * ms + stall_ns),
+    );
+    // Once console drains and outpaces UART, follow-up chunks (both initial and non-initial)
+    // bypass the already-stalled UART immediately without waiting again.
+    try testing.expectEqual(
+        @as(usize, 65536),
+        persisted.pace(1, 256, true, 0, 65536, false, 100 * ms + stall_ns + 1 * ms),
+    );
+    try testing.expectEqual(
+        @as(usize, 65536),
+        persisted.pace(1, 512, true, 0, 65536, true, 100 * ms + stall_ns + 50 * ms),
+    );
+    try testing.expectEqual(
+        @as(usize, 65536),
+        persisted.pace(1, 512, true, 0, 65536, false, 100 * ms + stall_ns + 51 * ms),
+    );
+}
+
+test "Machine.consoleRxAvailableForSession persists stall state across sessions" {
+    const testing = std.testing;
+    const hw = try Machine.init(testing.allocator, .{});
+    defer hw.deinit();
+
+    hw.console = try virtio.Console.init(testing.allocator, &.{});
+
+    // Both devices empty -> paces to min (PL011 4 KiB).
+    try testing.expectEqual(@as(usize, 4096), hw.consoleRxAvailableForSession(true));
+
+    // Fill UART RX FIFO completely while virtio-console drains some bytes.
+    var fill: [4096]u8 = @splat('x');
+    hw.uart.queueInput(&fill);
+    try hw.console.?.queueInput("hello");
+    hw.console.?.input_mutex.lockUncancelable(global.io());
+    hw.console.?.input_buffer.consume(5);
+    hw.console.?.input_mutex.unlock(global.io());
+
+    // Immediately after UART fills, must block (return 0) on both initial and non-initial calls.
+    try testing.expectEqual(@as(usize, 0), hw.consoleRxAvailableForSession(true));
+    try testing.expectEqual(@as(usize, 0), hw.consoleRxAvailableForSession(false));
+    try testing.expect(hw.console_rx_pacer.uart_full_since_ns != null);
+
+    // Backdate the persisted stall timestamp past STALL_DURATION_NS to verify persisted bypass
+    // works immediately for both initial and subsequent writes without waiting again.
+    hw.console_rx_pacer.uart_full_since_ns =
+        hw.console_rx_pacer.uart_full_since_ns.? -| Machine.ConsoleRxPacer.STALL_DURATION_NS;
+    try testing.expect(hw.consoleRxAvailableForSession(true) > 0);
+    try testing.expect(hw.consoleRxAvailableForSession(false) > 0);
+    try testing.expect(hw.consoleRxAvailable() > 0);
 }

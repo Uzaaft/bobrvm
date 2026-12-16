@@ -82,6 +82,7 @@ test {
     _ = @import("cli/project.zig");
     _ = @import("cli/mcp.zig");
     _ = @import("cli/console_exec.zig");
+    _ = @import("cli/ctl.zig");
     _ = @import("cli/exec.zig");
     _ = @import("cli/bench.zig");
     _ = @import("cli/bench_host.zig");
