@@ -86,13 +86,13 @@ pub const Rng = struct {
     /// Handle MMIO read.
     pub fn read(self: *Rng, offset: u12) u32 {
         // No config space.
-        if (offset >= @intFromEnum(mmio.Reg.config)) return 0;
+        if (offset >= @backingInt(mmio.Reg.config)) return 0;
         return self.transport.read(offset);
     }
 
     /// Handle MMIO write.
     pub fn write(self: *Rng, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) return;
+        if (offset >= @backingInt(mmio.Reg.config)) return;
         self.transport.write(offset, value);
     }
 
@@ -156,8 +156,8 @@ test "Rng init and identity" {
     const rng = try Rng.init(testing.allocator);
     defer rng.deinit();
 
-    try testing.expectEqual(mmio.MAGIC, rng.read(@intFromEnum(mmio.Reg.magic)));
-    try testing.expectEqual(@as(u32, 4), rng.read(@intFromEnum(mmio.Reg.device_id)));
+    try testing.expectEqual(mmio.MAGIC, rng.read(@backingInt(mmio.Reg.magic)));
+    try testing.expectEqual(@as(u32, 4), rng.read(@backingInt(mmio.Reg.device_id)));
 }
 
 test "Rng fills posted buffers with entropy" {
@@ -193,9 +193,9 @@ test "Rng fills posted buffers with entropy" {
         .driver_addr = 0x200,
         .device_addr = 0x300,
     };
-    rng.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    rng.write(@backingInt(mmio.Reg.status), 0x0C);
 
-    rng.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    rng.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     // Used ring advanced and reports the full buffer length.
     const used_idx = std.mem.readInt(u16, Ctx.mem[0x300..][2..4], .little);
@@ -232,7 +232,7 @@ test "Rng EVENT_IDX full-ring drain updates avail_event and malformed availHead 
         .driver_addr = 0x200,
         .device_addr = 0x300,
     };
-    rng.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    rng.write(@backingInt(mmio.Reg.status), 0x0C);
 
     // Post a full ring of 4 descriptors.
     for (0..4) |i| {
@@ -243,7 +243,7 @@ test "Rng EVENT_IDX full-ring drain updates avail_event and malformed availHead 
         std.mem.writeInt(u16, Ctx.mem[0x204 + i * 2 ..][0..2], @intCast(i), .little);
     }
     std.mem.writeInt(u16, Ctx.mem[0x202..0x204], 4, .little);
-    rng.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    rng.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     // used_ring.avail_event (0x300 + 4 + 4*8 = 0x324) must equal 4.
     try testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, Ctx.mem[0x302..0x304], .little));
@@ -252,6 +252,6 @@ test "Rng EVENT_IDX full-ring drain updates avail_event and malformed availHead 
     // Malformed avail entry (head = 0xFFFF >= qc.num) must exit immediately without hang.
     std.mem.writeInt(u16, Ctx.mem[0x204..0x206], 0xFFFF, .little);
     std.mem.writeInt(u16, Ctx.mem[0x202..0x204], 5, .little);
-    rng.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    rng.write(@backingInt(mmio.Reg.queue_notify), 0);
     try testing.expectEqual(@as(u16, 4), rng.last_avail);
 }

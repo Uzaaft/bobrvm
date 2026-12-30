@@ -331,7 +331,7 @@ pub const VirtioPciTransport = struct {
 
     fn readCommonCfg(self: *VirtioPciTransport, offset: u8, size: u8) u32 {
         _ = size;
-        return switch (@as(CommonCfgReg, @enumFromInt(offset))) {
+        return switch (@as(CommonCfgReg, @fromBackingInt(@intCast(offset)))) {
             .device_feature_select => self.device_feature_select,
             .device_feature => self.readDeviceFeatures(),
             .driver_feature_select => self.driver_feature_select,
@@ -363,7 +363,7 @@ pub const VirtioPciTransport = struct {
 
     fn writeCommonCfg(self: *VirtioPciTransport, offset: u8, size: u8, value: u32) void {
         _ = size;
-        switch (@as(CommonCfgReg, @enumFromInt(offset))) {
+        switch (@as(CommonCfgReg, @fromBackingInt(@intCast(offset)))) {
             .device_feature_select => self.device_feature_select = value,
             .driver_feature_select => self.driver_feature_select = value,
             .driver_feature => self.writeDriverFeatures(value),
@@ -629,7 +629,7 @@ pub const VirtioPciDevice = struct {
         dev.* = .{
             .alloc = alloc,
             .transport = transport,
-            .config = [_]u8{0} ** 4096,
+            .config = @as([4096]u8, @splat(0)),
             .bar0_addr = 0,
         };
 
@@ -726,7 +726,7 @@ pub const VirtioPciDevice = struct {
         self.config[offset + 0] = PCI_CAP_ID_VNDR;
         self.config[offset + 1] = if (is_last) 0 else next_offset; // next capability or 0 for end
         self.config[offset + 2] = cap_len;
-        self.config[offset + 3] = @intFromEnum(cap_type);
+        self.config[offset + 3] = @backingInt(cap_type);
         self.config[offset + 4] = 0; // BAR0
         self.config[offset + 5] = 0; // id
         self.config[offset + 6] = 0; // padding
@@ -871,20 +871,20 @@ test "VirtioPciTransport common config read" {
     defer transport.deinit();
 
     // Read num_queues
-    const num_queues = transport.readBar(BAR_COMMON_CFG_OFFSET + @intFromEnum(CommonCfgReg.num_queues), 2);
+    const num_queues = transport.readBar(BAR_COMMON_CFG_OFFSET + @backingInt(CommonCfgReg.num_queues), 2);
     try std.testing.expectEqual(@as(u32, 2), num_queues);
 
     // Read device_feature (low 32 bits)
     transport.device_feature_select = 0;
-    const features_lo = transport.readBar(BAR_COMMON_CFG_OFFSET + @intFromEnum(CommonCfgReg.device_feature), 4);
+    const features_lo = transport.readBar(BAR_COMMON_CFG_OFFSET + @backingInt(CommonCfgReg.device_feature), 4);
     try std.testing.expectEqual(@as(u32, 0x100), features_lo);
 }
 
 test "VirtioPciTransport preserves device queue limits across resets" {
     const transport = try VirtioPciTransport.init(std.testing.allocator, 3, 0, 1, 0);
     defer transport.deinit();
-    const size_offset = @intFromEnum(CommonCfgReg.queue_size);
-    const reset_offset = @intFromEnum(CommonCfgReg.queue_reset);
+    const size_offset = @backingInt(CommonCfgReg.queue_size);
+    const reset_offset = @backingInt(CommonCfgReg.queue_reset);
 
     transport.setQueueSizeMax(0, 128);
     try std.testing.expectEqual(@as(u32, 128), transport.readBar(size_offset, 2));
@@ -916,7 +916,7 @@ test "VirtioPciTransport preserves standard high device status bits" {
     const transport = try VirtioPciTransport.init(std.testing.allocator, 2, 0, 1, 64);
     defer transport.deinit();
 
-    const status_offset = @intFromEnum(CommonCfgReg.device_status);
+    const status_offset = @backingInt(CommonCfgReg.device_status);
     transport.writeBar(status_offset, 1, 0xC3);
 
     try std.testing.expectEqual(@as(u32, 0xC3), transport.readBar(status_offset, 1));
@@ -927,14 +927,14 @@ test "VirtioPciTransport ignores feature selector pages above one" {
     const transport = try VirtioPciTransport.init(std.testing.allocator, 2, features, 1, 64);
     defer transport.deinit();
 
-    transport.writeBar(@intFromEnum(CommonCfgReg.device_feature_select), 4, 2);
+    transport.writeBar(@backingInt(CommonCfgReg.device_feature_select), 4, 2);
     try std.testing.expectEqual(
         @as(u32, 0),
-        transport.readBar(@intFromEnum(CommonCfgReg.device_feature), 4),
+        transport.readBar(@backingInt(CommonCfgReg.device_feature), 4),
     );
 
-    transport.writeBar(@intFromEnum(CommonCfgReg.driver_feature_select), 4, 2);
-    transport.writeBar(@intFromEnum(CommonCfgReg.driver_feature), 4, std.math.maxInt(u32));
+    transport.writeBar(@backingInt(CommonCfgReg.driver_feature_select), 4, 2);
+    transport.writeBar(@backingInt(CommonCfgReg.driver_feature), 4, std.math.maxInt(u32));
     try std.testing.expectEqual(@as(u64, 0), transport.driver_features);
 }
 
@@ -957,7 +957,7 @@ test "VirtioPciTransport notifications require a ready driver" {
     transport.writeBar(BAR_NOTIFY_OFFSET, 4, 7);
     try std.testing.expectEqual(@as(usize, 0), state.notifications);
 
-    transport.writeBar(@intFromEnum(CommonCfgReg.device_status), 1, 0x0C);
+    transport.writeBar(@backingInt(CommonCfgReg.device_status), 1, 0x0C);
     transport.writeBar(BAR_NOTIFY_OFFSET, 4, 7);
     try std.testing.expectEqual(@as(usize, 1), state.notifications);
     try std.testing.expectEqual(@as(u32, 7), state.queue);

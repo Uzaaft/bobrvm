@@ -522,7 +522,7 @@ fn postCompletion(self: *Nvme, cqid: u16, sqid: u16, sq_head: u16, cid: u16, com
     std.mem.writeInt(u16, entry[8..10], sq_head, .little);
     std.mem.writeInt(u16, entry[10..12], sqid, .little);
     std.mem.writeInt(u16, entry[12..14], cid, .little);
-    const status_phase: u16 = @as(u16, cq.phase) | (@as(u16, @intFromEnum(completion.status)) << 1);
+    const status_phase: u16 = @as(u16, cq.phase) | (@as(u16, @backingInt(completion.status)) << 1);
     std.mem.writeInt(u16, entry[14..16], status_phase, .little);
     memory.write(cq.base + @as(u64, cq.tail) * 16, &entry) catch {
         log.warn("completion queue {} outside guest memory", .{cqid});
@@ -1190,7 +1190,7 @@ test "identify controller and namespace through the admin queue" {
     try testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, rig.slice(TestRig.DATA, 4)[0..4], .little));
 
     done = rig.submit(0, TestRig.ASQ, TestRig.ACQ, &tail, &cq_index, &phase, makeCommand(0x7F, 10, 0, 0, 0, 0, 0, 0));
-    try testing.expectEqual(@as(u16, @intFromEnum(Status.invalid_opcode)), done.status);
+    try testing.expectEqual(@as(u16, @backingInt(Status.invalid_opcode)), done.status);
 }
 
 test "io queues carry writes and reads through PRP1/PRP2 and PRP lists" {
@@ -1234,11 +1234,11 @@ test "io queues carry writes and reads through PRP1/PRP2 and PRP lists" {
     done = rig.submit(1, TestRig.IOSQ, TestRig.IOCQ, &tail, &cq_index, &phase, makeCommand(NvmOpcode.READ, 22, 1, p2, TestRig.PRP_LIST, 100, 0, 23));
     try testing.expectEqual(@as(u16, 0), done.status);
     try testing.expectEqualSlices(u8, src, rig.slice(p2, 8192));
-    try testing.expectEqualSlices(u8, &[_]u8{0} ** 4096, rig.slice(p2 + 8192, 4096));
+    try testing.expectEqualSlices(u8, &@as([4096]u8, @splat(0)), rig.slice(p2 + 8192, 4096));
 
     // Out-of-range and flush.
     done = rig.submit(1, TestRig.IOSQ, TestRig.IOCQ, &tail, &cq_index, &phase, makeCommand(NvmOpcode.READ, 23, 1, p2, 0, 4090, 0, 15));
-    try testing.expectEqual(@as(u16, @intFromEnum(Status.lba_out_of_range)), done.status);
+    try testing.expectEqual(@as(u16, @backingInt(Status.lba_out_of_range)), done.status);
     done = rig.submit(1, TestRig.IOSQ, TestRig.IOCQ, &tail, &cq_index, &phase, makeCommand(NvmOpcode.FLUSH, 24, 1, 0, 0, 0, 0, 0));
     try testing.expectEqual(@as(u16, 0), done.status);
 

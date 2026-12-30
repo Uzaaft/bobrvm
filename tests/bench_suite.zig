@@ -768,7 +768,7 @@ fn benchNetAndUart(alloc: Allocator, results: *ResultList) !void {
 
         // Small 98B ICMP echo frame.
         {
-            var req: [14 + 20 + 64]u8 = [_]u8{0} ** (14 + 20 + 64);
+            var req: [14 + 20 + 64]u8 = @as([(14 + 20 + 64)]u8, @splat(0));
             @memcpy(req[0..6], &[_]u8{ 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 });
             @memcpy(req[6..12], &[_]u8{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 });
             std.mem.writeInt(u16, req[12..14], 0x0800, .big);
@@ -790,7 +790,7 @@ fn benchNetAndUart(alloc: Allocator, results: *ResultList) !void {
 
         // MTU-sized 1500B ICMP echo frame (exercises full checksum + framing path).
         {
-            var req: [14 + 1486]u8 = [_]u8{0} ** (14 + 1486);
+            var req: [14 + 1486]u8 = @as([(14 + 1486)]u8, @splat(0));
             @memcpy(req[0..6], &[_]u8{ 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 });
             @memcpy(req[6..12], &[_]u8{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 });
             std.mem.writeInt(u16, req[12..14], 0x0800, .big);
@@ -1029,7 +1029,7 @@ fn benchGpuAndVirgl(alloc: Allocator, results: *ResultList) !void {
             sb.w(0);
             sb.w(0);
             sb.w(0);
-            sb.w(@intFromEnum(virgl.protocol.Format.r32g32b32_float));
+            sb.w(@backingInt(virgl.protocol.Format.r32g32b32_float));
             sb.cmd(31, 0, 2); // bind vs
             sb.w(50);
             sb.w(0);
@@ -1041,7 +1041,7 @@ fn benchGpuAndVirgl(alloc: Allocator, results: *ResultList) !void {
             sb.cmd(1, 8, 3); // color surface
             sb.w(60);
             sb.w(rt);
-            sb.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+            sb.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
             sb.cmd(5, 0, 3); // set_framebuffer_state: nr_cbufs=1, zsurf=0, cbuf0=60
             sb.w(1);
             sb.w(0);
@@ -1077,7 +1077,7 @@ fn benchGpuAndVirgl(alloc: Allocator, results: *ResultList) !void {
                 fb.cmd(8, 0, 12); // draw_vbo
                 fb.w(0);
                 fb.w(3);
-                fb.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+                fb.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
                 for (0..9) |_| fb.w(0);
             }
             const frame_bytes = std.mem.sliceAsBytes(frame_words[0..fb.i]);
@@ -1201,13 +1201,13 @@ fn benchGpuAndVirgl(alloc: Allocator, results: *ResultList) !void {
                     virtio_gpu.CtrlHeader,
                     buf[resp_off..][0..@sizeOf(virtio_gpu.CtrlHeader)],
                 );
-                return @enumFromInt(resp.type);
+                return @fromBackingInt(@intCast(resp.type));
             }
         }.call;
 
         // Setup: RESOURCE_CREATE_2D + RESOURCE_ATTACH_BACKING (2025 x 4 KiB) + SET_SCANOUT.
         const create_cmd = virtio_gpu.ResourceCreate2D{
-            .header = .{ .type = @intFromEnum(virtio_gpu.CmdType.resource_create_2d) },
+            .header = .{ .type = @backingInt(virtio_gpu.CmdType.resource_create_2d) },
             .resource_id = 1,
             .format = 1, // B8G8R8A8_UNORM
             .width = w,
@@ -1229,7 +1229,7 @@ fn benchGpuAndVirgl(alloc: Allocator, results: *ResultList) !void {
             );
         }
         const attach_cmd = virtio_gpu.ResourceAttachBacking{
-            .header = .{ .type = @intFromEnum(virtio_gpu.CmdType.resource_attach_backing) },
+            .header = .{ .type = @backingInt(virtio_gpu.CmdType.resource_attach_backing) },
             .resource_id = 1,
             .nr_entries = n_pages,
         };
@@ -1246,7 +1246,7 @@ fn benchGpuAndVirgl(alloc: Allocator, results: *ResultList) !void {
         }
 
         const scanout_cmd = virtio_gpu.SetScanout{
-            .header = .{ .type = @intFromEnum(virtio_gpu.CmdType.set_scanout) },
+            .header = .{ .type = @backingInt(virtio_gpu.CmdType.set_scanout) },
             .r = .{ .x = 0, .y = 0, .width = w, .height = h },
             .scanout_id = 0,
             .resource_id = 1,
@@ -1257,7 +1257,7 @@ fn benchGpuAndVirgl(alloc: Allocator, results: *ResultList) !void {
 
         // Pre-stage TransferToHost2D descriptors once; timed loop posts & polls the control queue.
         const xfer_cmd = virtio_gpu.TransferToHost2D{
-            .header = .{ .type = @intFromEnum(virtio_gpu.CmdType.transfer_to_host_2d) },
+            .header = .{ .type = @backingInt(virtio_gpu.CmdType.transfer_to_host_2d) },
             .r = .{ .x = 0, .y = 0, .width = w, .height = h },
             .offset = 0,
             .resource_id = 1,
@@ -1383,10 +1383,10 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     defer global.state.deinit();
 
     var debug_alloc: std.heap.DebugAllocator(.{}) = .init;
-    defer if (comptime builtin.mode == .Debug) {
+    defer if (comptime builtin.mode == .debug) {
         std.debug.assert(debug_alloc.deinit() == .ok);
     };
-    const alloc = if (comptime builtin.mode == .Debug)
+    const alloc = if (comptime builtin.mode == .debug)
         debug_alloc.allocator()
     else
         std.heap.c_allocator;

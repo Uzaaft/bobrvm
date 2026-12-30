@@ -7,7 +7,7 @@ fn checkFrameRoundTrip(smith: *testing.Smith) !void {
     const payload_len = smith.slice(&payload_buffer);
     const payload = payload_buffer[0..payload_len];
     const expected = protocol.Frame{
-        .kind = @enumFromInt(smith.value(u16)),
+        .kind = @fromBackingInt(@intCast(smith.value(u16))),
         .request_id = smith.value(u64),
         .payload = payload,
     };

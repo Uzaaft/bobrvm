@@ -526,8 +526,9 @@ pub const DtbBuilder = struct {
 
 test "DtbBuilder basic generation" {
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var stack_allocator = std.heap.stackFallback(DtbBuilder.scratch_bytes, counted.allocator());
-    const alloc = stack_allocator.get();
+    var stack_allocator_buffer: [DtbBuilder.scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, counted.allocator());
+    const alloc = stack_allocator.allocator();
     var builder = DtbBuilder.init(alloc);
     defer builder.deinit();
 
@@ -564,8 +565,9 @@ test "DtbConfig defaults" {
 }
 
 test "DtbBuilder advertises firmware flash and PCIe" {
-    var stack_allocator = std.heap.stackFallback(DtbBuilder.scratch_bytes, std.testing.allocator);
-    var builder = DtbBuilder.init(stack_allocator.get());
+    var stack_allocator_buffer: [DtbBuilder.scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, std.testing.allocator);
+    var builder = DtbBuilder.init(stack_allocator.allocator());
     defer builder.deinit();
 
     const config = DtbConfig{
@@ -585,8 +587,9 @@ test "DtbBuilder advertises firmware flash and PCIe" {
 
 test "DtbBuilder stack scratch falls back for large configurations" {
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
-    var stack_allocator = std.heap.stackFallback(DtbBuilder.scratch_bytes, counted.allocator());
-    var builder = DtbBuilder.init(stack_allocator.get());
+    var stack_allocator_buffer: [DtbBuilder.scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, counted.allocator());
+    var builder = DtbBuilder.init(stack_allocator.allocator());
     defer builder.deinit();
 
     const cmdline: [12 * 1024]u8 = @splat('x');

@@ -29,7 +29,7 @@ The helper also accepts `--configuration Release`, `--action clean`, and
 The helper avoids Nix compiler and linker overrides. It requires Nushell,
 which is included in `nix develop`. `zig build macos-app` and `zig build run`
 remain convenience commands inside the development shell and use the same
-helper. All build paths require Zig 0.16.
+helper. All build paths require Zig 0.17.
 
 Configure an Apple Development or Developer ID team in Xcode before
 distribution.

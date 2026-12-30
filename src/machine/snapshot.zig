@@ -89,7 +89,7 @@ pub fn captureVcpu(vcpu: *hypervisor.Vcpu, out: *VcpuState) !void {
     out.fpsr = try vcpu.getReg(.fpsr);
     for (sys_regs, 0..) |reg, i| out.sys[i] = try vcpu.getSysReg(reg);
     inline for (0..32) |q| {
-        out.simd[q] = try vcpu.getSimdFpReg(@enumFromInt(q));
+        out.simd[q] = try vcpu.getSimdFpReg(@fromBackingInt(@intCast(q)));
     }
 }
 
@@ -102,7 +102,7 @@ pub fn restoreVcpu(vcpu: *hypervisor.Vcpu, state: *const VcpuState) !void {
     try vcpu.setReg(.fpsr, state.fpsr);
     for (sys_regs, 0..) |reg, i| try vcpu.setSysReg(reg, state.sys[i]);
     inline for (0..32) |q| {
-        try vcpu.setSimdFpReg(@enumFromInt(q), state.simd[q]);
+        try vcpu.setSimdFpReg(@fromBackingInt(@intCast(q)), state.simd[q]);
     }
 }
 
@@ -271,8 +271,9 @@ pub fn appendGicSection(
 ) !void {
     assert(gic.num_cpus > 0);
     assert(gic.num_cpus <= gic_mod.MAX_VCPUS);
-    var stack_allocator = std.heap.stackFallback(gic_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [gic_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeGic(scratch_alloc, gic);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -383,8 +384,9 @@ pub fn appendConsoleSection(
 ) !void {
     assert(con.ports.len <= std.math.maxInt(u8));
     assert(con.input_buffer.count <= virtio.Console.INPUT_BUFFER_MAX);
-    var stack_allocator = std.heap.stackFallback(console_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [console_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeConsole(scratch_alloc, con);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -429,8 +431,9 @@ pub fn appendBlockSection(
 ) !void {
     assert(name.len > 0);
     assert(name.len <= std.math.maxInt(u8));
-    var stack_allocator = std.heap.stackFallback(block_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [block_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeBlock(scratch_alloc, blk);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -464,8 +467,9 @@ pub fn appendRngSection(
 ) !void {
     assert(rng.transport.queues.len > 0);
     assert(rng.transport.queues.len <= mmio.Transport.MAX_QUEUES);
-    var stack_allocator = std.heap.stackFallback(rng_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [rng_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeRng(scratch_alloc, rng);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -500,8 +504,9 @@ pub fn appendNetSection(
 ) !void {
     assert(net.transport.queues.len > 0);
     assert(net.transport.queues.len <= mmio.Transport.MAX_QUEUES);
-    var stack_allocator = std.heap.stackFallback(net_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [net_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeNet(scratch_alloc, net);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -537,8 +542,9 @@ pub fn appendInputSection(
 ) !void {
     assert(name.len > 0);
     assert(name.len <= std.math.maxInt(u8));
-    var stack_allocator = std.heap.stackFallback(input_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [input_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeInput(scratch_alloc, input);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -586,8 +592,9 @@ pub fn appendP9Section(
 ) !void {
     assert(dev.server.fids.count() <= std.math.maxInt(u32));
     assert(dev.transport.queues.len <= mmio.Transport.MAX_QUEUES);
-    var stack_allocator = std.heap.stackFallback(p9_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [p9_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeP9(scratch_alloc, dev);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -786,8 +793,9 @@ pub fn appendIccSection(
     handler: *const icc_mod.IccHandler,
 ) !void {
     assert(handler.states.len > 0);
-    var stack_allocator = std.heap.stackFallback(icc_section_scratch_bytes, fallback_alloc);
-    const scratch_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [icc_section_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, fallback_alloc);
+    const scratch_alloc = stack_allocator.allocator();
     const data = try serializeIcc(scratch_alloc, handler);
     defer scratch_alloc.free(data);
     try builder.section(name, data);
@@ -1130,9 +1138,9 @@ test "snapshot: GIC section assembly allocation profile" {
     defer alloc.free(bytes);
 
     const reader = try Reader.init(bytes);
-    try testing.expectEqual(@as(usize, 3), counted.allocations);
-    try testing.expectEqual(@as(usize, 1810), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 1053), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 2), counted.resize_index);
     try testing.expectEqual(@as(usize, 593), reader.section("gic").?.len);
 }
 
@@ -1235,9 +1243,9 @@ test "snapshot: console section assembly allocation profile" {
     defer alloc.free(bytes);
 
     const reader = try Reader.init(bytes);
-    try testing.expectEqual(@as(usize, 3), counted.allocations);
-    try testing.expectEqual(@as(usize, 1025), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 582), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 2), counted.resize_index);
     try testing.expectEqual(@as(usize, 275), reader.section("console").?.len);
 }
 
@@ -1280,9 +1288,9 @@ test "snapshot: block section assembly allocation profile" {
     defer alloc.free(bytes);
 
     const reader = try Reader.init(bytes);
-    try testing.expectEqual(@as(usize, 2), counted.allocations);
-    try testing.expectEqual(@as(usize, 224), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 140), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 1), counted.resize_index);
     try testing.expectEqual(@as(usize, 59), reader.section("blk1").?.len);
 }
 
@@ -1323,9 +1331,9 @@ test "snapshot: RNG section assembly allocation profile" {
     defer alloc.free(bytes);
 
     const reader = try Reader.init(bytes);
-    try testing.expectEqual(@as(usize, 2), counted.allocations);
-    try testing.expectEqual(@as(usize, 223), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 140), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 1), counted.resize_index);
     try testing.expectEqual(@as(usize, 59), reader.section("rng").?.len);
 }
 
@@ -1370,9 +1378,9 @@ test "snapshot: network section assembly allocation profile" {
     defer alloc.free(bytes);
 
     const reader = try Reader.init(bytes);
-    try testing.expectEqual(@as(usize, 2), counted.allocations);
-    try testing.expectEqual(@as(usize, 252), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 140), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 1), counted.resize_index);
     try testing.expectEqual(@as(usize, 88), reader.section("net").?.len);
 }
 
@@ -1417,9 +1425,9 @@ test "snapshot: input section assembly allocation profile" {
     defer alloc.free(bytes);
 
     const reader = try Reader.init(bytes);
-    try testing.expectEqual(@as(usize, 2), counted.allocations);
-    try testing.expectEqual(@as(usize, 252), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 140), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 1), counted.resize_index);
     try testing.expectEqual(@as(usize, 88), reader.section("kbd").?.len);
 }
 
@@ -1528,9 +1536,9 @@ test "snapshot: GPU section assembly allocation profile" {
 
     const reader = try Reader.init(bytes);
     const section = reader.section("gpu").?;
-    try testing.expectEqual(@as(usize, 3), counted.allocations);
-    try testing.expectEqual(@as(usize, 738), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 410), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 2), counted.resize_index);
     try testing.expectEqual(@as(usize, 164), section.len);
 
     const restored = try virtio.Gpu.init(testing.allocator, false);

@@ -2289,8 +2289,8 @@ test "ctl: socketPathInDir is injective across unsanitized ids and per-UID fallb
     try testing.expect(std.mem.endsWith(u8, hashed, ".sock"));
 
     // Long run_dir (>= 100 bytes) falls back to per-UID dir and hashes run_dir + id.
-    const long_dir_a = "/Users/" ++ ("a" ** 100) ++ "/.config/bobrvm/run";
-    const long_dir_b = "/Users/" ++ ("b" ** 100) ++ "/.config/bobrvm/run";
+    const long_dir_a = "/Users/" ++ (&@as([100]u8, @splat('a'))) ++ "/.config/bobrvm/run";
+    const long_dir_b = "/Users/" ++ (&@as([100]u8, @splat('b'))) ++ "/.config/bobrvm/run";
     const fb_a = try socketPathInDir(testing.allocator, long_dir_a, "dev");
     defer testing.allocator.free(fb_a);
     const fb_b = try socketPathInDir(testing.allocator, long_dir_b, "dev");
@@ -2328,12 +2328,12 @@ test "ctl: bindUnixListener enforces 0o700 dir, 0o600 socket under umask(0o002),
         unlinkUnixSocket(sock_path);
     }
 
-    const parent_z = try testing.allocator.dupeZ(u8, parent);
+    const parent_z = try testing.allocator.dupeSentinel(u8, parent, 0);
     defer testing.allocator.free(parent_z);
     const dir_st = try lstatPath(parent_z);
     try testing.expectEqual(@as(std.c.mode_t, 0o700), dir_st.mode & 0o777);
 
-    const sock_z = try testing.allocator.dupeZ(u8, sock_path);
+    const sock_z = try testing.allocator.dupeSentinel(u8, sock_path, 0);
     defer testing.allocator.free(sock_z);
     const sock_st = try lstatPath(sock_z);
     try testing.expectEqual(@as(std.c.mode_t, 0o600), sock_st.mode & 0o777);
@@ -2348,7 +2348,7 @@ test "ctl: bindUnixListener enforces 0o700 dir, 0o600 socket under umask(0o002),
     // ensurePrivateOwnedDir rejects a symlink masquerading as a directory.
     const sym_path = try std.fmt.allocPrint(testing.allocator, "/tmp/brvm-sym-{s}", .{hex});
     defer testing.allocator.free(sym_path);
-    const sym_z = try testing.allocator.dupeZ(u8, sym_path);
+    const sym_z = try testing.allocator.dupeSentinel(u8, sym_path, 0);
     defer testing.allocator.free(sym_z);
     defer _ = std.c.unlink(sym_z);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(parent_z, sym_z));
@@ -2895,12 +2895,12 @@ test "ctl: ensurePrivateOwnedDir rejects trailing-slash symlink bypass" {
     try ensurePrivateOwnedDir(real_dir);
     defer std.Io.Dir.cwd().deleteDir(global.io(), real_dir) catch {};
 
-    const real_z = try testing.allocator.dupeZ(u8, real_dir);
+    const real_z = try testing.allocator.dupeSentinel(u8, real_dir, 0);
     defer testing.allocator.free(real_z);
 
     const sym_path = try std.fmt.allocPrint(testing.allocator, "/tmp/brvm-symdir-{s}", .{hex});
     defer testing.allocator.free(sym_path);
-    const sym_z = try testing.allocator.dupeZ(u8, sym_path);
+    const sym_z = try testing.allocator.dupeSentinel(u8, sym_path, 0);
     defer testing.allocator.free(sym_z);
     defer _ = std.c.unlink(sym_z);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(real_z, sym_z));

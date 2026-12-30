@@ -207,7 +207,7 @@ fn runTrial(
     return .{
         .duration_ns = finished_ns - started_ns,
         .exit_code = if (term == .exited) term.exited else null,
-        .signal = if (term == .signal) @intFromEnum(term.signal) else null,
+        .signal = if (term == .signal) @backingInt(term.signal) else null,
         .processes = deltas,
         .totals = totals,
         .client = client,

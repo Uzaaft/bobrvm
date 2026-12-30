@@ -17,9 +17,9 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
 
     var debug_allocator: std.heap.DebugAllocator(.{}) = .init;
     defer {
-        if (builtin.mode == .Debug) _ = debug_allocator.deinit();
+        if (builtin.mode == .debug) _ = debug_allocator.deinit();
     }
-    const alloc = if (builtin.mode == .Debug)
+    const alloc = if (builtin.mode == .debug)
         debug_allocator.allocator()
     else
         std.heap.c_allocator;

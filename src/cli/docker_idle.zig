@@ -87,7 +87,7 @@ pub const Controller = struct {
 const Probe = struct {
     socket_path: []const u8,
     thread: ?std.Thread = null,
-    result: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(Result.pending)),
+    result: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(Result.pending)),
 
     const Result = enum(u8) {
         pending,
@@ -98,12 +98,12 @@ const Probe = struct {
 
     fn start(self: *Probe) !void {
         std.debug.assert(self.thread == null);
-        self.result.store(@intFromEnum(Result.pending), .release);
+        self.result.store(@backingInt(Result.pending), .release);
         self.thread = try std.Thread.spawn(.{ .stack_size = 128 * 1024 }, run, .{self});
     }
 
     fn poll(self: *Probe) ?Result {
-        const result: Result = @enumFromInt(self.result.load(.acquire));
+        const result: Result = @fromBackingInt(@intCast(self.result.load(.acquire)));
         if (result == .pending) return null;
         self.thread.?.join();
         self.thread = null;
@@ -117,7 +117,7 @@ const Probe = struct {
 
     fn run(self: *Probe) void {
         const result = query(self.socket_path);
-        self.result.store(@intFromEnum(result), .release);
+        self.result.store(@backingInt(result), .release);
     }
 };
 

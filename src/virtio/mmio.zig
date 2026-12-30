@@ -229,7 +229,7 @@ pub const Transport = struct {
 
     /// Handle MMIO read.
     pub fn read(self: *Transport, offset: u12) u32 {
-        return switch (@as(Reg, @enumFromInt(offset))) {
+        return switch (@as(Reg, @fromBackingInt(@intCast(offset)))) {
             .magic => MAGIC,
             .version => VERSION,
             .device_id => self.device_id,
@@ -257,7 +257,7 @@ pub const Transport = struct {
 
     /// Handle MMIO write.
     pub fn write(self: *Transport, offset: u12, value: u32) void {
-        switch (@as(Reg, @enumFromInt(offset))) {
+        switch (@as(Reg, @fromBackingInt(@intCast(offset)))) {
             .device_features_sel => self.device_features_sel = value,
             .driver_features => self.writeDriverFeatures(value),
             .driver_features_sel => self.driver_features_sel = value,
@@ -415,9 +415,9 @@ test "Transport init and magic" {
     const transport = try Transport.init(std.testing.allocator, 3, 0, 2);
     defer transport.deinit(std.testing.allocator);
 
-    try std.testing.expectEqual(MAGIC, transport.read(@intFromEnum(Reg.magic)));
-    try std.testing.expectEqual(VERSION, transport.read(@intFromEnum(Reg.version)));
-    try std.testing.expectEqual(@as(u32, 3), transport.read(@intFromEnum(Reg.device_id)));
+    try std.testing.expectEqual(MAGIC, transport.read(@backingInt(Reg.magic)));
+    try std.testing.expectEqual(VERSION, transport.read(@backingInt(Reg.version)));
+    try std.testing.expectEqual(@as(u32, 3), transport.read(@backingInt(Reg.device_id)));
 }
 
 test "Transport queue selection" {
@@ -425,11 +425,11 @@ test "Transport queue selection" {
     defer transport.deinit(std.testing.allocator);
 
     // Select queue 2
-    transport.write(@intFromEnum(Reg.queue_sel), 2);
+    transport.write(@backingInt(Reg.queue_sel), 2);
     try std.testing.expectEqual(@as(u32, 2), transport.queue_sel);
 
     // Set queue size
-    transport.write(@intFromEnum(Reg.queue_num), 64);
+    transport.write(@backingInt(Reg.queue_num), 64);
     try std.testing.expectEqual(@as(u16, 64), transport.queues[2].num);
 }
 
@@ -438,11 +438,11 @@ test "Transport status reset" {
     defer transport.deinit(std.testing.allocator);
 
     // Set some status
-    transport.write(@intFromEnum(Reg.status), 0x0F);
+    transport.write(@backingInt(Reg.status), 0x0F);
     try std.testing.expect(transport.status.acknowledge);
 
     // Reset by writing 0
-    transport.write(@intFromEnum(Reg.status), 0);
+    transport.write(@backingInt(Reg.status), 0);
     try std.testing.expect(!transport.status.acknowledge);
 }
 
@@ -463,7 +463,7 @@ test "Transport reset deasserts a pending interrupt" {
     transport.signalUsedBuffer();
     try std.testing.expect(line.level);
 
-    transport.write(@intFromEnum(Reg.status), 0);
+    transport.write(@backingInt(Reg.status), 0);
 
     try std.testing.expect(!line.level);
     try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(transport.interrupt_status)));
@@ -509,10 +509,10 @@ test "Transport config change raises and ack clears the interrupt line" {
 
     try std.testing.expect(line.level);
     try std.testing.expect(transport.interrupt_status.config_change);
-    try std.testing.expectEqual(gen_before +% 1, transport.read(@intFromEnum(Reg.config_generation)));
+    try std.testing.expectEqual(gen_before +% 1, transport.read(@backingInt(Reg.config_generation)));
 
     // ACK the config-change bit: line must deassert
-    transport.write(@intFromEnum(Reg.interrupt_ack), 0x2);
+    transport.write(@backingInt(Reg.interrupt_ack), 0x2);
     try std.testing.expect(!line.level);
     try std.testing.expect(!transport.interrupt_status.config_change);
 }
@@ -521,19 +521,19 @@ test "Transport status preserves the standard high status bits" {
     const transport = try Transport.init(std.testing.allocator, 3, 0, 1);
     defer transport.deinit(std.testing.allocator);
 
-    transport.write(@intFromEnum(Reg.status), 0xC0);
+    transport.write(@backingInt(Reg.status), 0xC0);
     try std.testing.expect(transport.status.device_needs_reset);
     try std.testing.expect(transport.status.failed);
-    try std.testing.expectEqual(@as(u32, 0xC0), transport.read(@intFromEnum(Reg.status)));
+    try std.testing.expectEqual(@as(u32, 0xC0), transport.read(@backingInt(Reg.status)));
 }
 
 test "Transport unavailable queue selection reads a zero maximum" {
     const transport = try Transport.init(std.testing.allocator, 3, 0, 2);
     defer transport.deinit(std.testing.allocator);
 
-    transport.write(@intFromEnum(Reg.queue_sel), 99);
+    transport.write(@backingInt(Reg.queue_sel), 99);
     try std.testing.expectEqual(@as(u32, 99), transport.queue_sel);
-    try std.testing.expectEqual(@as(u32, 0), transport.read(@intFromEnum(Reg.queue_num_max)));
+    try std.testing.expectEqual(@as(u32, 0), transport.read(@backingInt(Reg.queue_num_max)));
 }
 
 test "Transport reset deasserts IRQ and notifications require DRIVER_OK" {
@@ -558,15 +558,15 @@ test "Transport reset deasserts IRQ and notifications require DRIVER_OK" {
     transport.setIrqCallback(Irq.initRaw(State.irq, &state));
     transport.setNotifyCallback(Notify.initRaw(State.notify, &state));
 
-    transport.write(@intFromEnum(Reg.queue_notify), 0);
+    transport.write(@backingInt(Reg.queue_notify), 0);
     try std.testing.expectEqual(@as(usize, 0), state.notifications);
-    transport.write(@intFromEnum(Reg.status), 0x0C);
-    transport.write(@intFromEnum(Reg.queue_notify), 0);
+    transport.write(@backingInt(Reg.status), 0x0C);
+    transport.write(@backingInt(Reg.queue_notify), 0);
     try std.testing.expectEqual(@as(usize, 1), state.notifications);
 
     transport.signalUsedBuffer();
     try std.testing.expect(state.irq_level);
-    transport.write(@intFromEnum(Reg.status), 0);
+    transport.write(@backingInt(Reg.status), 0);
     try std.testing.expect(!state.irq_level);
 }
 
@@ -579,9 +579,9 @@ test "Transport ignores feature selector pages above one" {
     );
     defer transport.deinit(std.testing.allocator);
 
-    transport.write(@intFromEnum(Reg.device_features_sel), 2);
-    try std.testing.expectEqual(@as(u32, 0), transport.read(@intFromEnum(Reg.device_features)));
-    transport.write(@intFromEnum(Reg.driver_features_sel), 2);
-    transport.write(@intFromEnum(Reg.driver_features), 0xFFFF_FFFF);
+    transport.write(@backingInt(Reg.device_features_sel), 2);
+    try std.testing.expectEqual(@as(u32, 0), transport.read(@backingInt(Reg.device_features)));
+    transport.write(@backingInt(Reg.driver_features_sel), 2);
+    transport.write(@backingInt(Reg.driver_features), 0xFFFF_FFFF);
     try std.testing.expectEqual(@as(u64, 0), transport.driver_features);
 }

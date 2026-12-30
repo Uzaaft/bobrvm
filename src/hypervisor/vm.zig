@@ -406,8 +406,8 @@ test "MemoryFlags presets" {
 }
 
 test "VM sorted regions lookup handles RAM fast path, 1000 blobs, and overflow" {
-    var ram_buf = [_]u8{0xAA} ** 4096;
-    var blob_buf = [_]u8{0xBB} ** 4096;
+    var ram_buf = @as([4096]u8, @splat(0xAA));
+    var blob_buf = @as([4096]u8, @splat(0xBB));
 
     var vm = VM{
         .alloc = std.testing.allocator,

@@ -102,6 +102,18 @@ struct TerminalColor: Equatable, Hashable {
 ///
 /// Not thread-safe. Console events, writes, and drawing all happen on the main
 /// thread.
+/// `GhosttyStyleFlags` bits from ghostty/vt/style.h. Swift does not import
+/// those cast macros, so they are mirrored here.
+private enum StyleFlag {
+    static let bold: GhosttyStyleFlags = 1 << 0
+    static let italic: GhosttyStyleFlags = 1 << 1
+    static let faint: GhosttyStyleFlags = 1 << 2
+    static let inverse: GhosttyStyleFlags = 1 << 4
+    static let invisible: GhosttyStyleFlags = 1 << 5
+    static let strikethrough: GhosttyStyleFlags = 1 << 6
+    static let underlineMask: GhosttyStyleFlags = 0x7 << 8
+}
+
 final class TerminalEmulator {
     private(set) var cols: Int
     private(set) var rows: Int
@@ -249,7 +261,7 @@ final class TerminalEmulator {
         ghostty_terminal_scroll_viewport(
             terminal,
             GhosttyTerminalScrollViewport(
-                tag: GHOSTTY_SCROLL_VIEWPORT_DELTA,
+                tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA,
                 value: .init(delta: delta)
             )
         )
@@ -259,7 +271,7 @@ final class TerminalEmulator {
     func scrollToBottom() {
         ghostty_terminal_scroll_viewport(
             terminal,
-            GhosttyTerminalScrollViewport(tag: GHOSTTY_SCROLL_VIEWPORT_BOTTOM, value: .init(delta: 0))
+            GhosttyTerminalScrollViewport(tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM, value: .init(delta: 0))
         )
         self.cacheValid = false
     }
@@ -366,7 +378,7 @@ final class TerminalEmulator {
                 var cleanRow = false
                 _ = ghostty_render_state_row_set(
                     iterator,
-                    GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                    GHOSTTY_RENDER_STATE_ROW_OPT_DIRTY,
                     &cleanRow
                 )
                 dirtyRows.insert(rowIndex)
@@ -390,7 +402,7 @@ final class TerminalEmulator {
                     var cleanRow = false
                     _ = ghostty_render_state_row_set(
                         iterator,
-                        GHOSTTY_RENDER_STATE_ROW_OPTION_DIRTY,
+                        GHOSTTY_RENDER_STATE_ROW_OPT_DIRTY,
                         &cleanRow
                     )
                     dirtyRows.insert(rowIndex)
@@ -411,7 +423,7 @@ final class TerminalEmulator {
         var cleanDirty = GHOSTTY_RENDER_STATE_DIRTY_FALSE
         _ = ghostty_render_state_set(
             renderState,
-            GHOSTTY_RENDER_STATE_OPTION_DIRTY,
+            GHOSTTY_RENDER_STATE_OPT_DIRTY,
             &cleanDirty
         )
         cacheValid = true
@@ -440,7 +452,7 @@ final class TerminalEmulator {
 
         var x: UInt16 = 0
         var y: UInt16 = 0
-        var style = GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK
+        var style = GHOSTTY_CURSOR_STYLE_BLOCK
         _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_X, &x)
         _ = ghostty_render_state_get(renderState, GHOSTTY_RENDER_STATE_DATA_CURSOR_VIEWPORT_Y, &y)
         _ = ghostty_render_state_get(
@@ -451,9 +463,9 @@ final class TerminalEmulator {
 
         let cursorStyle: TerminalFrame.Cursor.Style
         switch style {
-        case GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BAR: cursorStyle = .bar
-        case GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_UNDERLINE: cursorStyle = .underline
-        case GHOSTTY_RENDER_STATE_CURSOR_VISUAL_STYLE_BLOCK_HOLLOW: cursorStyle = .blockHollow
+        case GHOSTTY_CURSOR_STYLE_BAR: cursorStyle = .bar
+        case GHOSTTY_CURSOR_STYLE_UNDERLINE: cursorStyle = .underline
+        case GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: cursorStyle = .blockHollow
         default: cursorStyle = .block
         }
         return TerminalFrame.Cursor(column: Int(x), row: Int(y), style: cursorStyle)
@@ -600,21 +612,19 @@ final class TerminalEmulator {
                 var inverse = false
                 if needsStyleLookup {
                     var style = GhosttyStyle()
-                    style.size = MemoryLayout<GhosttyStyle>.size
                     if ghostty_render_state_row_cells_get(
                         cells,
                         GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
                         &style
                     ) == GHOSTTY_SUCCESS {
-                        if style.bold { attributes.insert(.bold) }
-                        if style.italic { attributes.insert(.italic) }
-                        if style.faint { attributes.insert(.faint) }
-                        if style.strikethrough { attributes.insert(.strikethrough) }
-                        if style.underline != GHOSTTY_SGR_UNDERLINE_NONE.rawValue {
-                            attributes.insert(.underline)
-                        }
-                        inverse = style.inverse
-                        invisible = style.invisible
+                        let flags = style.flags
+                        if flags & StyleFlag.bold != 0 { attributes.insert(.bold) }
+                        if flags & StyleFlag.italic != 0 { attributes.insert(.italic) }
+                        if flags & StyleFlag.faint != 0 { attributes.insert(.faint) }
+                        if flags & StyleFlag.strikethrough != 0 { attributes.insert(.strikethrough) }
+                        if flags & StyleFlag.underlineMask != 0 { attributes.insert(.underline) }
+                        inverse = flags & StyleFlag.inverse != 0
+                        invisible = flags & StyleFlag.invisible != 0
                     }
 
                     var cellForeground = GhosttyColorRgb()

@@ -108,7 +108,7 @@ pub const PciDevice = struct {
 
     pub fn init() PciDevice {
         return .{
-            .config = [_]u8{0xFF} ** CONFIG_SPACE_SIZE,
+            .config = @as([CONFIG_SPACE_SIZE]u8, @splat(0xFF)),
             .present = false,
         };
     }
@@ -117,19 +117,19 @@ pub const PciDevice = struct {
         var dev = PciDevice.init();
         dev.present = true;
 
-        dev.setU16(@intFromEnum(ConfigReg.vendor_id), @intFromEnum(VendorId.virtio));
-        dev.setU16(@intFromEnum(ConfigReg.device_id), @intFromEnum(DeviceId.virtio_block));
-        dev.setU16(@intFromEnum(ConfigReg.command), 0x0000);
-        dev.setU16(@intFromEnum(ConfigReg.status), 0x0010); // Capabilities list
-        dev.setU8(@intFromEnum(ConfigReg.revision), 0x01);
-        dev.setU8(@intFromEnum(ConfigReg.class_code), ClassCode.MASS_STORAGE);
-        dev.setU8(@intFromEnum(ConfigReg.class_code) + 1, 0x00); // Subclass
-        dev.setU8(@intFromEnum(ConfigReg.class_code) + 2, 0x00); // ProgIf
-        dev.setU8(@intFromEnum(ConfigReg.header_type), 0x00);
-        dev.setU32(@intFromEnum(ConfigReg.bar0), bar_addr);
-        dev.setU16(@intFromEnum(ConfigReg.subsys_vendor), @intFromEnum(VendorId.virtio));
-        dev.setU16(@intFromEnum(ConfigReg.subsys_id), 0x0002);
-        dev.setU8(@intFromEnum(ConfigReg.interrupt_pin), 1); // INTA#
+        dev.setU16(@backingInt(ConfigReg.vendor_id), @backingInt(VendorId.virtio));
+        dev.setU16(@backingInt(ConfigReg.device_id), @backingInt(DeviceId.virtio_block));
+        dev.setU16(@backingInt(ConfigReg.command), 0x0000);
+        dev.setU16(@backingInt(ConfigReg.status), 0x0010); // Capabilities list
+        dev.setU8(@backingInt(ConfigReg.revision), 0x01);
+        dev.setU8(@backingInt(ConfigReg.class_code), ClassCode.MASS_STORAGE);
+        dev.setU8(@backingInt(ConfigReg.class_code) + 1, 0x00); // Subclass
+        dev.setU8(@backingInt(ConfigReg.class_code) + 2, 0x00); // ProgIf
+        dev.setU8(@backingInt(ConfigReg.header_type), 0x00);
+        dev.setU32(@backingInt(ConfigReg.bar0), bar_addr);
+        dev.setU16(@backingInt(ConfigReg.subsys_vendor), @backingInt(VendorId.virtio));
+        dev.setU16(@backingInt(ConfigReg.subsys_id), 0x0002);
+        dev.setU8(@backingInt(ConfigReg.interrupt_pin), 1); // INTA#
 
         return dev;
     }
@@ -138,19 +138,19 @@ pub const PciDevice = struct {
         var dev = PciDevice.init();
         dev.present = true;
 
-        dev.setU16(@intFromEnum(ConfigReg.vendor_id), @intFromEnum(VendorId.virtio));
-        dev.setU16(@intFromEnum(ConfigReg.device_id), @intFromEnum(DeviceId.virtio_console));
-        dev.setU16(@intFromEnum(ConfigReg.command), 0x0000);
-        dev.setU16(@intFromEnum(ConfigReg.status), 0x0010);
-        dev.setU8(@intFromEnum(ConfigReg.revision), 0x01);
-        dev.setU8(@intFromEnum(ConfigReg.class_code), ClassCode.COMMUNICATION);
-        dev.setU8(@intFromEnum(ConfigReg.class_code) + 1, 0x80); // Other
-        dev.setU8(@intFromEnum(ConfigReg.class_code) + 2, 0x00);
-        dev.setU8(@intFromEnum(ConfigReg.header_type), 0x00);
-        dev.setU32(@intFromEnum(ConfigReg.bar0), bar_addr);
-        dev.setU16(@intFromEnum(ConfigReg.subsys_vendor), @intFromEnum(VendorId.virtio));
-        dev.setU16(@intFromEnum(ConfigReg.subsys_id), 0x0003);
-        dev.setU8(@intFromEnum(ConfigReg.interrupt_pin), 1);
+        dev.setU16(@backingInt(ConfigReg.vendor_id), @backingInt(VendorId.virtio));
+        dev.setU16(@backingInt(ConfigReg.device_id), @backingInt(DeviceId.virtio_console));
+        dev.setU16(@backingInt(ConfigReg.command), 0x0000);
+        dev.setU16(@backingInt(ConfigReg.status), 0x0010);
+        dev.setU8(@backingInt(ConfigReg.revision), 0x01);
+        dev.setU8(@backingInt(ConfigReg.class_code), ClassCode.COMMUNICATION);
+        dev.setU8(@backingInt(ConfigReg.class_code) + 1, 0x80); // Other
+        dev.setU8(@backingInt(ConfigReg.class_code) + 2, 0x00);
+        dev.setU8(@backingInt(ConfigReg.header_type), 0x00);
+        dev.setU32(@backingInt(ConfigReg.bar0), bar_addr);
+        dev.setU16(@backingInt(ConfigReg.subsys_vendor), @backingInt(VendorId.virtio));
+        dev.setU16(@backingInt(ConfigReg.subsys_id), 0x0003);
+        dev.setU8(@backingInt(ConfigReg.interrupt_pin), 1);
 
         return dev;
     }
@@ -396,32 +396,32 @@ test "PciDevice virtio block" {
     try std.testing.expect(dev.present);
 
     // Read vendor ID
-    const vendor = dev.read(@intFromEnum(ConfigReg.vendor_id), 2);
+    const vendor = dev.read(@backingInt(ConfigReg.vendor_id), 2);
     try std.testing.expectEqual(@as(u64, 0x1AF4), vendor);
 
     // Read device ID
-    const device_id = dev.read(@intFromEnum(ConfigReg.device_id), 2);
+    const device_id = dev.read(@backingInt(ConfigReg.device_id), 2);
     try std.testing.expectEqual(@as(u64, 0x1001), device_id);
 }
 
 test "PciDevice preserves read-only identity and partial BAR bytes" {
     var dev = PciDevice.initVirtioBlock(PCI_MMIO_BASE);
 
-    dev.write(@intFromEnum(ConfigReg.vendor_id), 2, 0);
-    dev.write(@intFromEnum(ConfigReg.bar0) + 2, 1, 0xAB);
+    dev.write(@backingInt(ConfigReg.vendor_id), 2, 0);
+    dev.write(@backingInt(ConfigReg.bar0) + 2, 1, 0xAB);
 
     try std.testing.expectEqual(
-        @as(u64, @intFromEnum(VendorId.virtio)),
-        dev.read(@intFromEnum(ConfigReg.vendor_id), 2),
+        @as(u64, @backingInt(VendorId.virtio)),
+        dev.read(@backingInt(ConfigReg.vendor_id), 2),
     );
     try std.testing.expectEqual(@as(u64, 0x10AB_0000), dev.read(
-        @intFromEnum(ConfigReg.bar0),
+        @backingInt(ConfigReg.bar0),
         4,
     ));
 
-    dev.write(@intFromEnum(ConfigReg.bar0), 1, 0x50);
+    dev.write(@backingInt(ConfigReg.bar0), 1, 0x50);
     try std.testing.expectEqual(@as(u64, 0x10AB_0000), dev.read(
-        @intFromEnum(ConfigReg.bar0),
+        @backingInt(ConfigReg.bar0),
         4,
     ));
 }

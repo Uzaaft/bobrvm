@@ -274,14 +274,14 @@ pub const Device = struct {
         const s = sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
         const func: *const fn (Class, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL) callconv(.c) ?id =
             @ptrCast(&objc_msgSend);
-        const desc = func(desc_class, s, @intFromEnum(format), width, height, false) orelse return null;
+        const desc = func(desc_class, s, @backingInt(format), width, height, false) orelse return null;
 
         // desc.setUsage(usage)
         const set_usage: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
         set_usage(desc, sel("setUsage:"), usage);
         // desc.setStorageMode(storage)
         const set_storage: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        set_storage(desc, sel("setStorageMode:"), @intFromEnum(storage));
+        set_storage(desc, sel("setStorageMode:"), @backingInt(storage));
 
         const tex = msgSendId1(self.ptr, sel("newTextureWithDescriptor:"), desc) orelse return null;
         return .{ .ptr = tex };
@@ -306,12 +306,12 @@ pub const Device = struct {
         const s = sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:");
         const dfunc: *const fn (Class, SEL, NSUInteger, NSUInteger, NSUInteger, BOOL) callconv(.c) ?id =
             @ptrCast(&objc_msgSend);
-        const desc = dfunc(desc_class, s, @intFromEnum(format), width, height, false) orelse return null;
+        const desc = dfunc(desc_class, s, @backingInt(format), width, height, false) orelse return null;
 
         const set_usage: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
         set_usage(desc, sel("setUsage:"), usage);
         const set_storage: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        set_storage(desc, sel("setStorageMode:"), @intFromEnum(MTLStorageMode.shared));
+        set_storage(desc, sel("setStorageMode:"), @backingInt(MTLStorageMode.shared));
 
         const func: *const fn (id, SEL, id, *anyopaque, NSUInteger) callconv(.c) ?id =
             @ptrCast(&objc_msgSend);
@@ -366,7 +366,7 @@ pub const DepthStencilDescriptor = struct {
 
     pub fn setDepthCompareFunction(self: DepthStencilDescriptor, func: MTLCompareFunction) void {
         const f: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        f(self.ptr, sel("setDepthCompareFunction:"), @intFromEnum(func));
+        f(self.ptr, sel("setDepthCompareFunction:"), @backingInt(func));
     }
 
     pub fn setDepthWriteEnabled(self: DepthStencilDescriptor, enabled: bool) void {
@@ -406,8 +406,8 @@ pub const SamplerDescriptor = struct {
 
     pub fn setMinMagFilter(self: SamplerDescriptor, filter: MTLSamplerMinMagFilter) void {
         const func: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, sel("setMinFilter:"), @intFromEnum(filter));
-        func(self.ptr, sel("setMagFilter:"), @intFromEnum(filter));
+        func(self.ptr, sel("setMinFilter:"), @backingInt(filter));
+        func(self.ptr, sel("setMagFilter:"), @backingInt(filter));
     }
 
     pub fn release(self: SamplerDescriptor) void {
@@ -457,7 +457,7 @@ pub const VertexDescriptor = struct {
         const idx_func: *const fn (id, SEL, NSUInteger) callconv(.c) ?id = @ptrCast(&objc_msgSend);
         const att = idx_func(attrs, sel("objectAtIndexedSubscript:"), index) orelse return;
         const set_n: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        set_n(att, sel("setFormat:"), @intFromEnum(format));
+        set_n(att, sel("setFormat:"), @backingInt(format));
         set_n(att, sel("setOffset:"), offset);
         set_n(att, sel("setBufferIndex:"), buffer_index);
     }
@@ -484,7 +484,7 @@ pub const VertexDescriptor = struct {
         const idx_func: *const fn (id, SEL, NSUInteger) callconv(.c) ?id = @ptrCast(&objc_msgSend);
         const layout = idx_func(layouts, sel("objectAtIndexedSubscript:"), index) orelse return;
         const set_n: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        set_n(layout, sel("setStepFunction:"), @intFromEnum(step));
+        set_n(layout, sel("setStepFunction:"), @backingInt(step));
         set_n(layout, sel("setStepRate:"), rate);
     }
 };
@@ -541,12 +541,12 @@ pub const DepthAttachmentDescriptor = struct {
 
     pub fn setLoadAction(self: DepthAttachmentDescriptor, action: MTLLoadAction) void {
         const f: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        f(self.ptr, sel("setLoadAction:"), @intFromEnum(action));
+        f(self.ptr, sel("setLoadAction:"), @backingInt(action));
     }
 
     pub fn setStoreAction(self: DepthAttachmentDescriptor, action: MTLStoreAction) void {
         const f: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        f(self.ptr, sel("setStoreAction:"), @intFromEnum(action));
+        f(self.ptr, sel("setStoreAction:"), @backingInt(action));
     }
 
     pub fn setClearDepth(self: DepthAttachmentDescriptor, depth: f64) void {
@@ -594,12 +594,12 @@ pub const RenderPipelineDescriptor = struct {
         const idx_func: *const fn (id, SEL, NSUInteger) callconv(.c) ?id = @ptrCast(&objc_msgSend);
         const att = idx_func(arr, sel("objectAtIndexedSubscript:"), idx) orelse return;
         const fmt_func: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        fmt_func(att, sel("setPixelFormat:"), @intFromEnum(format));
+        fmt_func(att, sel("setPixelFormat:"), @backingInt(format));
     }
 
     pub fn setDepthFormat(self: RenderPipelineDescriptor, format: MTLPixelFormat) void {
         const f: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        f(self.ptr, sel("setDepthAttachmentPixelFormat:"), @intFromEnum(format));
+        f(self.ptr, sel("setDepthAttachmentPixelFormat:"), @backingInt(format));
     }
 
     /// Standard "over" alpha blending on color attachment 0 (source-alpha,
@@ -712,7 +712,7 @@ pub const CommandBuffer = struct {
     pub fn status(self: CommandBuffer) MTLCommandBufferStatus {
         const s = sel("status");
         const func: *const fn (id, SEL) callconv(.c) NSUInteger = @ptrCast(&objc_msgSend);
-        return @enumFromInt(func(self.ptr, s));
+        return @fromBackingInt(@intCast(func(self.ptr, s)));
     }
 
     pub fn retain(self: CommandBuffer) void {
@@ -776,14 +776,14 @@ pub const ColorAttachment = struct {
     pub fn setLoadAction(self: ColorAttachment, action: MTLLoadAction) void {
         const s = sel("setLoadAction:");
         const func: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, s, @intFromEnum(action));
+        func(self.ptr, s, @backingInt(action));
     }
 
     /// Set store action.
     pub fn setStoreAction(self: ColorAttachment, action: MTLStoreAction) void {
         const s = sel("setStoreAction:");
         const func: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, s, @intFromEnum(action));
+        func(self.ptr, s, @backingInt(action));
     }
 
     /// Set clear color.
@@ -870,19 +870,19 @@ pub const RenderCommandEncoder = struct {
     pub fn drawPrimitivesInstanced(self: RenderCommandEncoder, ptype: MTLPrimitiveType, start: NSUInteger, count: NSUInteger, instances: NSUInteger) void {
         const s = sel("drawPrimitives:vertexStart:vertexCount:instanceCount:");
         const func: *const fn (id, SEL, NSUInteger, NSUInteger, NSUInteger, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, s, @intFromEnum(ptype), start, count, instances);
+        func(self.ptr, s, @backingInt(ptype), start, count, instances);
     }
 
     pub fn drawIndexedPrimitivesInstanced(self: RenderCommandEncoder, ptype: MTLPrimitiveType, count: NSUInteger, indexType: MTLIndexType, indexBuffer: Buffer, indexOffset: NSUInteger, instances: NSUInteger) void {
         const s = sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:");
         const func: *const fn (id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, s, @intFromEnum(ptype), count, @intFromEnum(indexType), indexBuffer.ptr, indexOffset, instances);
+        func(self.ptr, s, @backingInt(ptype), count, @backingInt(indexType), indexBuffer.ptr, indexOffset, instances);
     }
 
     pub fn drawPrimitives(self: RenderCommandEncoder, ptype: MTLPrimitiveType, start: NSUInteger, count: NSUInteger) void {
         const s = sel("drawPrimitives:vertexStart:vertexCount:");
         const func: *const fn (id, SEL, NSUInteger, NSUInteger, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, s, @intFromEnum(ptype), start, count);
+        func(self.ptr, s, @backingInt(ptype), start, count);
     }
 
     /// Draw indexed primitives.
@@ -896,7 +896,7 @@ pub const RenderCommandEncoder = struct {
     ) void {
         const s = sel("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:");
         const func: *const fn (id, SEL, NSUInteger, NSUInteger, NSUInteger, id, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, s, @intFromEnum(ptype), count, @intFromEnum(indexType), indexBuffer.ptr, indexOffset);
+        func(self.ptr, s, @backingInt(ptype), count, @backingInt(indexType), indexBuffer.ptr, indexOffset);
     }
 
     /// End encoding.
@@ -966,7 +966,7 @@ pub const MetalLayer = struct {
     pub fn setPixelFormat(self: MetalLayer, format: MTLPixelFormat) void {
         const s = sel("setPixelFormat:");
         const func: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
-        func(self.ptr, s, @intFromEnum(format));
+        func(self.ptr, s, @backingInt(format));
     }
 
     /// Set drawable size.
@@ -1071,7 +1071,7 @@ pub fn createTexture2D(device: Device, format: MTLPixelFormat, width: u32, heigh
         NSUInteger,
         BOOL,
     ) callconv(.c) ?id = @ptrCast(&objc_msgSend);
-    const desc = func(desc_class, s, @intFromEnum(format), width, height, false) orelse
+    const desc = func(desc_class, s, @backingInt(format), width, height, false) orelse
         return null;
 
     const tex = msgSendId1(device.ptr, sel("newTextureWithDescriptor:"), desc) orelse
@@ -1618,7 +1618,7 @@ test "MTLViewport size" {
 
 test "MTLPixelFormat values" {
     if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(NSUInteger, 80), @intFromEnum(MTLPixelFormat.bgra8Unorm));
+    try std.testing.expectEqual(@as(NSUInteger, 80), @backingInt(MTLPixelFormat.bgra8Unorm));
 }
 
 test "IOSurface-backed texture aliases CPU writes (zero-copy scanout)" {
@@ -1687,7 +1687,7 @@ test "FrameRenderer.prepareFallbackFramebuffer uploads when generation is maxInt
     }
 
     try std.testing.expect(fr.prepareFallbackFramebuffer(&src, w, h, std.math.maxInt(u64)));
-    var out: [w * h * 4]u8 = .{0} ** (w * h * 4);
+    var out: [w * h * 4]u8 = @splat(0);
     fr.fb_texture.?.getBytes(&out, w * 4, .{ .size = .{ .width = w, .height = h } }, 0);
     try std.testing.expectEqualSlices(u8, &src, &out);
 
@@ -1696,7 +1696,7 @@ test "FrameRenderer.prepareFallbackFramebuffer uploads when generation is maxInt
     var src2: [w2 * h * 4]u8 = undefined;
     @memset(&src2, 0xA5);
     try std.testing.expect(fr.prepareFallbackFramebuffer(&src2, w2, h, std.math.maxInt(u64)));
-    var out2: [w2 * h * 4]u8 = .{0} ** (w2 * h * 4);
+    var out2: [w2 * h * 4]u8 = @splat(0);
     fr.fb_texture.?.getBytes(&out2, w2 * 4, .{ .size = .{ .width = w2, .height = h } }, 0);
     try std.testing.expectEqualSlices(u8, &src2, &out2);
 }
@@ -1732,7 +1732,7 @@ test "FrameRenderer.prepareCursorTexture uploads when generation is maxInt(u64)"
         .generation = std.math.maxInt(u64),
     }) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(w, placement.width);
-    var out: [w * h * 4]u8 = .{0} ** (w * h * 4);
+    var out: [w * h * 4]u8 = @splat(0);
     fr.cursor_texture.?.getBytes(&out, w * 4, .{ .size = .{ .width = w, .height = h } }, 0);
     try std.testing.expectEqualSlices(u8, &pixels, &out);
 
@@ -1752,7 +1752,7 @@ test "FrameRenderer.prepareCursorTexture uploads when generation is maxInt(u64)"
         .generation = std.math.maxInt(u64),
     }) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(w2, placement2.width);
-    var out2: [w2 * h2 * 4]u8 = .{0} ** (w2 * h2 * 4);
+    var out2: [w2 * h2 * 4]u8 = @splat(0);
     fr.cursor_texture.?.getBytes(&out2, w2 * 4, .{ .size = .{ .width = w2, .height = h2 } }, 0);
     try std.testing.expectEqualSlices(u8, &pixels2, &out2);
 }
@@ -1767,7 +1767,7 @@ test "FrameRenderer.prepareFallbackFramebuffer rejects overflowing dimensions" {
     var fr = FrameRenderer.init(device.ptr, device.ptr, queue.ptr);
     defer fr.deinit();
 
-    const dummy = [_]u8{0} ** 16;
+    const dummy = @as([16]u8, @splat(0));
     try std.testing.expect(!fr.prepareFallbackFramebuffer(&dummy, 0x8000_0000, 0x8000_0000, 1));
     try std.testing.expect(!fr.prepareFallbackFramebuffer(&dummy, 0xFFFF_FFFF, 0xFFFF_FFFF, 2));
     try std.testing.expect(fr.fb_texture == null);

@@ -20,12 +20,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
-const c = @cImport({
-    @cInclude("dirent.h");
-    @cInclude("fcntl.h");
-    @cInclude("sys/stat.h");
-    @cInclude("unistd.h");
-});
+const c = @import("p9_c");
 
 extern "c" fn fdopendir(fd: std.c.fd_t) ?*std.c.DIR;
 extern "c" fn rewinddir(dir: *std.c.DIR) void;

@@ -432,8 +432,8 @@ pub const Console = struct {
     /// Handle MMIO read.
     pub fn read(self: *Console, offset: u12) u32 {
         // Config space starts at 0x100
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
@@ -441,12 +441,12 @@ pub const Console = struct {
     /// Handle MMIO write.
     pub fn write(self: *Console, offset: u12, value: u32) void {
         // Config space starts at 0x100
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            self.writeConfig(offset - @intFromEnum(mmio.Reg.config), value);
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            self.writeConfig(offset - @backingInt(mmio.Reg.config), value);
             return;
         }
         self.transport.write(offset, value);
-        self.rx_ready.store(self.transport.queues[@intFromEnum(QueueIdx.receive)].ready, .release);
+        self.rx_ready.store(self.transport.queues[@backingInt(QueueIdx.receive)].ready, .release);
     }
 
     fn readConfig(self: *Console, offset: u12) u32 {
@@ -501,7 +501,7 @@ pub const Console = struct {
     /// Queue a host→guest control message (delivered via control-rx).
     fn queueCtrl(self: *Console, id: u32, event: ControlEvent, value: u16, payload: []const u8) void {
         var pending = PendingCtrl{
-            .msg = .{ .id = id, .event = @intFromEnum(event), .value = value },
+            .msg = .{ .id = id, .event = @backingInt(event), .value = value },
         };
         const n = @min(payload.len, pending.payload.len);
         @memcpy(pending.payload[0..n], payload[0..n]);
@@ -511,7 +511,7 @@ pub const Console = struct {
 
     /// Guest→host control messages (queue 3): the multiport handshake.
     fn processControlTx(self: *Console) void {
-        const qidx = @intFromEnum(QueueIdx.control_transmit);
+        const qidx = @backingInt(QueueIdx.control_transmit);
         const qc = self.transport.queues[qidx];
         if (qc.num > QUEUE_SIZE) return;
         const memory = self.guest_memory orelse return;
@@ -556,7 +556,7 @@ pub const Console = struct {
     }
 
     fn handleControlMsg(self: *Console, msg: ControlMsg) void {
-        switch (@as(ControlEvent, @enumFromInt(msg.event))) {
+        switch (@as(ControlEvent, @fromBackingInt(@intCast(msg.event)))) {
             .device_ready => {
                 if (msg.value != 1) return;
                 // Announce every port (0 = the console, 1..N = named).
@@ -592,7 +592,7 @@ pub const Console = struct {
     /// Host→guest control messages (queue 2): one message per buffer.
     fn processControlRx(self: *Console) void {
         if (self.ctrl_pending.items.len == 0) return;
-        const qidx = @intFromEnum(QueueIdx.control_receive);
+        const qidx = @backingInt(QueueIdx.control_receive);
         const qc = self.transport.queues[qidx];
         if (qc.num > QUEUE_SIZE) return;
         const memory = self.guest_memory orelse return;
@@ -800,7 +800,7 @@ pub const Console = struct {
 
     fn processReceiveQueue(self: *Console) void {
         if (!self.input_buffer.hasPending()) return;
-        const qc = self.transport.queues[@intFromEnum(QueueIdx.receive)];
+        const qc = self.transport.queues[@backingInt(QueueIdx.receive)];
         if (qc.num > QUEUE_SIZE) return;
         const memory = self.guest_memory orelse return;
         var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
@@ -884,7 +884,7 @@ pub const Console = struct {
     /// Called from the vCPU loop so all guest-memory access stays on one
     /// thread.
     pub fn pollReceive(self: *Console) void {
-        self.rx_ready.store(self.transport.queues[@intFromEnum(QueueIdx.receive)].ready, .release);
+        self.rx_ready.store(self.transport.queues[@backingInt(QueueIdx.receive)].ready, .release);
         self.processReceiveQueue();
         if (self.ports.len > 0) {
             self.processControlRx();
@@ -896,7 +896,7 @@ pub const Console = struct {
     pub fn debugState(self: *Console) void {
         const get_mem = self.guest_memory orelse return;
         for ([_]QueueIdx{ .receive, .transmit }) |qi| {
-            const qc = self.transport.queues[@intFromEnum(qi)];
+            const qc = self.transport.queues[@backingInt(qi)];
             var avail_idx: u16 = 0;
             var used_idx: u16 = 0;
             if (qc.ready) {
@@ -908,7 +908,7 @@ pub const Console = struct {
                 }
             }
             log.debug("q{}: ready={} num={} avail_idx={} used_idx={} last_avail={} desc=0x{x}", .{
-                @intFromEnum(qi),                                                           qc.ready,     qc.num, avail_idx, used_idx,
+                @backingInt(qi),                                                            qc.ready,     qc.num, avail_idx, used_idx,
                 if (qi == .transmit) self.transmit_last_avail else self.receive_last_avail, qc.desc_addr,
             });
         }
@@ -916,7 +916,7 @@ pub const Console = struct {
 
     /// Debug: check if TX queue has pending data.
     pub fn hasPendingTx(self: *Console) bool {
-        const qc = self.transport.queues[@intFromEnum(QueueIdx.transmit)];
+        const qc = self.transport.queues[@backingInt(QueueIdx.transmit)];
         if (!qc.ready or qc.num == 0) return false;
         const get_mem = self.guest_memory orelse return false;
         const avail_ring = get_mem.get(qc.driver_addr, 6) orelse return false;
@@ -927,7 +927,7 @@ pub const Console = struct {
     fn processTransmitQueue(self: *Console) void {
         self.flushTx();
         // Get queue config from transport
-        const qc = self.transport.queues[@intFromEnum(QueueIdx.transmit)];
+        const qc = self.transport.queues[@backingInt(QueueIdx.transmit)];
         if (qc.num > QUEUE_SIZE) return;
         const memory = self.guest_memory orelse return;
         var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
@@ -995,11 +995,11 @@ test "Console init" {
     defer console.deinit();
 
     // Check magic value
-    const magic = console.read(@intFromEnum(mmio.Reg.magic));
+    const magic = console.read(@backingInt(mmio.Reg.magic));
     try std.testing.expectEqual(mmio.MAGIC, magic);
 
     // Check device ID
-    const device_id = console.read(@intFromEnum(mmio.Reg.device_id));
+    const device_id = console.read(@backingInt(mmio.Reg.device_id));
     try std.testing.expectEqual(@as(u32, 3), device_id);
 
     // No ports: plain 2-queue console without MULTIPORT.
@@ -1012,7 +1012,7 @@ test "Console config read" {
     defer console.deinit();
 
     // Read cols (offset 0x100)
-    const cols = console.read(@intFromEnum(mmio.Reg.config));
+    const cols = console.read(@backingInt(mmio.Reg.config));
     // cols=80, rows=25 → 0x00190050 in little-endian as u32
     try std.testing.expectEqual(@as(u32, 80 | (25 << 16)), cols);
 }
@@ -1022,7 +1022,7 @@ test "Console resize updates dimensions and signals config change" {
     defer console.deinit();
 
     console.setInitialSize(100, 30);
-    const config = console.read(@intFromEnum(mmio.Reg.config));
+    const config = console.read(@backingInt(mmio.Reg.config));
     try std.testing.expectEqual(@as(u32, 100 | (30 << 16)), config);
     try std.testing.expectEqual(@as(u32, 0), console.transport.config_generation);
 
@@ -1115,8 +1115,8 @@ test "Console advertises a queue maximum its ring processing accepts" {
 
     var qidx: u32 = 0;
     while (qidx < console.transport.queues.len) : (qidx += 1) {
-        console.transport.write(@intFromEnum(mmio.Reg.queue_sel), qidx);
-        const max = console.transport.read(@intFromEnum(mmio.Reg.queue_num_max));
+        console.transport.write(@backingInt(mmio.Reg.queue_sel), qidx);
+        const max = console.transport.read(@backingInt(mmio.Reg.queue_num_max));
         try std.testing.expectEqual(@as(u32, Console.QUEUE_SIZE), max);
     }
 }
@@ -1128,7 +1128,7 @@ test "Console rejects guest avail jumps larger than the queue" {
     console.setGuestMemory(TestMem.get);
 
     const tx_base: u64 = 0x1000;
-    setupTestQueue(console, @intFromEnum(QueueIdx.transmit), tx_base);
+    setupTestQueue(console, @backingInt(QueueIdx.transmit), tx_base);
     const avail = TestMem.get(tx_base + 0x400, 6).?;
     std.mem.writeInt(u16, avail[2..4], 9, .little);
 
@@ -1187,7 +1187,7 @@ test "Console multiport: handshake announces and names ports" {
     }
 
     // Guest sends DEVICE_READY(value=1) on control-tx.
-    const ready = ControlMsg{ .id = 0, .event = @intFromEnum(ControlEvent.device_ready), .value = 1 };
+    const ready = ControlMsg{ .id = 0, .event = @backingInt(ControlEvent.device_ready), .value = 1 };
     @memcpy(TestMem.get(0x7000, 8).?, std.mem.asBytes(&ready));
     writeTestDesc(CTRL_TX, 0, 0x7000, 8, 0);
     pushTestAvail(CTRL_TX, 0);
@@ -1198,13 +1198,13 @@ test "Console multiport: handshake announces and names ports" {
     try std.testing.expectEqual(@as(u16, 2), testUsedIdx(CTRL_RX));
     const add0 = std.mem.bytesToValue(ControlMsg, TestMem.get(0x8000, 8).?[0..8]);
     const add1 = std.mem.bytesToValue(ControlMsg, TestMem.get(0x8040, 8).?[0..8]);
-    try std.testing.expectEqual(@intFromEnum(ControlEvent.device_add), add0.event);
+    try std.testing.expectEqual(@backingInt(ControlEvent.device_add), add0.event);
     try std.testing.expectEqual(@as(u32, 0), add0.id);
     try std.testing.expectEqual(@as(u32, 1), add1.id);
 
     // Guest reports PORT_READY for port 1: expect PORT_NAME (with the
     // name as payload) then PORT_OPEN.
-    const port_ready = ControlMsg{ .id = 1, .event = @intFromEnum(ControlEvent.port_ready), .value = 1 };
+    const port_ready = ControlMsg{ .id = 1, .event = @backingInt(ControlEvent.port_ready), .value = 1 };
     @memcpy(TestMem.get(0x7100, 8).?, std.mem.asBytes(&port_ready));
     writeTestDesc(CTRL_TX, 1, 0x7100, 8, 0);
     pushTestAvail(CTRL_TX, 1);
@@ -1213,15 +1213,15 @@ test "Console multiport: handshake announces and names ports" {
 
     try std.testing.expectEqual(@as(u16, 4), testUsedIdx(CTRL_RX));
     const name_msg = std.mem.bytesToValue(ControlMsg, TestMem.get(0x8080, 8).?[0..8]);
-    try std.testing.expectEqual(@intFromEnum(ControlEvent.port_name), name_msg.event);
+    try std.testing.expectEqual(@backingInt(ControlEvent.port_name), name_msg.event);
     const name = TestMem.get(0x8080 + 8, 22).?;
     try std.testing.expectEqualStrings("org.qemu.guest_agent.0", name);
     const open_msg = std.mem.bytesToValue(ControlMsg, TestMem.get(0x80C0, 8).?[0..8]);
-    try std.testing.expectEqual(@intFromEnum(ControlEvent.port_open), open_msg.event);
+    try std.testing.expectEqual(@backingInt(ControlEvent.port_open), open_msg.event);
     try std.testing.expectEqual(@as(u16, 1), open_msg.value);
 
     // Guest opens the port; both data directions flow.
-    const opened = ControlMsg{ .id = 1, .event = @intFromEnum(ControlEvent.port_open), .value = 1 };
+    const opened = ControlMsg{ .id = 1, .event = @backingInt(ControlEvent.port_open), .value = 1 };
     @memcpy(TestMem.get(0x7200, 8).?, std.mem.asBytes(&opened));
     writeTestDesc(CTRL_TX, 2, 0x7200, 8, 0);
     pushTestAvail(CTRL_TX, 2);
@@ -1272,7 +1272,7 @@ test "Console buffers emerg_wr and coalesces TX descriptors into one callback" {
     console.setOutputCallback(Output.initRaw(Capture.onOut, &cap));
 
     // EMERG_WRITE buffers until '\n' or flushTx().
-    const emerg_off = @intFromEnum(mmio.Reg.config) + @offsetOf(Config, "emerg_wr");
+    const emerg_off = @backingInt(mmio.Reg.config) + @offsetOf(Config, "emerg_wr");
     for ("boot\n") |ch| console.write(emerg_off, ch);
     try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
     try std.testing.expectEqualStrings("boot\n", cap.buf[0..cap.len]);
@@ -1287,7 +1287,7 @@ test "Console buffers emerg_wr and coalesces TX descriptors into one callback" {
     cap.len = 0;
     @memset(&TestMem.mem, 0);
     console.setGuestMemory(TestMem.get);
-    setupTestQueue(console, @intFromEnum(QueueIdx.transmit), 0x1000);
+    setupTestQueue(console, @backingInt(QueueIdx.transmit), 0x1000);
     const chunks = [_][]const u8{ "one ", "two ", "three ", "four" };
     for (chunks, 0..) |chunk, i| {
         const addr: u64 = 0x4000 + @as(u64, i) * 64;
@@ -1318,10 +1318,10 @@ test "Console flushes buffered emerg_wr before draining virtio TX queue" {
     console.setOutputCallback(Output.initRaw(Capture.onOut, &cap));
     @memset(&TestMem.mem, 0);
     console.setGuestMemory(TestMem.get);
-    setupTestQueue(console, @intFromEnum(QueueIdx.transmit), 0x1000);
+    setupTestQueue(console, @backingInt(QueueIdx.transmit), 0x1000);
 
     // Partial prompt written via emerg_wr without '\n'.
-    const emerg_off = @intFromEnum(mmio.Reg.config) + @offsetOf(Config, "emerg_wr");
+    const emerg_off = @backingInt(mmio.Reg.config) + @offsetOf(Config, "emerg_wr");
     for ("early> ") |ch| console.write(emerg_off, ch);
     try std.testing.expectEqual(@as(usize, 0), cap.len);
 
@@ -1382,15 +1382,15 @@ test "Console EVENT_IDX RX queues re-check avail.idx after setAvailEvent on conc
     defer console.deinit();
 
     // Negotiate EVENT_IDX.
-    console.write(@intFromEnum(mmio.Reg.driver_features_sel), 0);
-    console.write(@intFromEnum(mmio.Reg.driver_features), @truncate(ring.Features.EVENT_IDX));
+    console.write(@backingInt(mmio.Reg.driver_features_sel), 0);
+    console.write(@backingInt(mmio.Reg.driver_features), @truncate(ring.Features.EVENT_IDX));
 
     var race = RaceMem{};
     console.setGuestMemory(GuestMemory.bind(RaceMem, &race, RaceMem.get));
 
     // 1. Primary receiveq (queue 0): 8 bytes queued across two 4-byte buffers.
     const RX0: u64 = 0x1000;
-    setupTestQueue(console, @intFromEnum(QueueIdx.receive), RX0);
+    setupTestQueue(console, @backingInt(QueueIdx.receive), RX0);
     race.initFirstDesc(RX0, 0x4000, 4);
     race.trigger_addr = 0x4000;
     race.ring_base = RX0;
@@ -1407,7 +1407,7 @@ test "Console EVENT_IDX RX queues re-check avail.idx after setAvailEvent on conc
 
     // 2. Control RX (queue 2): 2 control messages across two 64-byte buffers.
     const CTRL_RX: u64 = 0x2000;
-    setupTestQueue(console, @intFromEnum(QueueIdx.control_receive), CTRL_RX);
+    setupTestQueue(console, @backingInt(QueueIdx.control_receive), CTRL_RX);
     race.posted_concurrent = false;
     race.guest_kicked = false;
     race.initFirstDesc(CTRL_RX, 0x5000, 64);
@@ -1500,7 +1500,7 @@ test "Console TX rejects cyclic 34 MiB chain without overflow, skips writable de
     const desc_addr: u64 = 0x0000;
     const avail_addr: u64 = 0x1000;
     const used_addr: u64 = 0x2000;
-    console.transport.queues[@intFromEnum(QueueIdx.transmit)] = .{
+    console.transport.queues[@backingInt(QueueIdx.transmit)] = .{
         .num = Console.QUEUE_SIZE,
         .ready = true,
         .desc_addr = desc_addr,

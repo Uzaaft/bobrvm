@@ -451,7 +451,7 @@ pub fn sourceAddress(frame: []const u8, mac: [6]u8) ?u32 {
 
 test "shared address discovery bounds frames and matches the guest MAC" {
     const mac = [6]u8{ 2, 1, 2, 3, 4, 5 };
-    var frame = [_]u8{0} ** 42;
+    var frame = @as([42]u8, @splat(0));
     @memcpy(frame[6..12], &mac);
     @memcpy(frame[12..20], &[_]u8{ 8, 6, 0, 1, 8, 0, 6, 4 });
     @memcpy(frame[22..28], &mac);
@@ -473,7 +473,7 @@ test "shared identities are stable, local, and distinct" {
 
 test "shared IPv4 discovery rejects unspecified and truncated datagrams" {
     const mac = [6]u8{ 2, 1, 2, 3, 4, 5 };
-    var frame = [_]u8{0} ** 34;
+    var frame = @as([34]u8, @splat(0));
     @memcpy(frame[6..12], &mac);
     frame[12] = 8;
     frame[14] = 0x45;
@@ -524,7 +524,7 @@ test "shared receive fills RX pool and recycles rejected datagrams without alloc
             .cancel = callback.Handler1(Harness, ReceiveLease, void, Harness.cancel).bind(&harness),
         },
     };
-    var frame = [_]u8{0xA5} ** (protocol.frame_bytes_max + 2);
+    var frame = @as([(protocol.frame_bytes_max + 2)]u8, @splat(0xA5));
     for ([_]usize{ 0, 13, protocol.frame_bytes_max + 1, frame.len }) |length| {
         const sent = std.c.send(sockets[1], &frame, length, 0);
         try std.testing.expectEqual(@as(isize, @intCast(length)), sent);
@@ -695,7 +695,7 @@ test "shared receiveBatch drains multiple datagrams with single batch commit and
     };
 
     // Enqueue 12 valid frames interleaved with 2 invalid frames (too short & too long).
-    var buf = [_]u8{0} ** (protocol.frame_bytes_max + 2);
+    var buf = @as([(protocol.frame_bytes_max + 2)]u8, @splat(0));
     for (0..12) |i| {
         if (i == 3) {
             try std.testing.expectEqual(@as(isize, 13), std.c.send(sockets[1], &buf, 13, 0));

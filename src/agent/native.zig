@@ -82,7 +82,7 @@ pub const Native = struct {
     send: Send,
     advertised_capabilities: u64,
     status_value: std.atomic.Value(u8) = std.atomic.Value(u8).init(
-        @intFromEnum(Status.disconnected),
+        @backingInt(Status.disconnected),
     ),
     guest_capabilities: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
     transfer_mutex: std.Io.Mutex = .init,
@@ -117,7 +117,7 @@ pub const Native = struct {
     }
 
     pub fn status(self: *const Native) Status {
-        return @enumFromInt(self.status_value.load(.acquire));
+        return @fromBackingInt(@intCast(self.status_value.load(.acquire)));
     }
 
     pub fn capabilities(self: *const Native) u64 {
@@ -125,7 +125,7 @@ pub const Native = struct {
     }
 
     pub fn begin(self: *Native) void {
-        self.status_value.store(@intFromEnum(Status.connecting), .release);
+        self.status_value.store(@backingInt(Status.connecting), .release);
         self.sendCapabilities(.hello);
     }
 
@@ -202,7 +202,7 @@ pub const Native = struct {
         var remaining = data;
         while (true) {
             const frame = self.decoder.feed(remaining) catch {
-                self.status_value.store(@intFromEnum(Status.protocol_error), .release);
+                self.status_value.store(@backingInt(Status.protocol_error), .release);
                 return;
             } orelse return;
             remaining = &.{};
@@ -214,7 +214,7 @@ pub const Native = struct {
         switch (frame.kind) {
             .hello, .hello_ack => {
                 if (frame.payload.len != @sizeOf(u64)) {
-                    self.status_value.store(@intFromEnum(Status.protocol_error), .release);
+                    self.status_value.store(@backingInt(Status.protocol_error), .release);
                     return;
                 }
                 const guest_caps = std.mem.readInt(u64, frame.payload[0..8], .little);
@@ -223,7 +223,7 @@ pub const Native = struct {
                     negotiated,
                     .release,
                 );
-                self.status_value.store(@intFromEnum(Status.ready), .release);
+                self.status_value.store(@backingInt(Status.ready), .release);
                 if (frame.kind == .hello) self.sendCapabilities(.hello_ack);
                 if (negotiated & Capability.clipboard != 0 and
                     self.request_host_clipboard != null)
@@ -458,7 +458,7 @@ test "native agent handshake records guest capabilities and acknowledges hello" 
     try testing.expectEqual(Capability.file_transfer, agent.capabilities());
     try testing.expectEqual(encoded.len, Sent.len);
     try testing.expectEqual(
-        @intFromEnum(MessageKind.hello_ack),
+        @backingInt(MessageKind.hello_ack),
         std.mem.readInt(u16, Sent.bytes[6..8], .little),
     );
 }
@@ -475,7 +475,7 @@ test "native file transfer waits for each guest acknowledgement" {
         }
 
         fn kind() MessageKind {
-            return @enumFromInt(std.mem.readInt(u16, bytes[6..8], .little));
+            return @fromBackingInt(@intCast(std.mem.readInt(u16, bytes[6..8], .little)));
         }
 
         fn requestId() u64 {

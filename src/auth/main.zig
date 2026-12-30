@@ -42,7 +42,7 @@ pub const Request = struct {
         if (!validPrincipal(request.principal)) return error.InvalidAuthenticationRequest;
         const encoded_len = header_bytes + request.principal.len;
         if (output.len < encoded_len) return error.BufferTooSmall;
-        output[0] = @intFromEnum(request.operation);
+        output[0] = @backingInt(request.operation);
         output[1] = @intCast(request.principal.len);
         @memcpy(output[header_bytes..encoded_len], request.principal);
         return output[0..encoded_len];
@@ -51,8 +51,8 @@ pub const Request = struct {
     pub fn decode(payload: []const u8) CodecError!Request {
         if (payload.len < header_bytes) return error.InvalidAuthenticationRequest;
         const operation: Operation = switch (payload[0]) {
-            @intFromEnum(Operation.bind) => .bind,
-            @intFromEnum(Operation.authenticate) => .authenticate,
+            @backingInt(Operation.bind) => .bind,
+            @backingInt(Operation.authenticate) => .authenticate,
             else => return error.InvalidAuthenticationRequest,
         };
         const principal_len: usize = payload[1];
@@ -68,19 +68,19 @@ pub const Request = struct {
 pub const Response = struct {
     pub fn encode(output: []u8, result: Result) CodecError![]u8 {
         if (output.len < 1) return error.BufferTooSmall;
-        output[0] = @intFromEnum(result);
+        output[0] = @backingInt(result);
         return output[0..1];
     }
 
     pub fn decode(payload: []const u8) CodecError!Result {
         if (payload.len != 1) return error.InvalidAuthenticationResult;
         return switch (payload[0]) {
-            @intFromEnum(Result.success) => .success,
-            @intFromEnum(Result.no_match) => .no_match,
-            @intFromEnum(Result.cancelled) => .cancelled,
-            @intFromEnum(Result.unavailable) => .unavailable,
-            @intFromEnum(Result.locked) => .locked,
-            @intFromEnum(Result.failed) => .failed,
+            @backingInt(Result.success) => .success,
+            @backingInt(Result.no_match) => .no_match,
+            @backingInt(Result.cancelled) => .cancelled,
+            @backingInt(Result.unavailable) => .unavailable,
+            @backingInt(Result.locked) => .locked,
+            @backingInt(Result.failed) => .failed,
             else => error.InvalidAuthenticationResult,
         };
     }

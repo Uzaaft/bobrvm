@@ -148,7 +148,7 @@ pub const DisplayOne = extern struct {
 /// Display info response.
 pub const DisplayInfoResp = extern struct {
     header: CtrlHeader,
-    pmodes: [16]DisplayOne = [_]DisplayOne{.{}} ** 16,
+    pmodes: [16]DisplayOne = @as([16]DisplayOne, @splat(.{})),
 };
 
 pub const ResourceCreate2D = extern struct {
@@ -369,7 +369,7 @@ pub const CtxCreate = extern struct {
     header: CtrlHeader,
     nlen: u32,
     context_init: u32,
-    debug_name: [64]u8 = [_]u8{0} ** 64,
+    debug_name: [64]u8 = @as([64]u8, @splat(0)),
 };
 
 pub const CtxResource = extern struct {
@@ -451,7 +451,7 @@ pub const RespEdid = extern struct {
     header: CtrlHeader,
     size: u32,
     _padding: u32 = 0,
-    edid: [1024]u8 = [_]u8{0} ** 1024,
+    edid: [1024]u8 = @as([1024]u8, @splat(0)),
 };
 
 /// Synthesize a minimal EDID 1.4 base block whose preferred (detailed)
@@ -1161,15 +1161,15 @@ pub const Gpu = struct {
     // =========================================================================
 
     pub fn read(self: *Gpu, offset: u12) u32 {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
 
     pub fn write(self: *Gpu, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            self.writeConfig(offset - @intFromEnum(mmio.Reg.config), value);
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            self.writeConfig(offset - @backingInt(mmio.Reg.config), value);
             return;
         }
         self.transport.write(offset, value);
@@ -1274,7 +1274,7 @@ pub const Gpu = struct {
     fn handleCursorCommand(self: *Gpu, req: []const u8) void {
         if (req.len < @sizeOf(UpdateCursor)) return;
         const cmd = std.mem.bytesToValue(UpdateCursor, req[0..@sizeOf(UpdateCursor)]);
-        const cmd_type: CmdType = @enumFromInt(cmd.header.type);
+        const cmd_type: CmdType = @fromBackingInt(@intCast(cmd.header.type));
 
         self.scanout_mutex.lockUncancelable(global.io());
         var changed = false;
@@ -1316,7 +1316,7 @@ pub const Gpu = struct {
         if (req.len < @sizeOf(CtrlHeader) or resp.len < @sizeOf(CtrlHeader)) return 0;
 
         const header = std.mem.bytesToValue(CtrlHeader, req[0..@sizeOf(CtrlHeader)]);
-        const cmd_type: CmdType = @enumFromInt(header.type);
+        const cmd_type: CmdType = @fromBackingInt(@intCast(header.type));
         const commands = self.control_commands.fetchAdd(1, .release);
         if (commands == 0) {
             log.info("first control command: opcode=0x{x}", .{header.type});
@@ -1418,12 +1418,12 @@ pub const Gpu = struct {
             },
         }
         if (trace_commands.load(.acquire) == 1) {
-            log.debug("gpu cmd 0x{x} -> 0x{x}", .{ header.type, @intFromEnum(resp_type) });
+            log.debug("gpu cmd 0x{x} -> 0x{x}", .{ header.type, @backingInt(resp_type) });
         }
 
         // Write the response header (payload responses already wrote
         // theirs and set resp_len).
-        var resp_header = CtrlHeader{ .type = @intFromEnum(resp_type) };
+        var resp_header = CtrlHeader{ .type = @backingInt(resp_type) };
         if ((header.flags & FLAG_FENCE) != 0) {
             resp_header.flags = FLAG_FENCE;
             resp_header.fence_id = header.fence_id;
@@ -1437,7 +1437,7 @@ pub const Gpu = struct {
         if (resp.len < @sizeOf(DisplayInfoResp)) return .resp_err_unspec;
 
         var info = DisplayInfoResp{
-            .header = .{ .type = @intFromEnum(CmdType.resp_ok_display_info) },
+            .header = .{ .type = @backingInt(CmdType.resp_ok_display_info) },
         };
         info.pmodes[0] = .{
             .r = .{ .width = self.display_width, .height = self.display_height },
@@ -1455,7 +1455,7 @@ pub const Gpu = struct {
         if (cmd.scanout != 0) return .resp_err_invalid_scanout_id;
 
         var edid_resp = RespEdid{
-            .header = .{ .type = @intFromEnum(CmdType.resp_ok_edid) },
+            .header = .{ .type = @backingInt(CmdType.resp_ok_edid) },
             .size = 128,
         };
         buildEdid(self.display_width, self.display_height, edid_resp.edid[0..128]);
@@ -2069,7 +2069,7 @@ pub const Gpu = struct {
         const cmd = std.mem.bytesToValue(GetCapsetInfo, req[0..@sizeOf(GetCapsetInfo)]);
 
         var info = CapsetInfoResp{
-            .header = .{ .type = @intFromEnum(CmdType.resp_ok_capset_info) },
+            .header = .{ .type = @backingInt(CmdType.resp_ok_capset_info) },
             .capset_id = 0,
             .capset_max_version = 0,
             .capset_max_size = 0,
@@ -2275,7 +2275,7 @@ pub const Gpu = struct {
             }
             self.venus_mappings.put(cmd.resource_id, .{ .pa = guest_pa, .size = map_size }) catch {};
 
-            var info = MapInfoResp{ .header = .{ .type = @intFromEnum(CmdType.resp_ok_map_info) }, .map_info = 1 }; // 1 = VIRTIO_GPU_MAP_CACHE_CACHED
+            var info = MapInfoResp{ .header = .{ .type = @backingInt(CmdType.resp_ok_map_info) }, .map_info = 1 }; // 1 = VIRTIO_GPU_MAP_CACHE_CACHED
             @memcpy(resp[0..@sizeOf(MapInfoResp)], std.mem.asBytes(&info));
             resp_len.* = @sizeOf(MapInfoResp);
             return .resp_ok_map_info;
@@ -2377,14 +2377,14 @@ pub const Gpu = struct {
         {
             return .resp_err_invalid_resource_id;
         }
-        if (cmd.width == 0 or cmd.target > @intFromEnum(virgl.context.ResourceTarget.texture_cube_array) or
+        if (cmd.width == 0 or cmd.target > @backingInt(virgl.context.ResourceTarget.texture_cube_array) or
             cmd.last_level > 15 or !validSampleCount(cmd.nr_samples))
         {
             return .resp_err_invalid_parameter;
         }
-        const target: virgl.context.ResourceTarget = @enumFromInt(
+        const target: virgl.context.ResourceTarget = @fromBackingInt(@intCast(
             @as(u8, @truncate(cmd.target)),
-        );
+        ));
         if (target != .buffer and
             (cmd.width > MAX_RESOURCE_DIM or cmd.height == 0 or
                 cmd.height > MAX_RESOURCE_DIM or cmd.depth == 0 or
@@ -2404,7 +2404,7 @@ pub const Gpu = struct {
         self.gpu_device.createResourceRecord(.{
             .handle = cmd.resource_id,
             .target = target,
-            .format = @enumFromInt(cmd.format),
+            .format = @fromBackingInt(@intCast(cmd.format)),
             .width = cmd.width,
             .height = cmd.height,
             .depth = cmd.depth,
@@ -2533,10 +2533,10 @@ test "Gpu init" {
     const gpu = try Gpu.init(testing.allocator, false);
     defer gpu.deinit();
 
-    const magic = gpu.read(@intFromEnum(mmio.Reg.magic));
+    const magic = gpu.read(@backingInt(mmio.Reg.magic));
     try testing.expectEqual(mmio.MAGIC, magic);
 
-    const device_id = gpu.read(@intFromEnum(mmio.Reg.device_id));
+    const device_id = gpu.read(@backingInt(mmio.Reg.device_id));
     try testing.expectEqual(@as(u32, 16), device_id);
 }
 
@@ -2544,7 +2544,7 @@ test "Gpu config read" {
     const gpu = try Gpu.init(testing.allocator, false);
     defer gpu.deinit();
 
-    const num_scanouts = gpu.read(@intFromEnum(mmio.Reg.config) + 8);
+    const num_scanouts = gpu.read(@backingInt(mmio.Reg.config) + 8);
     try testing.expectEqual(@as(u32, 1), num_scanouts);
 }
 
@@ -2582,7 +2582,7 @@ test "Gpu resource lifecycle via direct command calls" {
 
     // Create a 4x2 resource
     const create = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 1,
         .format = 2, // XRGB8888
         .width = 4,
@@ -2596,7 +2596,7 @@ test "Gpu resource lifecycle via direct command calls" {
 
     // Scanout it
     const scan = SetScanout{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout) },
         .r = .{ .width = 4, .height = 2 },
         .scanout_id = 0,
         .resource_id = 1,
@@ -2607,7 +2607,7 @@ test "Gpu resource lifecycle via direct command calls" {
 
     // Unref clears scanout
     const unref = ResourceUnref{
-        .header = .{ .type = @intFromEnum(CmdType.resource_unref) },
+        .header = .{ .type = @backingInt(CmdType.resource_unref) },
         .resource_id = 1,
     };
     resp = gpu.cmdResourceUnref(std.mem.asBytes(&unref));
@@ -2625,7 +2625,7 @@ test "Gpu rejects 2D resources above configured memory" {
     defer gpu.deinit();
 
     const create = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 1,
         .format = 2,
         .width = Gpu.MAX_RESOURCE_DIM,
@@ -2643,7 +2643,7 @@ test "virgl capset info and submit decode" {
 
     // Capset info for index 1 (virgl2)
     const info_req = GetCapsetInfo{
-        .header = .{ .type = @intFromEnum(CmdType.get_capset_info) },
+        .header = .{ .type = @backingInt(CmdType.get_capset_info) },
         .capset_index = 1,
     };
     var resp_buf: [64]u8 = undefined;
@@ -2655,12 +2655,12 @@ test "virgl capset info and submit decode" {
     try testing.expectEqual(CAPS_V2_SIZE, info.capset_max_size);
 
     // Context create via header ctx_id (no request body = legacy virgl path)
-    const hdr = CtrlHeader{ .type = @intFromEnum(CmdType.ctx_create), .ctx_id = 7 };
+    const hdr = CtrlHeader{ .type = @backingInt(CmdType.ctx_create), .ctx_id = 7 };
     try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdCtxCreate(hdr, &.{}));
     try testing.expect(gpu.gpu_device.contexts.contains(7));
 
     const create_2d = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 9,
         .format = 2,
         .width = 4,
@@ -2671,7 +2671,7 @@ test "virgl capset info and submit decode" {
         gpu.cmdResourceCreate2D(std.mem.asBytes(&create_2d)),
     );
     const context_resource = CtxResource{
-        .header = .{ .type = @intFromEnum(CmdType.ctx_attach_resource), .ctx_id = 7 },
+        .header = .{ .type = @backingInt(CmdType.ctx_attach_resource), .ctx_id = 7 },
         .resource_id = 9,
     };
     try testing.expectEqual(
@@ -2709,10 +2709,10 @@ test "3D resources are bounded, charged, and released" {
     if (!gpu.virgl_enabled) return error.SkipZigTest;
 
     var create = ResourceCreate3D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_3d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_3d) },
         .resource_id = 41,
-        .target = @intFromEnum(virgl.context.ResourceTarget.buffer),
-        .format = @intFromEnum(virgl.protocol.Format.r8_unorm),
+        .target = @backingInt(virgl.context.ResourceTarget.buffer),
+        .format = @backingInt(virgl.protocol.Format.r8_unorm),
         .bind = 1 << 4,
         .width = 4096,
         .height = 1,
@@ -2730,7 +2730,7 @@ test "3D resources are bounded, charged, and released" {
     try testing.expectEqual(@as(u64, 4096), gpu.resource3d_bytes.get(41).?);
 
     const unref = ResourceUnref{
-        .header = .{ .type = @intFromEnum(CmdType.resource_unref) },
+        .header = .{ .type = @backingInt(CmdType.resource_unref) },
         .resource_id = 41,
     };
     try testing.expectEqual(
@@ -2781,7 +2781,7 @@ test "transfer_to_host_2d full and partial paths match guest backing" {
 
     // create_2d
     const create = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 1,
         .format = 2,
         .width = w,
@@ -2793,7 +2793,7 @@ test "transfer_to_host_2d full and partial paths match guest backing" {
     const AttachMsg = extern struct { hdr: ResourceAttachBacking, entry: MemEntry };
     const attach = AttachMsg{
         .hdr = .{
-            .header = .{ .type = @intFromEnum(CmdType.resource_attach_backing) },
+            .header = .{ .type = @backingInt(CmdType.resource_attach_backing) },
             .resource_id = 1,
             .nr_entries = 1,
         },
@@ -2813,7 +2813,7 @@ test "transfer_to_host_2d full and partial paths match guest backing" {
 
     // full-surface transfer (hits the fast path)
     const xfer = TransferToHost2D{
-        .header = .{ .type = @intFromEnum(CmdType.transfer_to_host_2d) },
+        .header = .{ .type = @backingInt(CmdType.transfer_to_host_2d) },
         .r = .{ .width = w, .height = h },
         .offset = 0,
         .resource_id = 1,
@@ -2826,7 +2826,7 @@ test "transfer_to_host_2d full and partial paths match guest backing" {
 
     @memset(res.host_data, 0);
     const partial = TransferToHost2D{
-        .header = .{ .type = @intFromEnum(CmdType.transfer_to_host_2d) },
+        .header = .{ .type = @backingInt(CmdType.transfer_to_host_2d) },
         .r = .{ .x = 7, .y = 2, .width = 11, .height = 4 },
         .offset = (2 * w + 7) * Resource2D.BYTES_PER_PIXEL,
         .resource_id = 1,
@@ -2891,10 +2891,10 @@ test "transfer_to_host_3d uploads guest TEXTURE data via replaceRegion" {
 
     // texture_2d (2) with sampler_view bind (1<<3).
     const create = ResourceCreate3D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_3d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_3d) },
         .resource_id = 1,
         .target = 2,
-        .format = @intFromEnum(@import("../gpu/virgl/protocol.zig").Format.b8g8r8a8_unorm),
+        .format = @backingInt(@import("../gpu/virgl/protocol.zig").Format.b8g8r8a8_unorm),
         .bind = 1 << 3,
         .width = 2,
         .height = 2,
@@ -2910,7 +2910,7 @@ test "transfer_to_host_3d uploads guest TEXTURE data via replaceRegion" {
     const AttachMsg = extern struct { hdr: ResourceAttachBacking, entry: MemEntry };
     const attach = AttachMsg{
         .hdr = .{
-            .header = .{ .type = @intFromEnum(CmdType.resource_attach_backing) },
+            .header = .{ .type = @backingInt(CmdType.resource_attach_backing) },
             .resource_id = 1,
             .nr_entries = 1,
         },
@@ -2924,7 +2924,7 @@ test "transfer_to_host_3d uploads guest TEXTURE data via replaceRegion" {
 
     // Full-rect transfer (tight stride via stride=0).
     const xfer = TransferHost3D{
-        .header = .{ .type = @intFromEnum(CmdType.transfer_to_host_3d) },
+        .header = .{ .type = @backingInt(CmdType.transfer_to_host_3d) },
         .box = .{ .x = 0, .y = 0, .z = 0, .w = 2, .h = 2, .d = 1 },
         .offset = 0,
         .resource_id = 1,
@@ -3024,9 +3024,9 @@ test "strided fragmented texture upload retains compact staging" {
     _ = try gpu.textureUploadData(&entries, 0, 16, 12, 4, 48, Ctx.get);
     gpu.alloc = testing.allocator;
 
-    try testing.expectEqual(@as(usize, 2), counted.allocations);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
-    try testing.expectEqual(@as(usize, 80), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 1), counted.resize_index);
+    try testing.expectEqual(@as(usize, 48), counted.allocated_bytes);
     try testing.expectEqual(@as(usize, 48), gpu.transfer3d_staging.len);
 }
 
@@ -3055,7 +3055,7 @@ test "transfer_to_host_3d uploads guest vertex data into the resource's MTLBuffe
 
     // Create a 3D buffer resource (target=buffer(0), bind=vertex_buffer).
     const create = ResourceCreate3D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_3d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_3d) },
         .resource_id = 1,
         .target = 0,
         .format = 0,
@@ -3076,7 +3076,7 @@ test "transfer_to_host_3d uploads guest vertex data into the resource's MTLBuffe
     const AttachMsg = extern struct { hdr: ResourceAttachBacking, entry: MemEntry };
     const attach = AttachMsg{
         .hdr = .{
-            .header = .{ .type = @intFromEnum(CmdType.resource_attach_backing) },
+            .header = .{ .type = @backingInt(CmdType.resource_attach_backing) },
             .resource_id = 1,
             .nr_entries = 1,
         },
@@ -3090,7 +3090,7 @@ test "transfer_to_host_3d uploads guest vertex data into the resource's MTLBuffe
 
     // Transfer the whole buffer to the host.
     const xfer = TransferHost3D{
-        .header = .{ .type = @intFromEnum(CmdType.transfer_to_host_3d) },
+        .header = .{ .type = @backingInt(CmdType.transfer_to_host_3d) },
         .box = .{ .x = 0, .y = 0, .z = 0, .w = nbytes, .h = 1, .d = 1 },
         .offset = 0,
         .resource_id = 1,
@@ -3126,7 +3126,7 @@ test "3D scanout presents rendered GPU pixels" {
     if (gpu.gpu_device.renderer == null) return error.SkipZigTest;
 
     const scan = SetScanout{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout) },
         .r = .{ .width = 32, .height = 32 },
         .scanout_id = 0,
         .resource_id = 10,
@@ -3174,7 +3174,7 @@ test "3D scanout presents rendered GPU pixels" {
     try gpu.gpu_device.submit(1, std.mem.sliceAsBytes(w[0..i]));
 
     const flush = ResourceFlush{
-        .header = .{ .type = @intFromEnum(CmdType.resource_flush) },
+        .header = .{ .type = @backingInt(CmdType.resource_flush) },
         .r = .{ .width = 32, .height = 32 },
         .resource_id = 10,
     };
@@ -3210,7 +3210,7 @@ test "scanout frame generation advances only on flush of the scanout" {
 
     // 8x8 resource, scanned out.
     const create = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 1,
         .format = 2,
         .width = 8,
@@ -3222,7 +3222,7 @@ test "scanout frame generation advances only on flush of the scanout" {
     try testing.expect(gen0 == null);
 
     const scan = SetScanout{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout) },
         .r = .{ .width = 8, .height = 8 },
         .scanout_id = 0,
         .resource_id = 1,
@@ -3234,7 +3234,7 @@ test "scanout frame generation advances only on flush of the scanout" {
 
     // Flushing the scanout resource advances the generation.
     const flush = ResourceFlush{
-        .header = .{ .type = @intFromEnum(CmdType.resource_flush) },
+        .header = .{ .type = @backingInt(CmdType.resource_flush) },
         .r = .{ .width = 8, .height = 8 },
         .resource_id = 1,
     };
@@ -3245,7 +3245,7 @@ test "scanout frame generation advances only on flush of the scanout" {
     // Flushing a non-scanout resource does not.
     const g = gpu.scanout().?.generation;
     const flush_other = ResourceFlush{
-        .header = .{ .type = @intFromEnum(CmdType.resource_flush) },
+        .header = .{ .type = @backingInt(CmdType.resource_flush) },
         .r = .{ .width = 8, .height = 8 },
         .resource_id = 999,
     };
@@ -3298,7 +3298,7 @@ test "hardware cursor: update_cursor sets image+position, move_cursor reposition
 
     // Create the 4x4 cursor sprite resource the guest would've uploaded.
     const create = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 7,
         .format = 2,
         .width = 4,
@@ -3307,7 +3307,7 @@ test "hardware cursor: update_cursor sets image+position, move_cursor reposition
     _ = gpu.cmdResourceCreate2D(std.mem.asBytes(&create));
 
     const update = UpdateCursor{
-        .header = .{ .type = @intFromEnum(CmdType.update_cursor) },
+        .header = .{ .type = @backingInt(CmdType.update_cursor) },
         .pos = .{ .scanout_id = 0, .x = 100, .y = 50 },
         .resource_id = 7,
         .hot_x = 1,
@@ -3328,7 +3328,7 @@ test "hardware cursor: update_cursor sets image+position, move_cursor reposition
     // MOVE_CURSOR (resource_id=0): repositions only, keeps the same image
     // and hotspot, and still bumps the generation (redraw on motion alone).
     const move = UpdateCursor{
-        .header = .{ .type = @intFromEnum(CmdType.move_cursor) },
+        .header = .{ .type = @backingInt(CmdType.move_cursor) },
         .pos = .{ .scanout_id = 0, .x = 200, .y = 150 },
         .resource_id = 0,
         .hot_x = 0,
@@ -3346,7 +3346,7 @@ test "hardware cursor: update_cursor sets image+position, move_cursor reposition
 
     // resource_id=0 on UPDATE_CURSOR hides the cursor.
     const hide = UpdateCursor{
-        .header = .{ .type = @intFromEnum(CmdType.update_cursor) },
+        .header = .{ .type = @backingInt(CmdType.update_cursor) },
         .pos = .{ .scanout_id = 0, .x = 200, .y = 150 },
         .resource_id = 0,
         .hot_x = 0,
@@ -3364,7 +3364,7 @@ test "EDID feature advertised" {
 
     try testing.expect(gpu.transport.device_features & Features.EDID != 0);
     // Low 32 bits via the MMIO register path (sel defaults to 0).
-    const low = gpu.read(@intFromEnum(mmio.Reg.device_features));
+    const low = gpu.read(@backingInt(mmio.Reg.device_features));
     try testing.expect(low & @as(u32, @truncate(Features.EDID)) != 0);
 }
 
@@ -3374,7 +3374,7 @@ test "get_edid returns a valid preferred-mode EDID" {
     gpu.setDisplaySize(1440, 900);
 
     const req = GetEdid{
-        .header = .{ .type = @intFromEnum(CmdType.get_edid) },
+        .header = .{ .type = @backingInt(CmdType.get_edid) },
         .scanout = 0,
     };
     var resp_buf: [@sizeOf(RespEdid)]u8 = undefined;
@@ -3400,7 +3400,7 @@ test "get_edid returns a valid preferred-mode EDID" {
 
     // Non-zero scanout is rejected.
     const bad = GetEdid{
-        .header = .{ .type = @intFromEnum(CmdType.get_edid) },
+        .header = .{ .type = @backingInt(CmdType.get_edid) },
         .scanout = 1,
     };
     try testing.expectEqual(
@@ -3446,7 +3446,7 @@ test "resizeDisplay flags the display event and raises config-change" {
     gpu.resizeDisplay(1920, 1080);
 
     // Event bit visible through the config-space read path.
-    try testing.expectEqual(EVENT_DISPLAY, gpu.read(@intFromEnum(mmio.Reg.config)));
+    try testing.expectEqual(EVENT_DISPLAY, gpu.read(@backingInt(mmio.Reg.config)));
     try testing.expect(gpu.transport.interrupt_status.config_change);
     try testing.expect(Line.level);
     try testing.expectEqual(gen_before +% 1, gpu.transport.config_generation);
@@ -3460,8 +3460,8 @@ test "resizeDisplay flags the display event and raises config-change" {
     try testing.expectEqual(@as(u32, 1080), info.pmodes[0].r.height);
 
     // Guest clears the event via events_clear.
-    gpu.write(@intFromEnum(mmio.Reg.config) + @offsetOf(Config, "events_clear"), EVENT_DISPLAY);
-    try testing.expectEqual(@as(u32, 0), gpu.read(@intFromEnum(mmio.Reg.config)));
+    gpu.write(@backingInt(mmio.Reg.config) + @offsetOf(Config, "events_clear"), EVENT_DISPLAY);
+    try testing.expectEqual(@as(u32, 0), gpu.read(@backingInt(mmio.Reg.config)));
 
     // Unchanged size is a no-op (no spurious generation bump).
     const gen_after = gpu.transport.config_generation;
@@ -3490,7 +3490,7 @@ test "guest modeset at new size after resizeDisplay" {
     // Guest responds to the hotplug by creating a new resource at the new
     // size and scanning it out.
     const create = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 2,
         .format = 2,
         .width = 640,
@@ -3498,7 +3498,7 @@ test "guest modeset at new size after resizeDisplay" {
     };
     try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdResourceCreate2D(std.mem.asBytes(&create)));
     const scan = SetScanout{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout) },
         .r = .{ .width = 640, .height = 480 },
         .scanout_id = 0,
         .resource_id = 2,
@@ -3521,9 +3521,9 @@ test "3D scanout capacity amortizes incremental growth" {
     }
     try testing.expect(gpu.ensureScanout3dCapacity(4096));
 
-    try testing.expectEqual(@as(usize, 2), counted.allocations);
-    try testing.expectEqual(@as(usize, 10_240), counted.allocated_bytes);
-    try testing.expectEqual(@as(usize, 0), counted.resize_index);
+    try testing.expectEqual(@as(usize, 1), counted.allocations);
+    try testing.expectEqual(@as(usize, 6144), counted.allocated_bytes);
+    try testing.expectEqual(@as(usize, 1), counted.resize_index);
     try testing.expectEqual(@as(usize, 6144), gpu.scanout3d_data.len);
 }
 
@@ -3541,7 +3541,7 @@ test "cmdSetScanout invokes frame_ready on both enable and disable" {
     gpu.setFrameCallback(FrameReady.initRaw(Ready.call, null));
 
     const create = ResourceCreate2D{
-        .header = .{ .type = @intFromEnum(CmdType.resource_create_2d) },
+        .header = .{ .type = @backingInt(CmdType.resource_create_2d) },
         .resource_id = 1,
         .format = 2,
         .width = 640,
@@ -3550,7 +3550,7 @@ test "cmdSetScanout invokes frame_ready on both enable and disable" {
     try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdResourceCreate2D(std.mem.asBytes(&create)));
 
     const enable = SetScanout{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout) },
         .r = .{ .width = 640, .height = 480 },
         .scanout_id = 0,
         .resource_id = 1,
@@ -3559,7 +3559,7 @@ test "cmdSetScanout invokes frame_ready on both enable and disable" {
     try testing.expectEqual(@as(usize, 1), Ready.calls);
 
     const disable = SetScanout{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout) },
         .r = .{},
         .scanout_id = 0,
         .resource_id = 0,
@@ -3583,7 +3583,7 @@ test "cmdSetScanoutBlob invokes frame_ready on both enable and disable" {
     gpu.setFrameCallback(FrameReady.initRaw(Ready.call, null));
 
     const enable = SetScanoutBlob{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout_blob) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout_blob) },
         .r = .{ .width = 640, .height = 480 },
         .scanout_id = 0,
         .resource_id = 7,
@@ -3597,7 +3597,7 @@ test "cmdSetScanoutBlob invokes frame_ready on both enable and disable" {
     try testing.expectEqual(@as(usize, 1), Ready.calls);
 
     const disable = SetScanoutBlob{
-        .header = .{ .type = @intFromEnum(CmdType.set_scanout_blob) },
+        .header = .{ .type = @backingInt(CmdType.set_scanout_blob) },
         .r = .{},
         .scanout_id = 0,
         .resource_id = 0,

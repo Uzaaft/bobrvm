@@ -161,15 +161,15 @@ pub const P9 = struct {
 
     /// Handle MMIO read.
     pub fn read(self: *P9, offset: u12) u32 {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
 
     /// Handle MMIO write.
     pub fn write(self: *P9, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) return;
+        if (offset >= @backingInt(mmio.Reg.config)) return;
         self.transport.write(offset, value);
     }
 
@@ -405,14 +405,14 @@ test "P9 device: identity, mount tag config, and a version exchange" {
     const dev = try P9.init(testing.allocator, "host", root, false);
     defer dev.deinit();
 
-    try testing.expectEqual(@as(u32, 9), dev.read(@intFromEnum(mmio.Reg.device_id)));
+    try testing.expectEqual(@as(u32, 9), dev.read(@backingInt(mmio.Reg.device_id)));
     try testing.expect(dev.transport.device_features & FEATURE_MOUNT_TAG != 0);
     // Config: tag_len=4 then "host".
-    const w0 = dev.read(@intFromEnum(mmio.Reg.config));
+    const w0 = dev.read(@backingInt(mmio.Reg.config));
     try testing.expectEqual(@as(u32, 4), w0 & 0xFFFF); // tag_len
     try testing.expectEqual(@as(u8, 'h'), @as(u8, @truncate(w0 >> 16)));
     try testing.expectEqual(@as(u8, 'o'), @as(u8, @truncate(w0 >> 24)));
-    const w1 = dev.read(@intFromEnum(mmio.Reg.config) + 4);
+    const w1 = dev.read(@backingInt(mmio.Reg.config) + 4);
     try testing.expectEqual(@as(u8, 's'), @as(u8, @truncate(w1)));
     try testing.expectEqual(@as(u8, 't'), @as(u8, @truncate(w1 >> 8)));
 
@@ -457,9 +457,9 @@ test "P9 device: identity, mount tag config, and a version exchange" {
         .driver_addr = 0x200,
         .device_addr = 0x300,
     };
-    dev.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    dev.write(@backingInt(mmio.Reg.status), 0x0C);
 
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     // RVERSION landed in the writable buffer.
     const resp = Ctx.mem[0xA00..];
@@ -531,7 +531,7 @@ test "P9 device: zero-copy Tread and Twrite bypass bounce buffers across scatter
         .driver_addr = 0x300,
         .device_addr = 0x400,
     };
-    dev.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    dev.write(@backingInt(mmio.Reg.status), 0x0C);
 
     // Twrite 80 KiB (> CONTROL_BUF_SIZE = 64 KiB!) across two scattered guest buffers.
     const write_len: u32 = 80 * 1024;
@@ -557,7 +557,7 @@ test "P9 device: zero-copy Tread and Twrite bypass bounce buffers across scatter
 
     std.mem.writeInt(u16, Ctx.mem[0x304..0x306], 0, .little);
     std.mem.writeInt(u16, Ctx.mem[0x302..0x304], 1, .little);
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     try testing.expectEqual(@as(u8, p9.Twrite + 1), Ctx.mem[@intCast(wresp + 4)]);
     try testing.expectEqual(write_len, std.mem.readInt(u32, Ctx.mem[@intCast(wresp + 7)..][0..4], .little));
@@ -582,7 +582,7 @@ test "P9 device: zero-copy Tread and Twrite bypass bounce buffers across scatter
 
     std.mem.writeInt(u16, Ctx.mem[0x306..0x308], 4, .little);
     std.mem.writeInt(u16, Ctx.mem[0x302..0x304], 2, .little);
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     try testing.expectEqual(@as(u8, p9.Tread + 1), Ctx.mem[@intCast(rresp_hdr + 4)]);
     try testing.expectEqual(write_len, std.mem.readInt(u32, Ctx.mem[@intCast(rresp_hdr + 7)..][0..4], .little));
@@ -601,8 +601,8 @@ test "P9 device: 258-descriptor indirect 1 MiB Twrite succeeds" {
     defer dev.deinit();
 
     // Advertised queue_num_max must accommodate 258-descriptor indirect chains.
-    dev.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    const queue_max = dev.read(@intFromEnum(mmio.Reg.queue_num_max));
+    dev.write(@backingInt(mmio.Reg.queue_sel), 0);
+    const queue_max = dev.read(@backingInt(mmio.Reg.queue_num_max));
     try testing.expectEqual(@as(u32, QUEUE_SIZE), queue_max);
     try testing.expect(queue_max >= 258);
 
@@ -643,10 +643,10 @@ test "P9 device: 258-descriptor indirect 1 MiB Twrite succeeds" {
     dev.setGuestMemory(GuestMemory.bindSlice(0, mem));
 
     // Negotiate VIRTIO_F_VERSION_1 + RING_COMMON (includes INDIRECT_DESC).
-    dev.write(@intFromEnum(mmio.Reg.driver_features_sel), 0);
-    dev.write(@intFromEnum(mmio.Reg.driver_features), @truncate(ring.Features.RING_COMMON));
-    dev.write(@intFromEnum(mmio.Reg.driver_features_sel), 1);
-    dev.write(@intFromEnum(mmio.Reg.driver_features), 1);
+    dev.write(@backingInt(mmio.Reg.driver_features_sel), 0);
+    dev.write(@backingInt(mmio.Reg.driver_features), @truncate(ring.Features.RING_COMMON));
+    dev.write(@backingInt(mmio.Reg.driver_features_sel), 1);
+    dev.write(@backingInt(mmio.Reg.driver_features), 1);
 
     const desc_addr: u64 = 0x1000;
     const avail_addr: u64 = 0x4000;
@@ -656,16 +656,16 @@ test "P9 device: 258-descriptor indirect 1 MiB Twrite succeeds" {
     const resp_addr: u64 = 0x9100;
     const pages_base: u64 = 0x10000;
 
-    dev.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    dev.write(@intFromEnum(mmio.Reg.queue_num), queue_max);
-    dev.write(@intFromEnum(mmio.Reg.queue_desc_low), @truncate(desc_addr));
-    dev.write(@intFromEnum(mmio.Reg.queue_desc_high), 0);
-    dev.write(@intFromEnum(mmio.Reg.queue_driver_low), @truncate(avail_addr));
-    dev.write(@intFromEnum(mmio.Reg.queue_driver_high), 0);
-    dev.write(@intFromEnum(mmio.Reg.queue_device_low), @truncate(used_addr));
-    dev.write(@intFromEnum(mmio.Reg.queue_device_high), 0);
-    dev.write(@intFromEnum(mmio.Reg.queue_ready), 1);
-    dev.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    dev.write(@backingInt(mmio.Reg.queue_sel), 0);
+    dev.write(@backingInt(mmio.Reg.queue_num), queue_max);
+    dev.write(@backingInt(mmio.Reg.queue_desc_low), @truncate(desc_addr));
+    dev.write(@backingInt(mmio.Reg.queue_desc_high), 0);
+    dev.write(@backingInt(mmio.Reg.queue_driver_low), @truncate(avail_addr));
+    dev.write(@backingInt(mmio.Reg.queue_driver_high), 0);
+    dev.write(@backingInt(mmio.Reg.queue_device_low), @truncate(used_addr));
+    dev.write(@backingInt(mmio.Reg.queue_device_high), 0);
+    dev.write(@backingInt(mmio.Reg.queue_ready), 1);
+    dev.write(@backingInt(mmio.Reg.status), 0x0C);
 
     // 1 MiB Twrite = 23-byte header + 256 scattered 4 KiB pages (last page 4073 bytes) + 1 resp.
     const num_pages: usize = 256;
@@ -722,7 +722,7 @@ test "P9 device: 258-descriptor indirect 1 MiB Twrite succeeds" {
     // Post descriptor 0 in avail ring and notify queue 0.
     std.mem.writeInt(u16, mem[@intCast(avail_addr + 4)..][0..2], 0, .little);
     std.mem.writeInt(u16, mem[@intCast(avail_addr + 2)..][0..2], 1, .little);
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     // Verify Rwrite (119) response and exact byte count written.
     const resp = mem[@intCast(resp_addr)..];
@@ -800,7 +800,7 @@ test "P9 device: 261-descriptor Twrite succeeds without truncating response desc
         .driver_addr = avail_addr,
         .device_addr = used_addr,
     };
-    dev.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    dev.write(@backingInt(mmio.Reg.status), 0x0C);
 
     // 261 descriptors: 1 header + 259 readable 16-byte payload buffers + 1 writable response.
     const num_chunks: usize = 259;
@@ -835,7 +835,7 @@ test "P9 device: 261-descriptor Twrite succeeds without truncating response desc
 
     std.mem.writeInt(u16, mem[@intCast(avail_addr + 4)..][0..2], 0, .little);
     std.mem.writeInt(u16, mem[@intCast(avail_addr + 2)..][0..2], 1, .little);
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     try testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, mem[@intCast(used_addr + 2)..][0..2], .little));
     try testing.expectEqual(@as(u32, 11), std.mem.readInt(u32, mem[@intCast(used_addr + 8)..][0..4], .little));
@@ -902,7 +902,7 @@ test "P9 device: zero-copy Twrite rejects truncated declared_size and OOB readab
         .driver_addr = 0x300,
         .device_addr = 0x400,
     };
-    dev.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    dev.write(@backingInt(mmio.Reg.status), 0x0C);
 
     const putDesc = struct {
         fn write(buf: []u8, idx: usize, addr: u64, len: u32, flags: u16, next: u16) void {
@@ -932,7 +932,7 @@ test "P9 device: zero-copy Twrite rejects truncated declared_size and OOB readab
     putDesc(mem, 2, resp_addr, 64, ring.Desc.F_WRITE, 0);
     std.mem.writeInt(u16, mem[0x304..0x306], 0, .little);
     std.mem.writeInt(u16, mem[0x302..0x304], 1, .little);
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     try testing.expectEqual(@as(u8, p9.Tlerror + 1), mem[@intCast(resp_addr + 4)]);
     try testing.expectEqual(
@@ -953,7 +953,7 @@ test "P9 device: zero-copy Twrite rejects truncated declared_size and OOB readab
     putDesc(mem, 7, resp_addr, 64, ring.Desc.F_WRITE, 0);
     std.mem.writeInt(u16, mem[0x306..0x308], 4, .little);
     std.mem.writeInt(u16, mem[0x302..0x304], 2, .little);
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
     {
         const file = try std.Io.Dir.cwd().openFile(io, root ++ "/trunc.bin", .{});
         defer file.close(io);
@@ -968,7 +968,7 @@ test "P9 device: zero-copy Twrite rejects truncated declared_size and OOB readab
     putDesc(mem, 10, resp_addr, 64, ring.Desc.F_WRITE, 0);
     std.mem.writeInt(u16, mem[0x308..0x30A], 8, .little);
     std.mem.writeInt(u16, mem[0x302..0x304], 3, .little);
-    dev.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    dev.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     try testing.expectEqual(@as(u8, p9.Twrite + 1), mem[@intCast(resp_addr + 4)]);
     try testing.expectEqual(

@@ -126,7 +126,7 @@ const RedistState = struct {
     sgi_ppi_edge: u32 = 0x0000_FFFF,
     sgi_ppi_priority: [32]u8 = @splat(0xA0),
     /// SGIs (0-15) and PPIs (16-31) state
-    sgi_ppi: [32]InterruptState = [_]InterruptState{.{}} ** 32,
+    sgi_ppi: [32]InterruptState = @as([32]InterruptState, @splat(.{})),
 };
 
 /// GICv3 emulator state.

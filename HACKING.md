@@ -6,7 +6,7 @@ This document is the technical entry point for working on bobrvm. Read
 ## Requirements
 
 - Nix
-- Zig 0.16, supplied by the development shell
+- Zig 0.17, supplied by the development shell
 - Apple Silicon with macOS 13 or later for Hypervisor.framework development
 - Xcode 26 or later for the macOS application
 - x86-64 Linux with KVM, GTK 4, and Libadwaita 1.5 or later for the Linux app

@@ -13,7 +13,7 @@
   pkg-config,
   virglrenderer,
   wrapGAppsHook4,
-  zig_0_16,
+  zig_0_17,
   optimize ? "ReleaseFast",
   revision ? "dirty",
 }:
@@ -42,9 +42,9 @@ stdenv.mkDerivation (finalAttrs: {
       ]);
   };
 
-  zigDeps = zig_0_16.fetchDeps {
+  zigDeps = zig_0_17.fetchDeps {
     inherit (finalAttrs) pname version src;
-    hash = "sha256-8Jxd6eCAVre82oRiAkAh0jS7AxBFTGXMEIhHxDJhupI=";
+    hash = "sha256-jj9wbdmHS/cMHakivu3y+D4l6eENxxhHrQdZIsSAj6o=";
   };
 
   passthru = {
@@ -54,10 +54,10 @@ stdenv.mkDerivation (finalAttrs: {
   nativeBuildInputs =
     [
       pkg-config
-      autoPatchelfHook
-      zig_0_16
+      zig_0_17
     ]
     ++ lib.optionals stdenv.hostPlatform.isLinux [
+      autoPatchelfHook
       gobject-introspection
       wrapGAppsHook4
     ];

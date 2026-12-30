@@ -402,7 +402,7 @@ test "bzImage loader places initrd below the kernel limit" {
     const image = try Image.parse(&image_storage);
     const memory = try std.testing.allocator.alloc(u8, 8 * 1024 * 1024);
     defer std.testing.allocator.free(memory);
-    const initrd = [_]u8{0x5a} ** 8192;
+    const initrd = @as([8192]u8, @splat(0x5a));
 
     const layout = try image.load(memory, "console=ttyS0", &initrd);
     const address = layout.initrd_address.?;

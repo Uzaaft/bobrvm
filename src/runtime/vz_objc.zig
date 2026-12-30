@@ -185,7 +185,7 @@ test "VZ machine identifier survives reload and reports persistence failure" {
     const directory_len = try temporary.dir.realPath(io, &directory_buffer);
     const directory = directory_buffer[0..directory_len];
     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.fmt.bufPrintZ(&path_buffer, "{s}/machine-id", .{directory});
+    const path = try std.mem.printSentinel(&path_buffer, "{s}/machine-id", .{directory}, 0);
 
     const created = try loadOrCreateMachineId(path);
     try std.testing.expect(created.persisted);
@@ -197,7 +197,7 @@ test "VZ machine identifier survives reload and reports persistence failure" {
         loaded_data.value,
     })));
 
-    const missing_parent = try std.fmt.bufPrintZ(&path_buffer, "{s}/missing/id", .{directory});
+    const missing_parent = try std.mem.printSentinel(&path_buffer, "{s}/missing/id", .{directory}, 0);
     const unpersisted = try loadOrCreateMachineId(missing_parent);
     try std.testing.expect(!unpersisted.persisted);
     try std.testing.expect(unpersisted.object.value != null);

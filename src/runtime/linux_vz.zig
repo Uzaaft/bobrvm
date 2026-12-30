@@ -210,7 +210,7 @@ pub const Machine = struct {
     }
 
     pub fn state(self: *const Machine) State {
-        return @enumFromInt(self.vm.msgSend(NSInteger, "state", .{}));
+        return @fromBackingInt(@intCast(self.vm.msgSend(NSInteger, "state", .{})));
     }
 
     pub fn start(self: *Machine) !void {
@@ -426,9 +426,9 @@ fn createConfiguration(
         device.msgSend(void, "setAttachment:", .{network_attachment.value});
         var mac_buffer: [18]u8 = undefined;
         const mac = if (config.network_shared) config.network_mac else mininat.GUEST_MAC;
-        const mac_string = std.fmt.bufPrintZ(&mac_buffer, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
+        const mac_string = std.mem.printSentinel(&mac_buffer, "{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}:{x:0>2}", .{
             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-        }) catch return error.NetworkSetupFailed;
+        }, 0) catch return error.NetworkSetupFailed;
         device.msgSend(void, "setMACAddress:", .{(try initObject(
             "VZMACAddress",
             "initWithString:",
@@ -520,8 +520,8 @@ fn createDiskDevice(
         .{
             (try fileURL(path)).value,
             boolParam(read_only),
-            @intFromEnum(caching_mode),
-            @intFromEnum(synchronization_mode),
+            @backingInt(caching_mode),
+            @backingInt(synchronization_mode),
             &error_object,
         },
     );

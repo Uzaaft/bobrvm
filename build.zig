@@ -2,16 +2,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const XCFrameworkStep = @import("src/build/XCFrameworkStep.zig");
 const XcodebuildStep = @import("src/build/XcodebuildStep.zig");
+const Translator = @import("translate_c").Translator;
 
 const GhosttySteps = struct {
     install_root_step: *std.Build.Step,
 };
 
 fn environmentVariable(b: *std.Build, key: []const u8) ?[]const u8 {
-    if (@hasField(std.Build.Graph, "environ_map")) {
-        return b.graph.environ_map.get(key);
-    }
-    return b.graph.env_map.get(key);
+    return b.graph.environ_map.get(key);
 }
 
 fn macosCFlags(b: *std.Build) []const []const u8 {
@@ -26,6 +24,80 @@ fn macosCFlags(b: *std.Build) []const []const u8 {
         b.fmt("-I{s}/usr/include", .{sdk}),
     });
 }
+
+/// C headers that Zig sources import as modules, translated for one target.
+const CImports = struct {
+    p9: *std.Build.Module,
+    bobrvm: *std.Build.Module,
+    kvm: ?*std.Build.Module,
+    alsa: ?*std.Build.Module,
+
+    fn create(
+        b: *std.Build,
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        options: struct { alsa: bool },
+    ) CImports {
+        const dep = b.dependency("translate_c", .{});
+        const headers = b.addWriteFiles();
+        const is_linux = target.result.os.tag == .linux;
+        const p9_h = headers.add("p9.h",
+            \\#include <dirent.h>
+            \\#include <fcntl.h>
+            \\#include <sys/stat.h>
+            \\#include <unistd.h>
+            \\
+        );
+        const bobrvm_h = headers.addCopyFile(b.path("include/bobrvm.h"), "bobrvm.h");
+        const kvm_h = headers.add("kvm.h",
+            \\#undef _FORTIFY_SOURCE
+            \\#include <fcntl.h>
+            \\#include <linux/kvm.h>
+            \\#include <sys/eventfd.h>
+            \\#include <sys/ioctl.h>
+            \\
+        );
+        const alsa_h = headers.add("alsa.h",
+            \\#undef _FORTIFY_SOURCE
+            \\#include <alsa/asoundlib.h>
+            \\
+        );
+        return .{
+            .p9 = translate(dep, target, optimize, "p9", p9_h, &.{}),
+            .bobrvm = translate(dep, target, optimize, "bobrvm", bobrvm_h, &.{}),
+            .kvm = if (is_linux) translate(dep, target, optimize, "kvm", kvm_h, &.{}) else null,
+            .alsa = if (is_linux and options.alsa)
+                translate(dep, target, optimize, "alsa", alsa_h, &.{.{ .name = "alsa" }})
+            else
+                null,
+        };
+    }
+
+    fn translate(
+        dep: *std.Build.Dependency,
+        target: std.Build.ResolvedTarget,
+        optimize: std.builtin.OptimizeMode,
+        name: []const u8,
+        header: std.Build.LazyPath,
+        link_system_libs: []const Translator.LinkSystemLib,
+    ) *std.Build.Module {
+        const translator: Translator = .init(dep, .{
+            .name = name,
+            .c_source_file = header,
+            .target = target,
+            .optimize = optimize,
+            .link_system_libs = link_system_libs,
+        });
+        return translator.mod;
+    }
+
+    fn addTo(self: CImports, m: *std.Build.Module) void {
+        m.addImport("p9_c", self.p9);
+        m.addImport("bobrvm_c", self.bobrvm);
+        if (self.kvm) |kvm| m.addImport("kvm_c", kvm);
+        if (self.alsa) |alsa| m.addImport("alsa_c", alsa);
+    }
+};
 
 pub fn build(b: *std.Build) !void {
     var target = b.standardTargetOptions(.{});
@@ -42,7 +114,7 @@ pub fn build(b: *std.Build) !void {
     }
     const optimize = b.standardOptimizeOption(.{});
     const log_level_default: std.log.Level = switch (optimize) {
-        .Debug => .debug,
+        .debug => .debug,
         else => .info,
     };
     const log_level = b.option(
@@ -160,7 +232,7 @@ pub fn build(b: *std.Build) !void {
     ) orelse false;
 
     const build_options = b.addOptions();
-    build_options.addOption(u2, "log_level", @intFromEnum(log_level));
+    build_options.addOption(u2, "log_level", @backingInt(log_level));
     build_options.addOption([:0]const u8, "bundle_id", "com.bobrvm.app");
     build_options.addOption(bool, "gpu_venus", gpu_venus);
     // Consumed by virtio/gpu.zig on Linux hosts; without a definition
@@ -169,6 +241,8 @@ pub fn build(b: *std.Build) !void {
     // Carried into venus.zig so it can self-configure the render-server binary +
     // KosmicKrisp ICD paths from this install prefix (no manual env needed).
     build_options.addOption([]const u8, "virgl_prefix", virgl_prefix);
+
+    const c_imports = CImports.create(b, target, optimize, .{ .alsa = true });
 
     // Applies the build_options import and, when venus is enabled, the
     // virglrenderer link, to a module that compiles the GPU device.
@@ -224,6 +298,7 @@ pub fn build(b: *std.Build) !void {
     }
 
     wireVenus(root_module, build_options, gpu_venus, virgl_lib);
+    c_imports.addTo(root_module);
 
     const lib = b.addLibrary(.{
         .name = "bobrvm",
@@ -278,6 +353,7 @@ pub fn build(b: *std.Build) !void {
     }
 
     wireVenus(cli_module, build_options, gpu_venus, virgl_lib);
+    c_imports.addTo(cli_module);
     if (target.result.os.tag == .linux) {
         cli_module.linkSystemLibrary("alsa", .{});
         if (gpu_virglrenderer) cli_module.linkSystemLibrary("virglrenderer", .{});
@@ -331,6 +407,7 @@ pub fn build(b: *std.Build) !void {
             .link_libc = true,
         });
         wireVenus(gtk_module, build_options, gpu_venus, virgl_lib);
+        c_imports.addTo(gtk_module);
         gtk_module.linkSystemLibrary("adwaita-1", .{});
         gtk_module.linkSystemLibrary("gtk-4", .{});
         gtk_module.linkSystemLibrary("alsa", .{});
@@ -344,7 +421,7 @@ pub fn build(b: *std.Build) !void {
 
         const gtk_run = b.addRunArtifact(gtk_exe);
         gtk_run.step.dependOn(b.getInstallStep());
-        if (b.args) |args| gtk_run.addArgs(args);
+        gtk_run.addPassthruArgs();
         run_step.dependOn(&gtk_run.step);
     }
 
@@ -369,9 +446,7 @@ pub fn build(b: *std.Build) !void {
 
     const cli_run = b.addRunArtifact(cli_exe);
     cli_run.step.dependOn(b.getInstallStep());
-    if (b.args) |args| {
-        cli_run.addArgs(args);
-    }
+    cli_run.addPassthruArgs();
 
     const cli_step = b.step("cli", "Run the headless CLI");
     cli_step.dependOn(&cli_run.step);
@@ -492,6 +567,7 @@ pub fn build(b: *std.Build) !void {
     }
 
     wireVenus(test_module, build_options, gpu_venus, virgl_lib);
+    c_imports.addTo(test_module);
 
     // Test step
     const main_tests = b.addTest(.{
@@ -534,6 +610,7 @@ pub fn build(b: *std.Build) !void {
         bench_lib_module.linkSystemLibrary("proc", .{});
     }
     wireVenus(bench_lib_module, build_options, gpu_venus, virgl_lib);
+    c_imports.addTo(bench_lib_module);
     if (target.result.os.tag == .linux) {
         bench_lib_module.linkSystemLibrary("alsa", .{});
         if (gpu_virglrenderer) bench_lib_module.linkSystemLibrary("virglrenderer", .{});
@@ -554,7 +631,9 @@ pub fn build(b: *std.Build) !void {
     const bench_step = b.step("bench", "Run the microbenchmark suite");
     if (target.result.os.tag == .macos and !is_nix_build) {
         const install_bench = b.addInstallArtifact(bench_exe, .{});
-        const bench_bin_path = b.getInstallPath(.bin, "bobrvm-bench");
+        const bench_bin: std.Build.LazyPath = .{
+            .relative = .{ .base = .install_bin, .sub_path = "bobrvm-bench" },
+        };
         const sign_bench = b.addSystemCommand(&.{
             "codesign",
             "--sign",
@@ -562,16 +641,17 @@ pub fn build(b: *std.Build) !void {
             "--entitlements",
             "cli.entitlements",
             "--force",
-            bench_bin_path,
         });
+        sign_bench.addFileArg(bench_bin);
         sign_bench.step.dependOn(&install_bench.step);
-        const run_bench = b.addSystemCommand(&.{bench_bin_path});
-        if (b.args) |args| run_bench.addArgs(args);
+        const run_bench = std.Build.Step.Run.create(b, "run bobrvm-bench");
+        run_bench.addFileArg(bench_bin);
+        run_bench.addPassthruArgs();
         run_bench.step.dependOn(&sign_bench.step);
         bench_step.dependOn(&run_bench.step);
     } else {
         const run_bench = b.addRunArtifact(bench_exe);
-        if (b.args) |args| run_bench.addArgs(args);
+        run_bench.addPassthruArgs();
         bench_step.dependOn(&run_bench.step);
     }
 
@@ -592,6 +672,12 @@ pub fn build(b: *std.Build) !void {
         .link_libc = true,
     });
     linux_check_module.addOptions("build_options", build_options);
+    CImports.create(
+        b,
+        linux_check_module.resolved_target.?,
+        optimize,
+        .{ .alsa = false },
+    ).addTo(linux_check_module);
     const linux_check = b.addTest(.{
         .name = "bobrvm-linux-analysis",
         .root_module = linux_check_module,
@@ -671,9 +757,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/virtqueue_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        // Zig 0.16's fuzz test runner mixes the compiler and stdlib stack-trace
-        // types when error-return tracing is enabled.
-        .error_tracing = false,
     });
     const virtqueue_fuzz_tests = b.addTest(.{
         .root_module = virtqueue_fuzz_module,
@@ -687,7 +770,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/virgl_decoder_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        .error_tracing = false,
     });
     const virgl_decoder_fuzz_tests = b.addTest(.{
         .root_module = virgl_decoder_fuzz_module,
@@ -701,7 +783,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/agent_protocol_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        .error_tracing = false,
     });
     const agent_protocol_fuzz_tests = b.addTest(.{
         .root_module = agent_protocol_fuzz_module,
@@ -715,7 +796,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/snapshot_container_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        .error_tracing = false,
     });
     const snapshot_container_fuzz_tests = b.addTest(.{
         .root_module = snapshot_container_fuzz_module,
@@ -732,8 +812,8 @@ pub fn build(b: *std.Build) !void {
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .error_tracing = false,
     });
+    c_imports.addTo(p9_fuzz_module);
     const p9_fuzz_tests = b.addTest(.{
         .root_module = p9_fuzz_module,
         .filters = test_filters,
@@ -746,7 +826,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/virtio_mmio_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        .error_tracing = false,
     });
     const virtio_mmio_fuzz_tests = b.addTest(.{
         .root_module = virtio_mmio_fuzz_module,
@@ -760,7 +839,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/pci_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        .error_tracing = false,
     });
     const pci_fuzz_tests = b.addTest(.{
         .root_module = pci_fuzz_module,
@@ -774,7 +852,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/gic_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        .error_tracing = false,
     });
     const gic_fuzz_tests = b.addTest(.{
         .root_module = gic_fuzz_module,
@@ -788,7 +865,6 @@ pub fn build(b: *std.Build) !void {
         .root_source_file = b.path("src/tgsi_fuzz.zig"),
         .target = target,
         .optimize = optimize,
-        .error_tracing = false,
     });
     const tgsi_fuzz_tests = b.addTest(.{
         .root_module = tgsi_fuzz_module,
@@ -861,7 +937,7 @@ pub fn build(b: *std.Build) !void {
 
     const bare_metal_module = b.createModule(.{
         .target = bare_metal_target,
-        .optimize = .ReleaseSmall,
+        .optimize = .small,
     });
 
     // Pure assembly test
@@ -875,7 +951,7 @@ pub fn build(b: *std.Build) !void {
 
     // Extract raw binary from ELF
     const bare_metal_bin = bare_metal_test.addObjCopy(.{
-        .format = .bin,
+        .format = .binary,
     });
 
     // Install the binary
@@ -897,14 +973,12 @@ pub fn build(b: *std.Build) !void {
         run_bare_metal.step.dependOn(&install_bare_metal.step);
         bare_metal_integration_step.dependOn(&run_bare_metal.step);
     } else if (target.result.os.tag == .macos) {
-        try bare_metal_integration_step.addError(
-            "bare-metal integration requires nix develop or native macOS",
-            .{},
+        bare_metal_integration_step.dependOn(
+            &b.addFail("bare-metal integration requires nix develop or native macOS").step,
         );
     } else {
-        try bare_metal_integration_step.addError(
-            "bare-metal integration requires macOS Hypervisor.framework",
-            .{},
+        bare_metal_integration_step.dependOn(
+            &b.addFail("bare-metal integration requires macOS Hypervisor.framework").step,
         );
     }
 
@@ -914,7 +988,7 @@ pub fn build(b: *std.Build) !void {
     // portable Zig artifacts.
     if (target.result.os.tag == .macos and !is_nix_build) {
         const xcframework = XCFrameworkStep.create(b, lib);
-        xcframework_step.dependOn(&xcframework.step);
+        xcframework_step.dependOn(xcframework.step);
         // Xcode copies zig-out/bin/bobrvm-network-helper as an app resource.
         // Keep it on the xcframework path so CI/frameworks builds produce it
         // even when macos-app / install is skipped.
@@ -924,7 +998,7 @@ pub fn build(b: *std.Build) !void {
         ghostty_step.dependOn(ghostty_steps.install_root_step);
 
         if (emit_xcframework) {
-            b.default_step.dependOn(&xcframework.step);
+            b.default_step.dependOn(xcframework.step);
             b.default_step.dependOn(ghostty_steps.install_root_step);
         }
 
@@ -935,28 +1009,29 @@ pub fn build(b: *std.Build) !void {
         if (emit_macos_app) b.default_step.dependOn(macos_app_step);
 
         // Run the signed Xcode product directly so stderr remains visible.
-        const run_cmd = b.addSystemCommand(&.{xcodebuild.app_executable});
+        const run_cmd = std.Build.Step.Run.create(b, "run Bobrvm");
+        run_cmd.addFileArg(xcodebuild.app_executable);
         run_cmd.setEnvironmentVariable("BOBRVM_LOG", "stderr,macos");
         run_cmd.step.dependOn(&xcodebuild.build.step);
-        if (b.args) |args| run_cmd.addArgs(args);
+        run_cmd.addPassthruArgs();
         run_step.dependOn(&run_cmd.step);
     } else if (target.result.os.tag == .macos) {
         const message = "native Apple workflows require nix develop or Xcode";
-        try run_step.addError(message, .{});
-        try macos_app_step.addError(message, .{});
-        try xcframework_step.addError(message, .{});
-        try ghostty_step.addError(message, .{});
+        run_step.dependOn(&b.addFail(message).step);
+        macos_app_step.dependOn(&b.addFail(message).step);
+        xcframework_step.dependOn(&b.addFail(message).step);
+        ghostty_step.dependOn(&b.addFail(message).step);
         if (emit_xcframework) b.default_step.dependOn(xcframework_step);
         if (emit_macos_app) b.default_step.dependOn(macos_app_step);
     } else if (target.result.os.tag == .linux) {
-        try macos_app_step.addError("the macOS app can only build on macOS", .{});
-        try xcframework_step.addError("BobrvmKit.xcframework requires macOS", .{});
-        try ghostty_step.addError("GhosttyKit.xcframework requires macOS", .{});
+        macos_app_step.dependOn(&b.addFail("the macOS app can only build on macOS").step);
+        xcframework_step.dependOn(&b.addFail("BobrvmKit.xcframework requires macOS").step);
+        ghostty_step.dependOn(&b.addFail("GhosttyKit.xcframework requires macOS").step);
     } else {
-        try run_step.addError("the native app is only available on macOS and Linux", .{});
-        try macos_app_step.addError("the macOS app can only build on macOS", .{});
-        try xcframework_step.addError("BobrvmKit.xcframework requires macOS", .{});
-        try ghostty_step.addError("ghostty-vt.xcframework requires macOS", .{});
+        run_step.dependOn(&b.addFail("the native app is only available on macOS and Linux").step);
+        macos_app_step.dependOn(&b.addFail("the macOS app can only build on macOS").step);
+        xcframework_step.dependOn(&b.addFail("BobrvmKit.xcframework requires macOS").step);
+        ghostty_step.dependOn(&b.addFail("ghostty-vt.xcframework requires macOS").step);
     }
 }
 
@@ -1060,10 +1135,8 @@ fn addGhosttySteps(
     ghostty_cmd.setCwd(ghostty_dep.path("."));
     // This is a nested Zig build. Sharing the parent's local cache can reuse
     // successful step metadata without materializing Ghostty's output.
-    ghostty_cmd.setEnvironmentVariable(
-        "ZIG_LOCAL_CACHE_DIR",
-        b.pathFromRoot(".zig-cache/ghostty"),
-    );
+    ghostty_cmd.addArg("--cache-dir");
+    ghostty_cmd.addDirectoryArg(b.path(".zig-cache/ghostty"));
     ghostty_cmd.expectExitCode(0);
     ghostty_cmd.addFileInput(ghostty_dep.path("build.zig"));
     ghostty_cmd.addFileInput(ghostty_dep.path("build.zig.zon"));

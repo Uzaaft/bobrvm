@@ -5,8 +5,8 @@ const builtin = @import("builtin");
 
 /// Uses `std.debug.assert` in Debug and an optimization assumption in releases.
 pub const inlineAssert = switch (builtin.mode) {
-    .Debug => std.debug.assert,
-    .ReleaseSmall, .ReleaseSafe, .ReleaseFast => (struct {
+    .debug => std.debug.assert,
+    .small, .safe, .fast => (struct {
         pub inline fn assert(ok: bool) void {
             if (!ok) unreachable;
         }

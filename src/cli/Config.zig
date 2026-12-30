@@ -741,7 +741,7 @@ test "validateName enforces strict unified rules across CLI and ctl" {
         "a/b",
         "a\\b",
         "vm\xff",
-        "a" ** 129,
+        &@as([129]u8, @splat('a')),
     };
     for (invalid) |name| {
         try std.testing.expectError(error.InvalidName, validateName(name));
@@ -753,7 +753,7 @@ test "validateName enforces strict unified rules across CLI and ctl" {
         "my_vm",
         "my.vm",
         "Ubuntu 24.04",
-        "a" ** 128,
+        &@as([128]u8, @splat('a')),
     };
     for (valid) |name| {
         try validateName(name);
@@ -764,7 +764,7 @@ test "validate rejects empty, oversized, and NUL control_socket_path" {
     const empty_sock = Config{ .control_socket_path = "" };
     try std.testing.expectError(error.InvalidArgument, empty_sock.validate());
 
-    const too_long = Config{ .control_socket_path = "a" ** 104 };
+    const too_long = Config{ .control_socket_path = &@as([104]u8, @splat('a')) };
     try std.testing.expectError(error.InvalidArgument, too_long.validate());
 
     const nul_sock = Config{ .control_socket_path = "/tmp/bad\x00.sock" };

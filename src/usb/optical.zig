@@ -347,7 +347,7 @@ fn trace() bool {
 
 test "USB optical rejects malformed CBW until reset" {
     var device: Optical = .{};
-    var invalid = [_]u8{0} ** 31;
+    var invalid = @as([31]u8, @splat(0));
     try std.testing.expectError(error.Stall, device.transfer(false, &invalid));
     try std.testing.expectEqual(.recovery, device.phase);
     device.reset();
@@ -356,7 +356,7 @@ test "USB optical rejects malformed CBW until reset" {
 
 test "USB optical inquiry reports read-only optical media and bounded residue" {
     var device: Optical = .{};
-    var cbw = [_]u8{0} ** 31;
+    var cbw = @as([31]u8, @splat(0));
     std.mem.writeInt(u32, cbw[0..4], 0x43425355, .little);
     std.mem.writeInt(u32, cbw[8..12], 64, .little);
     cbw[12] = 0x80;
@@ -388,7 +388,7 @@ test "USB optical read-ahead serves sequential reads and invalidates on reset" {
     defer device.deinit();
 
     // Issue SCSI READ(10) for 160 blocks and read in 4 KiB USB chunks across window boundary.
-    var cbw = [_]u8{0} ** 31;
+    var cbw = @as([31]u8, @splat(0));
     std.mem.writeInt(u32, cbw[0..4], 0x43425355, .little);
     std.mem.writeInt(u32, cbw[4..8], 42, .little);
     std.mem.writeInt(u32, cbw[8..12], @intCast(image.len), .little);

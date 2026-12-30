@@ -7,7 +7,7 @@ const RunStep = std.Build.Step.Run;
 const XCFrameworkStep = @import("XCFrameworkStep.zig");
 
 build: *RunStep,
-app_executable: []const u8,
+app_executable: std.Build.LazyPath,
 
 pub const Configuration = enum {
     Debug,
@@ -27,24 +27,24 @@ pub fn create(
     optimize: std.builtin.OptimizeMode,
 ) *XcodebuildStep {
     const configuration: Configuration = switch (optimize) {
-        .Debug => .Debug,
+        .debug => .Debug,
         else => .Release,
     };
     const build_step = RunStep.create(b, "macos/build.nu");
     build_step.has_side_effects = true;
+    build_step.addFileArg(b.path("macos/build.nu"));
     build_step.addArgs(&.{
-        b.pathFromRoot("macos/build.nu"),
         "--configuration",
         configuration.toString(),
         "--skip-dependencies",
     });
     build_step.expectExitCode(0);
-    build_step.step.dependOn(&xcframework.step);
+    build_step.step.dependOn(xcframework.step);
 
     const self = b.allocator.create(XcodebuildStep) catch @panic("OOM");
     self.* = .{
         .build = build_step,
-        .app_executable = b.pathFromRoot(b.fmt(
+        .app_executable = b.path(b.fmt(
             "macos/build/{s}/Bobrvm.app/Contents/MacOS/Bobrvm",
             .{configuration.toString()},
         )),

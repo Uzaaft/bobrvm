@@ -190,8 +190,8 @@ pub const Config = extern struct {
     select: u8 = 0,
     subsel: u8 = 0,
     size: u8 = 0,
-    _reserved: [5]u8 = .{0} ** 5,
-    data: [128]u8 = .{0} ** 128,
+    _reserved: [5]u8 = @splat(0),
+    data: [128]u8 = @splat(0),
 };
 
 /// Input device.
@@ -309,9 +309,9 @@ pub const Input = struct {
     /// Inject a key event while preserving the evdev repeat value.
     pub fn injectKeyAction(self: *Input, keycode: u16, action: KeyAction) !void {
         try self.queueEvent(.{
-            .type = @intFromEnum(EventType.key),
+            .type = @backingInt(EventType.key),
             .code = keycode,
-            .value = @intFromEnum(action),
+            .value = @backingInt(action),
         });
         try self.queueSyn();
     }
@@ -320,15 +320,15 @@ pub const Input = struct {
     pub fn injectRelative(self: *Input, dx: i32, dy: i32) !void {
         if (dx != 0) {
             try self.queueEvent(.{
-                .type = @intFromEnum(EventType.rel),
-                .code = @intFromEnum(RelCode.x),
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.x),
                 .value = dx,
             });
         }
         if (dy != 0) {
             try self.queueEvent(.{
-                .type = @intFromEnum(EventType.rel),
-                .code = @intFromEnum(RelCode.y),
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.y),
                 .value = dy,
             });
         }
@@ -342,16 +342,16 @@ pub const Input = struct {
         if (x != self.abs_x) {
             self.abs_x = x;
             try self.queueEvent(.{
-                .type = @intFromEnum(EventType.abs),
-                .code = @intFromEnum(AbsCode.x),
+                .type = @backingInt(EventType.abs),
+                .code = @backingInt(AbsCode.x),
                 .value = x,
             });
         }
         if (y != self.abs_y) {
             self.abs_y = y;
             try self.queueEvent(.{
-                .type = @intFromEnum(EventType.abs),
-                .code = @intFromEnum(AbsCode.y),
+                .type = @backingInt(EventType.abs),
+                .code = @backingInt(AbsCode.y),
                 .value = y,
             });
         }
@@ -361,7 +361,7 @@ pub const Input = struct {
     /// Inject mouse button event.
     pub fn injectButton(self: *Input, button: u16, pressed: bool) !void {
         try self.queueEvent(.{
-            .type = @intFromEnum(EventType.key),
+            .type = @backingInt(EventType.key),
             .code = button,
             .value = if (pressed) 1 else 0,
         });
@@ -372,15 +372,15 @@ pub const Input = struct {
     pub fn injectScroll(self: *Input, dx: i32, dy: i32) !void {
         if (dy != 0) {
             try self.queueEvent(.{
-                .type = @intFromEnum(EventType.rel),
-                .code = @intFromEnum(RelCode.wheel),
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.wheel),
                 .value = dy,
             });
         }
         if (dx != 0) {
             try self.queueEvent(.{
-                .type = @intFromEnum(EventType.rel),
-                .code = @intFromEnum(RelCode.hwheel),
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.hwheel),
                 .value = dx,
             });
         }
@@ -404,7 +404,7 @@ pub const Input = struct {
 
     fn queueSyn(self: *Input) !void {
         try self.queueEvent(.{
-            .type = @intFromEnum(EventType.syn),
+            .type = @backingInt(EventType.syn),
             .code = 0,
             .value = 0,
         });
@@ -415,15 +415,15 @@ pub const Input = struct {
     // =========================================================================
 
     pub fn read(self: *Input, offset: u12) u32 {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
 
     pub fn write(self: *Input, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            self.writeConfig(offset - @intFromEnum(mmio.Reg.config), value);
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            self.writeConfig(offset - @backingInt(mmio.Reg.config), value);
             return;
         }
         self.transport.write(offset, value);
@@ -463,7 +463,7 @@ pub const Input = struct {
                 const ids = DeviceIds{
                     .bustype = 0x06, // BUS_VIRTUAL
                     .vendor = 0x1234,
-                    .product = @intFromEnum(self.subtype),
+                    .product = @backingInt(self.subtype),
                     .version = 1,
                 };
                 const bytes = std.mem.asBytes(&ids);
@@ -496,7 +496,7 @@ pub const Input = struct {
     /// (select=EV_BITS, subsel=<EV_*>); returns the bitmap size in bytes.
     /// A size of 0 means the event type is unsupported.
     fn getEvBits(self: *Input) u8 {
-        const subsel: EventType = @enumFromInt(self.config.subsel);
+        const subsel: EventType = @fromBackingInt(@intCast(self.config.subsel));
         switch (self.subtype) {
             .keyboard => switch (subsel) {
                 .key => {
@@ -688,10 +688,10 @@ test "Input init keyboard" {
     const input = try Input.init(std.testing.allocator, .keyboard);
     defer input.deinit();
 
-    const magic = input.read(@intFromEnum(mmio.Reg.magic));
+    const magic = input.read(@backingInt(mmio.Reg.magic));
     try std.testing.expectEqual(mmio.MAGIC, magic);
 
-    const device_id = input.read(@intFromEnum(mmio.Reg.device_id));
+    const device_id = input.read(@backingInt(mmio.Reg.device_id));
     try std.testing.expectEqual(@as(u32, 18), device_id);
 }
 
@@ -706,7 +706,7 @@ test "Input unknown config selector reports no data" {
     const input = try Input.init(std.testing.allocator, .keyboard);
     defer input.deinit();
 
-    const config_offset = @intFromEnum(mmio.Reg.config);
+    const config_offset = @backingInt(mmio.Reg.config);
     input.write(config_offset, std.math.maxInt(u8));
 
     const config = input.read(config_offset);
@@ -718,18 +718,18 @@ test "Input tablet advertises absolute axes, buttons, and wheels" {
     const input = try Input.init(std.testing.allocator, .tablet);
     defer input.deinit();
 
-    input.config.subsel = @intFromEnum(EventType.abs);
+    input.config.subsel = @backingInt(EventType.abs);
     try std.testing.expectEqual(@as(u8, 1), input.getEvBits());
     try std.testing.expectEqual(@as(u8, 0x03), input.config.data[0]);
 
-    input.config.subsel = @intFromEnum(EventType.key);
+    input.config.subsel = @backingInt(EventType.key);
     _ = input.getEvBits();
     inline for ([_]u16{ 0x110, 0x111, 0x112 }) |code| {
         try std.testing.expect(input.config.data[code / 8] &
             (@as(u8, 1) << @intCast(code % 8)) != 0);
     }
 
-    input.config.subsel = @intFromEnum(EventType.rel);
+    input.config.subsel = @backingInt(EventType.rel);
     _ = input.getEvBits();
     inline for ([_]u16{ 0x06, 0x08 }) |code| {
         try std.testing.expect(input.config.data[code / 8] &
@@ -747,7 +747,7 @@ test "Input inject key" {
 
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     input.alloc = counted.allocator();
-    try input.injectKey(@intFromEnum(KeyCode.a), true);
+    try input.injectKey(@backingInt(KeyCode.a), true);
     input.alloc = std.testing.allocator;
 
     // Should have key event + syn event
@@ -760,7 +760,7 @@ test "Input preserves key repeat events" {
     const input = try Input.init(std.testing.allocator, .keyboard);
     defer input.deinit();
 
-    try input.injectKeyAction(@intFromEnum(KeyCode.a), .repeat);
+    try input.injectKeyAction(@backingInt(KeyCode.a), .repeat);
 
     try std.testing.expectEqual(@as(usize, 2), input.pending_count);
     try std.testing.expectEqual(@as(i32, 2), input.pending_events[0].value);
@@ -778,12 +778,12 @@ test "Input inject absolute position without allocation" {
     try std.testing.expectEqual(@as(usize, 0), counted.allocations);
     try std.testing.expectEqual(@as(usize, 0), counted.allocated_bytes);
     try std.testing.expectEqual(@as(usize, 3), input.pending_count);
-    try std.testing.expectEqual(@as(u16, @intFromEnum(EventType.abs)), input.pending_events[0].type);
-    try std.testing.expectEqual(@as(u16, @intFromEnum(AbsCode.x)), input.pending_events[0].code);
+    try std.testing.expectEqual(@as(u16, @backingInt(EventType.abs)), input.pending_events[0].type);
+    try std.testing.expectEqual(@as(u16, @backingInt(AbsCode.x)), input.pending_events[0].code);
     try std.testing.expectEqual(@as(i32, 123), input.pending_events[0].value);
-    try std.testing.expectEqual(@as(u16, @intFromEnum(AbsCode.y)), input.pending_events[1].code);
+    try std.testing.expectEqual(@as(u16, @backingInt(AbsCode.y)), input.pending_events[1].code);
     try std.testing.expectEqual(@as(i32, 456), input.pending_events[1].value);
-    try std.testing.expectEqual(@as(u16, @intFromEnum(EventType.syn)), input.pending_events[2].type);
+    try std.testing.expectEqual(@as(u16, @backingInt(EventType.syn)), input.pending_events[2].type);
 }
 
 test "Input pending event ring wraps without allocation" {
@@ -803,8 +803,8 @@ test "Input pending event ring wraps without allocation" {
 }
 
 test "KeyCode values" {
-    try std.testing.expectEqual(@as(u16, 30), @intFromEnum(KeyCode.a));
-    try std.testing.expectEqual(@as(u16, 0x110), @intFromEnum(KeyCode.btn_left));
+    try std.testing.expectEqual(@as(u16, 30), @backingInt(KeyCode.a));
+    try std.testing.expectEqual(@as(u16, 0x110), @backingInt(KeyCode.btn_left));
 }
 
 var test_guest_mem: [8192]u8 = undefined;
@@ -833,12 +833,12 @@ test "Input delivers events into a guest ring" {
     std.mem.writeInt(u16, test_guest_mem[0x404..0x406], 0, .little); // avail.ring[0] = 0
 
     // Configure the transport's queue 0 via MMIO like a driver would.
-    input.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    input.write(@intFromEnum(mmio.Reg.queue_num), 64);
-    input.write(@intFromEnum(mmio.Reg.queue_desc_low), 0x1000);
-    input.write(@intFromEnum(mmio.Reg.queue_driver_low), 0x1400);
-    input.write(@intFromEnum(mmio.Reg.queue_device_low), 0x1600);
-    input.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    input.write(@backingInt(mmio.Reg.queue_sel), 0);
+    input.write(@backingInt(mmio.Reg.queue_num), 64);
+    input.write(@backingInt(mmio.Reg.queue_desc_low), 0x1000);
+    input.write(@backingInt(mmio.Reg.queue_driver_low), 0x1400);
+    input.write(@backingInt(mmio.Reg.queue_device_low), 0x1600);
+    input.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     try input.injectKey(30, true); // KEY_A press (+ SYN)
     input.pollEvents();
@@ -862,8 +862,8 @@ test "Input delivers events through indirect descriptors when INDIRECT_DESC is n
     input.setGuestMemory(testGetMem);
 
     // Negotiate VIRTIO_F_RING_INDIRECT_DESC.
-    input.write(@intFromEnum(mmio.Reg.driver_features_sel), 0);
-    input.write(@intFromEnum(mmio.Reg.driver_features), @truncate(ring.Features.INDIRECT_DESC));
+    input.write(@backingInt(mmio.Reg.driver_features_sel), 0);
+    input.write(@backingInt(mmio.Reg.driver_features), @truncate(ring.Features.INDIRECT_DESC));
 
     // Layout (base 0x1000):
     //   desc table @0x1000, avail @0x1400, used @0x1600,
@@ -896,12 +896,12 @@ test "Input delivers events through indirect descriptors when INDIRECT_DESC is n
     std.mem.writeInt(u16, test_guest_mem[0x404..0x406], 0, .little); // avail.ring[0] = 0
     std.mem.writeInt(u16, test_guest_mem[0x406..0x408], 1, .little); // avail.ring[1] = 1
 
-    input.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    input.write(@intFromEnum(mmio.Reg.queue_num), 64);
-    input.write(@intFromEnum(mmio.Reg.queue_desc_low), 0x1000);
-    input.write(@intFromEnum(mmio.Reg.queue_driver_low), 0x1400);
-    input.write(@intFromEnum(mmio.Reg.queue_device_low), 0x1600);
-    input.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    input.write(@backingInt(mmio.Reg.queue_sel), 0);
+    input.write(@backingInt(mmio.Reg.queue_num), 64);
+    input.write(@backingInt(mmio.Reg.queue_desc_low), 0x1000);
+    input.write(@backingInt(mmio.Reg.queue_driver_low), 0x1400);
+    input.write(@backingInt(mmio.Reg.queue_device_low), 0x1600);
+    input.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     try input.injectKey(30, true); // KEY_A press + SYN
     input.pollEvents();
@@ -964,8 +964,8 @@ test "Input EVENT_IDX re-checks avail.idx after setAvailEvent on concurrent buff
     input.setGuestMemory(GuestMemory.bind(RaceMem, &race, RaceMem.get));
 
     // Negotiate EVENT_IDX.
-    input.write(@intFromEnum(mmio.Reg.driver_features_sel), 0);
-    input.write(@intFromEnum(mmio.Reg.driver_features), @truncate(ring.Features.EVENT_IDX));
+    input.write(@backingInt(mmio.Reg.driver_features_sel), 0);
+    input.write(@backingInt(mmio.Reg.driver_features), @truncate(ring.Features.EVENT_IDX));
 
     // Queue size 8: desc @0x1000, avail @0x1400, used @0x1600, buf0 @0x1800.
     std.mem.writeInt(u64, race.mem[0..8], 0x1800, .little);
@@ -974,12 +974,12 @@ test "Input EVENT_IDX re-checks avail.idx after setAvailEvent on concurrent buff
     std.mem.writeInt(u16, race.mem[0x402..0x404], 1, .little); // avail.idx = 1
     std.mem.writeInt(u16, race.mem[0x404..0x406], 0, .little); // avail.ring[0] = 0
 
-    input.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    input.write(@intFromEnum(mmio.Reg.queue_num), 8);
-    input.write(@intFromEnum(mmio.Reg.queue_desc_low), 0x1000);
-    input.write(@intFromEnum(mmio.Reg.queue_driver_low), 0x1400);
-    input.write(@intFromEnum(mmio.Reg.queue_device_low), 0x1600);
-    input.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    input.write(@backingInt(mmio.Reg.queue_sel), 0);
+    input.write(@backingInt(mmio.Reg.queue_num), 8);
+    input.write(@backingInt(mmio.Reg.queue_desc_low), 0x1000);
+    input.write(@backingInt(mmio.Reg.queue_driver_low), 0x1400);
+    input.write(@backingInt(mmio.Reg.queue_device_low), 0x1600);
+    input.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     try input.injectKey(30, true); // 2 events: EV_KEY + EV_SYN
     input.pollEvents();

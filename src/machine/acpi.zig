@@ -181,11 +181,11 @@ fn buildFadt(out: *Aml, layout: Layout) Error!void {
     _ = layout;
     var body = Aml.init(out.alloc);
     defer body.deinit();
-    try body.raw(&[_]u8{0} ** (112 - 36)); // FIRMWARE_CTRL .. Reserved
+    try body.raw(&@as([(112 - 36)]u8, @splat(0))); // FIRMWARE_CTRL .. Reserved
     const HW_REDUCED_ACPI: u32 = 1 << 20;
     const LOW_POWER_S0_IDLE_CAPABLE: u32 = 1 << 21;
     try body.appendInt(u32, HW_REDUCED_ACPI | LOW_POWER_S0_IDLE_CAPABLE); // 112 Flags
-    try body.raw(&[_]u8{0} ** 12); // 116 RESET_REG
+    try body.raw(&@as([12]u8, @splat(0))); // 116 RESET_REG
     try body.byte(0); // 128 RESET_VALUE
     const PSCI_COMPLIANT: u16 = 1 << 0;
     const PSCI_USE_HVC: u16 = 1 << 1;
@@ -193,7 +193,7 @@ fn buildFadt(out: *Aml, layout: Layout) Error!void {
     try body.byte(0); // 131 FADT minor version
     try body.appendInt(u64, 0); // 132 X_FIRMWARE_CTRL
     try body.appendInt(u64, 0); // 140 X_DSDT (patched)
-    try body.raw(&[_]u8{0} ** (276 - 148));
+    try body.raw(&@as([(276 - 148)]u8, @splat(0)));
     assert(body.items().len == 276 - HEADER_LEN);
     try appendHeader(out, "FACP", 6, body.items().len);
     try out.raw(body.items());
@@ -526,7 +526,7 @@ pub const Loader = struct {
         var payload: [FILE_NAME_LEN + 5]u8 = undefined;
         payload[0..FILE_NAME_LEN].* = fileName(file);
         std.mem.writeInt(u32, payload[FILE_NAME_LEN..][0..4], alignment, .little);
-        payload[FILE_NAME_LEN + 4] = @intFromEnum(zone);
+        payload[FILE_NAME_LEN + 4] = @backingInt(zone);
         try self.command(CMD_ALLOCATE, &payload);
     }
 

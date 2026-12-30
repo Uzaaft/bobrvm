@@ -86,7 +86,7 @@ pub export fn bobrvm_fprint_transport_request(
 
     if (!connectSocket(fd, socket_path)) return self.failure(.connect_failed);
     var payload: [2 + username_bytes_max]u8 = undefined;
-    payload[0] = @intFromEnum(operation);
+    payload[0] = @backingInt(operation);
     payload[1] = @intCast(username.len);
     @memcpy(payload[2..][0..username.len], username);
     writeAll(fd, payload[0 .. 2 + username.len]) catch return self.failure(.write_failed);
@@ -189,20 +189,20 @@ fn validRequest(username: []const u8, socket_path: []const u8) bool {
 
 fn operationFromByte(value: u8) ?Operation {
     return switch (value) {
-        @intFromEnum(Operation.enroll) => .enroll,
-        @intFromEnum(Operation.verify) => .verify,
+        @backingInt(Operation.enroll) => .enroll,
+        @backingInt(Operation.verify) => .verify,
         else => null,
     };
 }
 
 fn resultFromByte(value: u8) ?Result {
     return switch (value) {
-        @intFromEnum(Result.success) => .success,
-        @intFromEnum(Result.no_match) => .no_match,
-        @intFromEnum(Result.cancelled) => .cancelled,
-        @intFromEnum(Result.unavailable) => .unavailable,
-        @intFromEnum(Result.locked) => .locked,
-        @intFromEnum(Result.failed) => .failed,
+        @backingInt(Result.success) => .success,
+        @backingInt(Result.no_match) => .no_match,
+        @backingInt(Result.cancelled) => .cancelled,
+        @backingInt(Result.unavailable) => .unavailable,
+        @backingInt(Result.locked) => .locked,
+        @backingInt(Result.failed) => .failed,
         else => null,
     };
 }
@@ -211,7 +211,7 @@ test "request validation bounds usernames and Unix socket paths" {
     const testing = std.testing;
     try testing.expect(validRequest("alice", "/run/bobrvm/touch-id.sock"));
     try testing.expect(!validRequest("", "/run/bobrvm/touch-id.sock"));
-    try testing.expect(!validRequest(&([_]u8{'a'} ** 65), "/run/bobrvm/touch-id.sock"));
+    try testing.expect(!validRequest(&(@as([65]u8, @splat('a'))), "/run/bobrvm/touch-id.sock"));
     try testing.expect(!validRequest("\xff", "/run/bobrvm/touch-id.sock"));
     try testing.expect(!validRequest("alice", ""));
 }

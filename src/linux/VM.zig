@@ -510,7 +510,7 @@ fn persistVariablesFile(
 
     const file = try std.Io.Dir.cwd().createFile(io, temporary_path, .{
         .exclusive = true,
-        .permissions = @enumFromInt(0o600),
+        .permissions = @fromBackingInt(@intCast(0o600)),
     });
     var file_open = true;
     defer if (file_open) file.close(io);
@@ -556,8 +556,8 @@ fn readFile(
 }
 
 test "Linux VM lifecycle states have a stable order" {
-    try std.testing.expectEqual(@as(u8, 0), @intFromEnum(State.ready));
-    try std.testing.expectEqual(@as(u8, 4), @intFromEnum(State.stopped));
+    try std.testing.expectEqual(@as(u8, 0), @backingInt(State.ready));
+    try std.testing.expectEqual(@as(u8, 4), @backingInt(State.stopped));
 }
 
 test "UEFI variables atomically replace a read-only template copy" {
@@ -571,7 +571,7 @@ test "UEFI variables atomically replace a read-only template copy" {
     });
 
     const original = try std.Io.Dir.createFileAbsolute(global.io(), path, .{
-        .permissions = @enumFromInt(0o400),
+        .permissions = @fromBackingInt(@intCast(0o400)),
     });
     try original.writePositionalAll(global.io(), "old", 0);
     original.close(global.io());

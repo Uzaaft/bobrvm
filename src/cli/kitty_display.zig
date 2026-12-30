@@ -674,7 +674,7 @@ test "scanout conversion rejects invalid buffer geometry" {
 test "root transmission creates one persistent placement" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    const payload = [_]u8{0xa5} ** (payload_bytes_max + 1);
+    const payload = @as([(payload_bytes_max + 1)]u8, @splat(0xa5));
 
     try encodeTransmission(
         &output.writer,
@@ -702,7 +702,7 @@ test "root transmission creates one persistent placement" {
 test "animation transmissions create and edit a bounded second frame" {
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    const payload = [_]u8{0xa5} ** (payload_bytes_max + 1);
+    const payload = @as([(payload_bytes_max + 1)]u8, @splat(0xa5));
 
     try encodeTransmission(
         &output.writer,

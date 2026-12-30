@@ -299,7 +299,7 @@ test "create: max-length confirmation, strict name validation, and empty socket 
         }
     };
 
-    const max_name = "a" ** Config.MAX_NAME_BYTES;
+    const max_name = &@as([Config.MAX_NAME_BYTES]u8, @splat('a'));
     var it_max = SliceIter{ .items = &.{max_name} };
     const p_max = (try parseArgs(alloc, &it_max)).?;
     try std.testing.expectEqualStrings(max_name, p_max.name);
@@ -319,7 +319,7 @@ test "create: max-length confirmation, strict name validation, and empty socket 
         ".dotvm",
         "bad\nname",
         "bad\tname",
-        "a" ** (Config.MAX_NAME_BYTES + 1),
+        &@as([(Config.MAX_NAME_BYTES + 1)]u8, @splat('a')),
     };
     for (bad_names) |bad| {
         var it_bad = SliceIter{ .items = &.{bad} };

@@ -167,9 +167,9 @@ pub const RasterizerState = struct {
             state.light_twoside = (s0 & (1 << 5)) != 0;
             state.sprite_coord_mode = (s0 & (1 << 6)) != 0;
             state.point_quad_rasterization = (s0 & (1 << 7)) != 0;
-            state.cull_face = @enumFromInt(@as(u2, @truncate((s0 >> 8) & 0x3)));
-            state.fill_front = @enumFromInt(@as(u2, @truncate((s0 >> 10) & 0x3)));
-            state.fill_back = @enumFromInt(@as(u2, @truncate((s0 >> 12) & 0x3)));
+            state.cull_face = @fromBackingInt(@intCast(@as(u2, @truncate((s0 >> 8) & 0x3))));
+            state.fill_front = @fromBackingInt(@intCast(@as(u2, @truncate((s0 >> 10) & 0x3))));
+            state.fill_back = @fromBackingInt(@intCast(@as(u2, @truncate((s0 >> 12) & 0x3))));
             state.scissor = (s0 & (1 << 14)) != 0;
             state.front_ccw = (s0 & (1 << 15)) != 0;
         }
@@ -241,9 +241,9 @@ pub const DepthStencilAlphaState = struct {
             const s0 = data[0];
             state.depth_enabled = (s0 & (1 << 0)) != 0;
             state.depth_writemask = (s0 & (1 << 1)) != 0;
-            state.depth_func = @enumFromInt(@as(u3, @truncate((s0 >> 2) & 0x7)));
+            state.depth_func = @fromBackingInt(@intCast(@as(u3, @truncate((s0 >> 2) & 0x7))));
             state.alpha_enabled = (s0 & (1 << 8)) != 0;
-            state.alpha_func = @enumFromInt(@as(u3, @truncate((s0 >> 9) & 0x7)));
+            state.alpha_func = @fromBackingInt(@intCast(@as(u3, @truncate((s0 >> 9) & 0x7))));
         }
 
         // Parse stencil states (S1, S2 for front; S3, S4 for back)
@@ -251,10 +251,10 @@ pub const DepthStencilAlphaState = struct {
             if (data.len >= 2 + face * 2) {
                 const s1 = data[1 + face * 2];
                 state.stencil[face].enabled = (s1 & (1 << 0)) != 0;
-                state.stencil[face].func = @enumFromInt(@as(u3, @truncate((s1 >> 1) & 0x7)));
-                state.stencil[face].fail_op = @enumFromInt(@as(u3, @truncate((s1 >> 4) & 0x7)));
-                state.stencil[face].zpass_op = @enumFromInt(@as(u3, @truncate((s1 >> 7) & 0x7)));
-                state.stencil[face].zfail_op = @enumFromInt(@as(u3, @truncate((s1 >> 10) & 0x7)));
+                state.stencil[face].func = @fromBackingInt(@intCast(@as(u3, @truncate((s1 >> 1) & 0x7))));
+                state.stencil[face].fail_op = @fromBackingInt(@intCast(@as(u3, @truncate((s1 >> 4) & 0x7))));
+                state.stencil[face].zpass_op = @fromBackingInt(@intCast(@as(u3, @truncate((s1 >> 7) & 0x7))));
+                state.stencil[face].zfail_op = @fromBackingInt(@intCast(@as(u3, @truncate((s1 >> 10) & 0x7))));
                 state.stencil[face].valuemask = @truncate((s1 >> 16) & 0xff);
                 state.stencil[face].writemask = @truncate((s1 >> 24) & 0xff);
             }
@@ -326,14 +326,14 @@ pub const SamplerState = struct {
 
         if (data.len >= 1) {
             const s0 = data[0];
-            state.wrap_s = @enumFromInt(@as(u3, @truncate(s0 & 0x7)));
-            state.wrap_t = @enumFromInt(@as(u3, @truncate((s0 >> 3) & 0x7)));
-            state.wrap_r = @enumFromInt(@as(u3, @truncate((s0 >> 6) & 0x7)));
-            state.min_filter = @enumFromInt(@as(u2, @truncate((s0 >> 9) & 0x3)));
-            state.mag_filter = @enumFromInt(@as(u2, @truncate((s0 >> 11) & 0x3)));
-            state.mip_filter = @enumFromInt(@as(u2, @truncate((s0 >> 13) & 0x3)));
+            state.wrap_s = @fromBackingInt(@intCast(@as(u3, @truncate(s0 & 0x7))));
+            state.wrap_t = @fromBackingInt(@intCast(@as(u3, @truncate((s0 >> 3) & 0x7))));
+            state.wrap_r = @fromBackingInt(@intCast(@as(u3, @truncate((s0 >> 6) & 0x7))));
+            state.min_filter = @fromBackingInt(@intCast(@as(u2, @truncate((s0 >> 9) & 0x3))));
+            state.mag_filter = @fromBackingInt(@intCast(@as(u2, @truncate((s0 >> 11) & 0x3))));
+            state.mip_filter = @fromBackingInt(@intCast(@as(u2, @truncate((s0 >> 13) & 0x3))));
             state.compare_mode = (s0 & (1 << 15)) != 0;
-            state.compare_func = @enumFromInt(@as(u3, @truncate((s0 >> 16) & 0x7)));
+            state.compare_func = @fromBackingInt(@intCast(@as(u3, @truncate((s0 >> 16) & 0x7))));
             state.seamless_cube_map = (s0 & (1 << 19)) != 0;
             state.max_anisotropy = @truncate((s0 >> 20) & 0x1f);
         }
@@ -396,7 +396,7 @@ pub const VertexElementsState = struct {
                 .src_offset = @truncate(data[base]),
                 .instance_divisor = @truncate(data[base + 1]),
                 .vertex_buffer_index = @truncate(data[base + 2]),
-                .src_format = @enumFromInt(data[base + 3]),
+                .src_format = @fromBackingInt(@intCast(data[base + 3])),
             };
         }
 
@@ -452,6 +452,6 @@ test "vertex elements parse the four per-element dwords per virgl_protocol.h" {
     try std.testing.expectEqual(@as(u8, 0), st.elements[0].vertex_buffer_index);
     try std.testing.expectEqual(@as(u16, 1), st.elements[1].instance_divisor);
     try std.testing.expectEqual(@as(u8, 1), st.elements[1].vertex_buffer_index);
-    try std.testing.expectEqual(@as(u32, 29), @intFromEnum(st.elements[0].src_format));
-    try std.testing.expectEqual(@as(u32, 31), @intFromEnum(st.elements[1].src_format));
+    try std.testing.expectEqual(@as(u32, 29), @backingInt(st.elements[0].src_format));
+    try std.testing.expectEqual(@as(u32, 31), @backingInt(st.elements[1].src_format));
 }

@@ -43,7 +43,7 @@ test "shared packet batches preserve order and bound malformed traffic" {
     );
     try std.testing.expect(configured == 0);
     const mac = [6]u8{ 2, 1, 2, 3, 4, 5 };
-    var frame = [_]u8{0} ** (protocol.frame_bytes_max + 2);
+    var frame = @as([(protocol.frame_bytes_max + 2)]u8, @splat(0));
     @memcpy(frame[6..12], &mac);
     for (0..capacity + 1) |index| {
         frame[0] = @intCast(index);

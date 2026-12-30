@@ -90,6 +90,6 @@ fn handleSignal(sig: posix.SIG) callconv(.c) void {
 
     posix.sigaction(sig, &default_handler, null);
     posix.raise(sig) catch {
-        std.process.exit(128 + @as(u8, @intCast(@intFromEnum(sig))));
+        std.process.exit(128 + @as(u8, @intCast(@backingInt(sig))));
     };
 }

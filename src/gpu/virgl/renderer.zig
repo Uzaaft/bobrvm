@@ -192,7 +192,7 @@ fn bytesPerPixel(fmt: metal.MTLPixelFormat) u32 {
 }
 
 const ActivePassKey = struct {
-    cbufs: [8]ResourceHandle = .{0} ** 8,
+    cbufs: [8]ResourceHandle = @splat(0),
     nr_cbufs: u8 = 0,
     depth: ?ResourceHandle = null,
 
@@ -241,12 +241,12 @@ const EncoderState = struct {
     scissor: ?metal.MTLScissorRect = null,
     frag_tex: ?metal.id = null,
     sampler_bound: bool = false,
-    vbuf_ptr: [16]?metal.id = .{null} ** 16,
-    vbuf_off: [16]u32 = .{0} ** 16,
-    vs_ubo_ptr: [16]?metal.id = .{null} ** 16,
-    vs_ubo_off: [16]u32 = .{0} ** 16,
-    fs_ubo_ptr: [16]?metal.id = .{null} ** 16,
-    fs_ubo_off: [16]u32 = .{0} ** 16,
+    vbuf_ptr: [16]?metal.id = @splat(null),
+    vbuf_off: [16]u32 = @splat(0),
+    vs_ubo_ptr: [16]?metal.id = @splat(null),
+    vs_ubo_off: [16]u32 = @splat(0),
+    fs_ubo_ptr: [16]?metal.id = @splat(null),
+    fs_ubo_off: [16]u32 = @splat(0),
 };
 
 pub const Renderer = struct {
@@ -301,7 +301,7 @@ pub const Renderer = struct {
     /// Cached state bound on `active_enc`.
     enc_state: EncoderState = .{},
     /// Coalesced clears waiting to fold into the next render pass's loadAction.
-    pending_color_clears: [8]?PendingColorClear = .{null} ** 8,
+    pending_color_clears: [8]?PendingColorClear = @splat(null),
     pending_depth_clear: ?PendingDepthClear = null,
     /// True while inside `beginBatch()` .. `endBatch()`.
     in_batch: bool = false,
@@ -647,7 +647,7 @@ pub const Renderer = struct {
         if (!has_unrelated) return;
 
         // Save the clears belonging to `key`, flush the rest, then restore.
-        var saved_colors: [8]?PendingColorClear = .{null} ** 8;
+        var saved_colors: [8]?PendingColorClear = @splat(null);
         for (&self.pending_color_clears, 0..) |*slot, i| {
             if (slot.*) |c| {
                 if (key.containsColor(c.handle)) {
@@ -851,7 +851,7 @@ pub const Renderer = struct {
     /// Get (compiling+caching on first use) the passthrough pipeline whose
     /// color attachment matches `format`.
     fn passthroughPipeline(self: *Renderer, format: metal.MTLPixelFormat) Error!metal.RenderPipelineState {
-        const key: NSUInteger = @intFromEnum(format);
+        const key: NSUInteger = @backingInt(format);
         if (self.passthrough.get(key)) |pso| return pso;
 
         const pool = metal.autoreleasePoolPush();
@@ -986,7 +986,7 @@ pub const Renderer = struct {
 
     /// Cached depth-stencil state for (compare func, write enable).
     pub fn ensureDss(self: *Renderer, func: metal.MTLCompareFunction, write: bool) ?metal.DepthStencilState {
-        const key: u32 = (@as(u32, @intCast(@intFromEnum(func))) << 1) | @intFromBool(write);
+        const key: u32 = (@as(u32, @intCast(@backingInt(func))) << 1) | @intFromBool(write);
         if (self.dss_cache.get(key)) |s| return s;
         const desc = metal.DepthStencilDescriptor.create() orelse return null;
         defer desc.release();
@@ -2061,7 +2061,7 @@ test "TGSI texture sampling variants (TXB/TXL/TXF) compile on Metal" {
     const prog = try tgsi.parse(fs_text);
     var msl = try tgsi.emit(alloc, &prog);
     defer msl.deinit(alloc);
-    const z = try alloc.dupeZ(u8, msl.source);
+    const z = try alloc.dupeSentinel(u8, msl.source, 0);
     defer alloc.free(z);
     const lib = r.device.newLibraryWithSource(z) orelse {
         std.debug.print("MSL failed to compile:\n{s}\n", .{msl.source});
@@ -2100,7 +2100,7 @@ test "TGSI integer/bitwise opcodes compile on Metal" {
     const prog = try tgsi.parse(vs_text);
     var msl = try tgsi.emit(alloc, &prog);
     defer msl.deinit(alloc);
-    const z = try alloc.dupeZ(u8, msl.source);
+    const z = try alloc.dupeSentinel(u8, msl.source, 0);
     defer alloc.free(z);
     const lib = r.device.newLibraryWithSource(z) orelse {
         std.debug.print("MSL failed to compile:\n{s}\n", .{msl.source});
@@ -2132,7 +2132,7 @@ test "TGSI ALU opcodes (XPD/NRM/DST/LIT/CEIL) compile on Metal" {
     const prog = try tgsi.parse(vs_text);
     var msl = try tgsi.emit(alloc, &prog);
     defer msl.deinit(alloc);
-    const z = try alloc.dupeZ(u8, msl.source);
+    const z = try alloc.dupeSentinel(u8, msl.source, 0);
     defer alloc.free(z);
     const lib = r.device.newLibraryWithSource(z) orelse {
         std.debug.print("MSL failed to compile:\n{s}\n", .{msl.source});
@@ -2173,7 +2173,7 @@ test "TGSI control flow and extended opcodes compile on Metal" {
     var msl = try tgsi.emit(alloc, &prog);
     defer msl.deinit(alloc);
 
-    const z = try alloc.dupeZ(u8, msl.source);
+    const z = try alloc.dupeSentinel(u8, msl.source, 0);
     defer alloc.free(z);
     const lib = r.device.newLibraryWithSource(z) orelse {
         std.debug.print("MSL failed to compile:\n{s}\n", .{msl.source});
@@ -2218,9 +2218,9 @@ test "TGSI→MSL output compiles on a real Metal device" {
     defer fmsl.deinit(alloc);
 
     // Both translated shaders must compile as MSL on the GPU.
-    const vsrcz = try alloc.dupeZ(u8, vmsl.source);
+    const vsrcz = try alloc.dupeSentinel(u8, vmsl.source, 0);
     defer alloc.free(vsrcz);
-    const fsrcz = try alloc.dupeZ(u8, fmsl.source);
+    const fsrcz = try alloc.dupeSentinel(u8, fmsl.source, 0);
     defer alloc.free(fsrcz);
 
     const vlib = r.device.newLibraryWithSource(vsrcz) orelse return error.TestUnexpectedResult;
@@ -2247,7 +2247,7 @@ test "TGSI→MSL output compiles on a real Metal device" {
     const aprog = try tgsi.parse(arith_vs);
     var amsl = try tgsi.emit(alloc, &aprog);
     defer amsl.deinit(alloc);
-    const asrcz = try alloc.dupeZ(u8, amsl.source);
+    const asrcz = try alloc.dupeSentinel(u8, amsl.source, 0);
     defer alloc.free(asrcz);
     const alib = r.device.newLibraryWithSource(asrcz) orelse return error.TestUnexpectedResult;
     defer alib.release();
@@ -2286,9 +2286,9 @@ test "translated shaders build a real pipeline and draw a triangle" {
     var fmsl = try tgsi.emit(alloc, &fprog);
     defer fmsl.deinit(alloc);
 
-    const vz = try alloc.dupeZ(u8, vmsl.source);
+    const vz = try alloc.dupeSentinel(u8, vmsl.source, 0);
     defer alloc.free(vz);
-    const fz = try alloc.dupeZ(u8, fmsl.source);
+    const fz = try alloc.dupeSentinel(u8, fmsl.source, 0);
     defer alloc.free(fz);
 
     // Vertex layout: attribute 0 = float2 at offset 0, stride 8. Metal

@@ -226,7 +226,7 @@ pub const ExitInfo = struct {
     /// Extract exception class from syndrome.
     pub fn exceptionClass(self: ExitInfo) ExceptionClass {
         const ec: u6 = @truncate(self.syndrome >> 26);
-        return @enumFromInt(ec);
+        return @fromBackingInt(@intCast(ec));
     }
 
     /// Extract instruction length from syndrome (0 = 16-bit, 1 = 32-bit).
@@ -309,7 +309,7 @@ pub const Vcpu = struct {
         try c.check(ret);
 
         return .{
-            .reason = @enumFromInt(self.exit.reason),
+            .reason = @fromBackingInt(@intCast(self.exit.reason)),
             .syndrome = self.exit.exception.syndrome,
             .virtual_address = self.exit.exception.virtual_address,
             .physical_address = self.exit.exception.physical_address,
@@ -320,7 +320,7 @@ pub const Vcpu = struct {
     pub fn getReg(self: *Vcpu, reg: Register) Error!u64 {
         assert(self.created);
         var value: u64 = undefined;
-        const ret = c.hv_vcpu_get_reg(self.handle, @intFromEnum(reg), &value);
+        const ret = c.hv_vcpu_get_reg(self.handle, @backingInt(reg), &value);
         try c.check(ret);
         return value;
     }
@@ -328,7 +328,7 @@ pub const Vcpu = struct {
     /// Set a general-purpose register value.
     pub fn setReg(self: *Vcpu, reg: Register, value: u64) Error!void {
         assert(self.created);
-        const ret = c.hv_vcpu_set_reg(self.handle, @intFromEnum(reg), value);
+        const ret = c.hv_vcpu_set_reg(self.handle, @backingInt(reg), value);
         try c.check(ret);
     }
 
@@ -336,7 +336,7 @@ pub const Vcpu = struct {
     pub fn getSysReg(self: *Vcpu, reg: SystemRegister) Error!u64 {
         assert(self.created);
         var value: u64 = undefined;
-        const ret = c.hv_vcpu_get_sys_reg(self.handle, @intFromEnum(reg), &value);
+        const ret = c.hv_vcpu_get_sys_reg(self.handle, @backingInt(reg), &value);
         try c.check(ret);
         return value;
     }
@@ -344,7 +344,7 @@ pub const Vcpu = struct {
     /// Set a system register value.
     pub fn setSysReg(self: *Vcpu, reg: SystemRegister, value: u64) Error!void {
         assert(self.created);
-        const ret = c.hv_vcpu_set_sys_reg(self.handle, @intFromEnum(reg), value);
+        const ret = c.hv_vcpu_set_sys_reg(self.handle, @backingInt(reg), value);
         try c.check(ret);
     }
 
@@ -352,7 +352,7 @@ pub const Vcpu = struct {
     pub fn getSimdFpReg(self: *Vcpu, reg: SimdFpRegister) Error![16]u8 {
         assert(self.created);
         var value: c.hv_simd_fp_uchar16_t = undefined;
-        const ret = c.hv_vcpu_get_simd_fp_reg(self.handle, @intFromEnum(reg), &value);
+        const ret = c.hv_vcpu_get_simd_fp_reg(self.handle, @backingInt(reg), &value);
         try c.check(ret);
         return value.bytes;
     }
@@ -360,7 +360,7 @@ pub const Vcpu = struct {
     /// Set a SIMD/FP register value (128-bit).
     pub fn setSimdFpReg(self: *Vcpu, reg: SimdFpRegister, value: [16]u8) Error!void {
         assert(self.created);
-        const ret = c.hv_vcpu_set_simd_fp_reg(self.handle, @intFromEnum(reg), .{ .bytes = value });
+        const ret = c.hv_vcpu_set_simd_fp_reg(self.handle, @backingInt(reg), .{ .bytes = value });
         try c.check(ret);
     }
 
@@ -368,7 +368,7 @@ pub const Vcpu = struct {
     pub fn getPendingInterrupt(self: *Vcpu, int_type: InterruptType) Error!bool {
         assert(self.created);
         var pending: bool = undefined;
-        const ret = c.hv_vcpu_get_pending_interrupt(self.handle, @intFromEnum(int_type), &pending);
+        const ret = c.hv_vcpu_get_pending_interrupt(self.handle, @backingInt(int_type), &pending);
         try c.check(ret);
         return pending;
     }
@@ -376,7 +376,7 @@ pub const Vcpu = struct {
     /// Set a pending interrupt.
     pub fn setPendingInterrupt(self: *Vcpu, int_type: InterruptType, pending: bool) Error!void {
         assert(self.created);
-        const ret = c.hv_vcpu_set_pending_interrupt(self.handle, @intFromEnum(int_type), pending);
+        const ret = c.hv_vcpu_set_pending_interrupt(self.handle, @backingInt(int_type), pending);
         try c.check(ret);
     }
 
@@ -467,7 +467,7 @@ test "ExitInfo syndrome parsing" {
 }
 
 test "Register enum values" {
-    try std.testing.expectEqual(@as(c.hv_reg_t, 0), @intFromEnum(Register.x0));
-    try std.testing.expectEqual(@as(c.hv_reg_t, 30), @intFromEnum(Register.lr));
-    try std.testing.expectEqual(@as(c.hv_reg_t, 31), @intFromEnum(Register.pc));
+    try std.testing.expectEqual(@as(c.hv_reg_t, 0), @backingInt(Register.x0));
+    try std.testing.expectEqual(@as(c.hv_reg_t, 30), @backingInt(Register.lr));
+    try std.testing.expectEqual(@as(c.hv_reg_t, 31), @backingInt(Register.pc));
 }

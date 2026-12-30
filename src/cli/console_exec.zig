@@ -956,8 +956,8 @@ test "console_exec: UART draining with probed inactive hvc0 paces 5 KiB script w
     const con = try virtio_console.Console.init(testing.allocator, &.{});
     defer con.deinit();
     // Probe port-0 receive queue ready via MMIO (driver attached, but no shell draining hvc0).
-    con.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    con.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    con.write(@backingInt(mmio.Reg.queue_sel), 0);
+    con.write(@backingInt(mmio.Reg.queue_ready), 1);
     try testing.expect(con.rxActive());
 
     const UartActiveHarness = struct {
@@ -1060,8 +1060,8 @@ test "console_exec: UART active with secondary hvc0 draining 1 KiB then stalling
 
     const con = try virtio_console.Console.init(testing.allocator, &.{});
     defer con.deinit();
-    con.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    con.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    con.write(@backingInt(mmio.Reg.queue_sel), 0);
+    con.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     const StalledSecondaryHarness = struct {
         uart: virtio_uart.Uart = virtio_uart.Uart.init(),
@@ -1178,8 +1178,8 @@ test "console_exec: delayed UART with synchronous hvc0 pre-posted drain complete
 
     const con = try virtio_console.Console.init(testing.allocator, &.{});
     defer con.deinit();
-    con.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    con.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    con.write(@backingInt(mmio.Reg.queue_sel), 0);
+    con.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     const DelayedUartHarness = struct {
         uart: virtio_uart.Uart = virtio_uart.Uart.init(),
@@ -1308,8 +1308,8 @@ test "console_exec: Mode A with concurrent PL011 TX echo burst completes 8 KiB s
 
     const con = try virtio_console.Console.init(testing.allocator, &.{});
     defer con.deinit();
-    con.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    con.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    con.write(@backingInt(mmio.Reg.queue_sel), 0);
+    con.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     const EchoBurstHarness = struct {
         uart: virtio_uart.Uart = virtio_uart.Uart.init(),
@@ -1480,8 +1480,8 @@ test "console_exec: short-timeout hvc0 commands succeed after inactive UART fill
 
     const con = try virtio_console.Console.init(testing.allocator, &.{});
     defer con.deinit();
-    con.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    con.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    con.write(@backingInt(mmio.Reg.queue_sel), 0);
+    con.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     const ShortTimeoutHarness = struct {
         uart: virtio_uart.Uart = virtio_uart.Uart.init(),
@@ -1612,7 +1612,7 @@ test "console_exec: short-timeout hvc0 commands succeed after inactive UART fill
     defer fresh_session.deinit();
     harness.session = &fresh_session;
 
-    const multi_chunk_cmd = "echo " ++ ("a" ** 255);
+    const multi_chunk_cmd = "echo " ++ (&@as([255]u8, @splat('a')));
     const res3 = try fresh_session.run(testing.allocator, multi_chunk_cmd, 130);
     defer testing.allocator.free(res3.output);
     try testing.expectEqual(@as(i64, 0), res3.exit_code);
@@ -1626,8 +1626,8 @@ test "console_exec: active PL011 UART with brief 140ms pause does not drop bytes
 
     const con = try virtio_console.Console.init(testing.allocator, &.{});
     defer con.deinit();
-    con.write(@intFromEnum(mmio.Reg.queue_sel), 0);
-    con.write(@intFromEnum(mmio.Reg.queue_ready), 1);
+    con.write(@backingInt(mmio.Reg.queue_sel), 0);
+    con.write(@backingInt(mmio.Reg.queue_ready), 1);
 
     const BriefPauseHarness = struct {
         uart: virtio_uart.Uart = virtio_uart.Uart.init(),

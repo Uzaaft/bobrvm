@@ -52,7 +52,7 @@ fn checkCommandStream(_: void, smith: *testing.Smith) !void {
 const seed_nop = "\x00\x00\x00\x00";
 const seed_trailing_bytes = "\x00\x00\x00";
 const seed_oversized_clear = "\x07\x00\xff\xff";
-const seed_clear = "\x07\x00\x08\x00" ++ ("\x00" ** 32);
+const seed_clear = "\x07\x00\x08\x00" ++ &@as([32]u8, @splat(0));
 
 test "virgl decoder command stream properties" {
     return testing.fuzz({}, checkCommandStream, .{ .corpus = &.{

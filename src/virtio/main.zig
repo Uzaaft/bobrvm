@@ -84,7 +84,7 @@ test {
 }
 
 test "DeviceId values" {
-    try std.testing.expectEqual(@as(u32, 3), @intFromEnum(DeviceId.console));
-    try std.testing.expectEqual(@as(u32, 16), @intFromEnum(DeviceId.gpu));
-    try std.testing.expectEqual(@as(u32, 26), @intFromEnum(DeviceId.fs));
+    try std.testing.expectEqual(@as(u32, 3), @backingInt(DeviceId.console));
+    try std.testing.expectEqual(@as(u32, 16), @backingInt(DeviceId.gpu));
+    try std.testing.expectEqual(@as(u32, 26), @backingInt(DeviceId.fs));
 }

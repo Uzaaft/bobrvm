@@ -172,7 +172,7 @@ pub const WakePipe = struct {
 const fd_set_size: posix.fd_t = 1024;
 const FdMask = if (builtin.os.tag == .macos) i32 else c_long;
 const fd_mask_bits = @bitSizeOf(FdMask);
-const FdMaskUnsigned = std.meta.Int(.unsigned, fd_mask_bits);
+const FdMaskUnsigned = @Int(.unsigned, fd_mask_bits);
 
 const FdSet = extern struct {
     bits: [fd_set_size / fd_mask_bits]FdMask = @splat(0),

@@ -284,8 +284,8 @@ pub fn createResourceRecord(self: *GpuDevice, resource: Resource) Error!void {
 
     var args = CreateArgs{
         .handle = resource.handle,
-        .target = @intFromEnum(resource.target),
-        .format = @intFromEnum(resource.format),
+        .target = @backingInt(resource.target),
+        .format = @backingInt(resource.format),
         .bind = resource.bind,
         .width = resource.width,
         .height = resource.height,

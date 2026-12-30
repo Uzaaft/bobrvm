@@ -420,14 +420,14 @@ pub const Net = struct {
     }
 
     pub fn read(self: *Net, offset: u12) u32 {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
 
     pub fn write(self: *Net, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
+        if (offset >= @backingInt(mmio.Reg.config)) {
             return; // config is read-only
         }
         self.transport.write(offset, value);
@@ -1452,9 +1452,9 @@ test "Net init" {
     const net = try Net.init(testing.allocator);
     defer net.deinit();
 
-    try testing.expectEqual(@as(u32, 1), net.read(@intFromEnum(mmio.Reg.device_id)));
+    try testing.expectEqual(@as(u32, 1), net.read(@backingInt(mmio.Reg.device_id)));
     // MAC low bytes in config
-    const mac0 = net.read(@intFromEnum(mmio.Reg.config));
+    const mac0 = net.read(@backingInt(mmio.Reg.config));
     try testing.expectEqual(@as(u32, 0x00005452), mac0 & 0x00FFFFFF);
 }
 

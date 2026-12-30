@@ -136,21 +136,21 @@ pub const Balloon = struct {
 
     /// Handle MMIO read.
     pub fn read(self: *Balloon, offset: u12) u32 {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
 
     /// Handle MMIO write.
     pub fn write(self: *Balloon, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
+        if (offset >= @backingInt(mmio.Reg.config)) {
             // Config space is host-managed here (we maintain `actual`
             // ourselves as buffers are processed), so guest config writes
             // are ignored.
             return;
         }
-        if (offset == @intFromEnum(mmio.Reg.status) and @as(u8, @truncate(value)) == 0) {
+        if (offset == @backingInt(mmio.Reg.status) and @as(u8, @truncate(value)) == 0) {
             self.reset();
             return;
         }
@@ -330,16 +330,16 @@ test "Balloon init and identity" {
     const balloon = try Balloon.init(testing.allocator);
     defer balloon.deinit();
 
-    try testing.expectEqual(mmio.MAGIC, balloon.read(@intFromEnum(mmio.Reg.magic)));
-    try testing.expectEqual(@as(u32, 5), balloon.read(@intFromEnum(mmio.Reg.device_id)));
+    try testing.expectEqual(mmio.MAGIC, balloon.read(@backingInt(mmio.Reg.magic)));
+    try testing.expectEqual(@as(u32, 5), balloon.read(@backingInt(mmio.Reg.device_id)));
 
     // VIRTIO_F_VERSION_1 (bit 32) + RING_COMMON (INDIRECT_DESC | EVENT_IDX).
-    balloon.write(@intFromEnum(mmio.Reg.device_features_sel), 1);
-    try testing.expectEqual(@as(u32, 1), balloon.read(@intFromEnum(mmio.Reg.device_features)));
-    balloon.write(@intFromEnum(mmio.Reg.device_features_sel), 0);
+    balloon.write(@backingInt(mmio.Reg.device_features_sel), 1);
+    try testing.expectEqual(@as(u32, 1), balloon.read(@backingInt(mmio.Reg.device_features)));
+    balloon.write(@backingInt(mmio.Reg.device_features_sel), 0);
     try testing.expectEqual(
         @as(u32, @truncate(ring.Features.RING_COMMON)),
-        balloon.read(@intFromEnum(mmio.Reg.device_features)),
+        balloon.read(@backingInt(mmio.Reg.device_features)),
     );
 }
 
@@ -347,7 +347,7 @@ test "Balloon config round-trip and setTarget raises config-change" {
     const balloon = try Balloon.init(testing.allocator);
     defer balloon.deinit();
 
-    const cfg = @intFromEnum(mmio.Reg.config);
+    const cfg = @backingInt(mmio.Reg.config);
     // num_pages at offset 0, actual at offset 4.
     balloon.config.num_pages = 0x1234;
     balloon.config.actual = 0x5678;
@@ -415,9 +415,9 @@ test "Balloon inflate advances actual, used ring, and keeps pages readable" {
         .driver_addr = 0x200,
         .device_addr = 0x300,
     };
-    balloon.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    balloon.write(@backingInt(mmio.Reg.status), 0x0C);
 
-    balloon.write(@intFromEnum(mmio.Reg.queue_notify), 0);
+    balloon.write(@backingInt(mmio.Reg.queue_notify), 0);
 
     // Accounting advanced by two pages.
     try testing.expectEqual(@as(u32, 2), balloon.config.actual);
@@ -477,9 +477,9 @@ test "Balloon deflate decrements actual" {
         .driver_addr = 0x200,
         .device_addr = 0x300,
     };
-    balloon.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    balloon.write(@backingInt(mmio.Reg.status), 0x0C);
 
-    balloon.write(@intFromEnum(mmio.Reg.queue_notify), 1);
+    balloon.write(@backingInt(mmio.Reg.queue_notify), 1);
 
     // Two pages reclaimed: 3 - 2 = 1.
     try testing.expectEqual(@as(u32, 1), balloon.config.actual);
@@ -591,7 +591,7 @@ test "Balloon reset clears 16 KiB sub-page occupancy so post-reset single inflat
     try testing.expectEqual(@as(u32, 3), balloon.config.actual);
 
     // Guest resets device via MMIO status = 0 (reboot / driver reload).
-    balloon.write(@intFromEnum(mmio.Reg.status), 0);
+    balloon.write(@backingInt(mmio.Reg.status), 0);
     try testing.expectEqual(@as(u32, 0), balloon.config.actual);
     try testing.expectEqual(@as(usize, 0), balloon.host_page_occupancy.count());
     try testing.expectEqual(@as(u16, 0), balloon.last_avail[0]);
@@ -754,8 +754,8 @@ test "Balloon status write with zero low byte (0x100) resets occupancy and trans
     try testing.expectEqual(@as(u32, 3), balloon.config.actual);
 
     // mmio.Transport truncates status to u8, so 0x100 resets transport and must also reset Balloon.
-    balloon.write(@intFromEnum(mmio.Reg.status), 0x100);
-    try testing.expectEqual(@as(u32, 0), balloon.read(@intFromEnum(mmio.Reg.status)));
+    balloon.write(@backingInt(mmio.Reg.status), 0x100);
+    try testing.expectEqual(@as(u32, 0), balloon.read(@backingInt(mmio.Reg.status)));
     try testing.expectEqual(@as(usize, 0), balloon.host_page_occupancy.count());
     try testing.expectEqual(@as(u32, 0), balloon.config.actual);
     try testing.expectEqual(@as(u16, 0), balloon.last_avail[0]);

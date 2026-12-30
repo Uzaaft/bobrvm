@@ -165,7 +165,7 @@ fn writeCommon(
     size: u8,
     value: u32,
 ) void {
-    transport.writeBar(@intFromEnum(reg), size, value);
+    transport.writeBar(@backingInt(reg), size, value);
 }
 
 fn applyFeatureOperation(
@@ -270,7 +270,7 @@ fn expectTransport(
     try testing.expectEqual(model.queue_select, transport.queue_select);
     try testing.expectEqual(
         @as(u32, model.status),
-        transport.readBar(@intFromEnum(virtio_pci.CommonCfgReg.device_status), 1),
+        transport.readBar(@backingInt(virtio_pci.CommonCfgReg.device_status), 1),
     );
     try testing.expectEqual(model.isr_status, @as(u8, @bitCast(transport.isr_status)));
     try testing.expectEqual(model.config_generation, transport.config_generation);

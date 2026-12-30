@@ -4,7 +4,7 @@
   qemu_kvm,
   spice-vdagent,
   stdenv,
-  zig_0_16,
+  zig_0_17,
 }: let
   guestBinaries = stdenv.mkDerivation {
     pname = "bobrvm-guest-binaries";
@@ -26,7 +26,7 @@
         ../pkg/libfprint-bobrvm/bobrvm_transport.h
       ];
     };
-    nativeBuildInputs = [zig_0_16];
+    nativeBuildInputs = [zig_0_17];
     dontConfigure = true;
     dontUseZigBuild = true;
     buildPhase = ''

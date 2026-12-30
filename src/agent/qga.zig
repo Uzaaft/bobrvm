@@ -51,7 +51,7 @@ pub const Qga = struct {
     /// Kind of the in-flight watched request so integer/object returns
     /// (e.g. guest-file-open vs guest-sync, file-read vs file-write) are
     /// dispatched unambiguously.
-    watched_kind: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(WatchedKind.none)),
+    watched_kind: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(WatchedKind.none)),
     /// File handle returned by guest-file-open; -1 = none yet.
     file_handle: std.atomic.Value(i64) = std.atomic.Value(i64).init(-1),
     file_read_eof: bool = false,
@@ -320,7 +320,7 @@ pub const Qga = struct {
             self.state_mutex.lockUncancelable(io());
             defer self.state_mutex.unlock(io());
             self.exec_pid.store(-1, .release);
-            self.watched_kind.store(@intFromEnum(WatchedKind.exec), .release);
+            self.watched_kind.store(@backingInt(WatchedKind.exec), .release);
             self.watched_request_id.store(request_id, .release);
         }
         self.send(line);
@@ -337,7 +337,7 @@ pub const Qga = struct {
             self.exec_status = .{};
             self.exec_out.clearRetainingCapacity();
             self.exec_err.clearRetainingCapacity();
-            self.watched_kind.store(@intFromEnum(WatchedKind.exec_status), .release);
+            self.watched_kind.store(@backingInt(WatchedKind.exec_status), .release);
             self.watched_request_id.store(request_id, .release);
         }
         var buffer: [128]u8 = undefined;
@@ -415,7 +415,7 @@ pub const Qga = struct {
             self.state_mutex.lockUncancelable(io());
             defer self.state_mutex.unlock(io());
             self.file_handle.store(-1, .release);
-            self.watched_kind.store(@intFromEnum(WatchedKind.file_open), .release);
+            self.watched_kind.store(@backingInt(WatchedKind.file_open), .release);
             self.watched_request_id.store(request_id, .release);
         }
         self.send(line);
@@ -433,7 +433,7 @@ pub const Qga = struct {
             self.file_read_eof = false;
             self.file_read_count = 0;
             self.file_read_buf.clearRetainingCapacity();
-            self.watched_kind.store(@intFromEnum(WatchedKind.file_read), .release);
+            self.watched_kind.store(@backingInt(WatchedKind.file_read), .release);
             self.watched_request_id.store(request_id, .release);
         }
 
@@ -482,7 +482,7 @@ pub const Qga = struct {
             defer self.state_mutex.unlock(io());
             self.file_write_count = 0;
             self.file_write_eof = false;
-            self.watched_kind.store(@intFromEnum(WatchedKind.file_write), .release);
+            self.watched_kind.store(@backingInt(WatchedKind.file_write), .release);
             self.watched_request_id.store(request_id, .release);
         }
         self.send(line);
@@ -496,7 +496,7 @@ pub const Qga = struct {
         {
             self.state_mutex.lockUncancelable(io());
             defer self.state_mutex.unlock(io());
-            self.watched_kind.store(@intFromEnum(WatchedKind.file_close), .release);
+            self.watched_kind.store(@backingInt(WatchedKind.file_close), .release);
             self.watched_request_id.store(request_id, .release);
         }
 
@@ -595,10 +595,12 @@ pub const Qga = struct {
         const trimmed = std.mem.trim(u8, line, " \r\t");
         if (trimmed.len == 0) return;
 
-        var stack_allocator = std.heap.stackFallback(parse_scratch_bytes, self.alloc);
+        var stack_allocator_buffer: [parse_scratch_bytes]u8 = undefined;
+
+        var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, self.alloc);
         var parsed = std.json.parseFromSlice(
             std.json.Value,
-            stack_allocator.get(),
+            stack_allocator.allocator(),
             trimmed,
             .{},
         ) catch {
@@ -639,7 +641,7 @@ pub const Qga = struct {
             // Ignore duplicate late frames for an already-completed watched request.
             if (self.watched_response_id.load(.acquire) == request_id) break :blk true;
 
-            const kind: WatchedKind = @enumFromInt(self.watched_kind.load(.acquire));
+            const kind: WatchedKind = @fromBackingInt(@intCast(self.watched_kind.load(.acquire)));
             var parse_failed = false;
             if (ret_opt) |ret| {
                 switch (kind) {
@@ -820,7 +822,7 @@ pub const Qga = struct {
         {
             self.state_mutex.lockUncancelable(io());
             defer self.state_mutex.unlock(io());
-            self.watched_kind.store(@intFromEnum(WatchedKind.generic), .release);
+            self.watched_kind.store(@backingInt(WatchedKind.generic), .release);
             self.watched_request_id.store(request_id, .release);
         }
         var buffer: [128]u8 = undefined;

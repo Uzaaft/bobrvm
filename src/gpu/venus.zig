@@ -278,7 +278,7 @@ var global_host: ?Host = null;
 fn configureEnv() void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (getenv("RENDER_SERVER_EXEC_PATH") == null) {
-        const p = std.fmt.bufPrintZ(&buf, "{s}/libexec/virgl_render_server", .{build_options.virgl_prefix}) catch return;
+        const p = std.mem.printSentinel(&buf, "{s}/libexec/virgl_render_server", .{build_options.virgl_prefix}, 0) catch return;
         _ = setenv("RENDER_SERVER_EXEC_PATH", p.ptr, 1);
     }
     if (getenv("VK_ICD_FILENAMES") == null) {
@@ -288,7 +288,7 @@ fn configureEnv() void {
         // covered by our virglrenderer host-pointer-import patch
         // (tools/patches/virglrenderer-0001-vkr-host-pointer-shm-import.patch;
         // probes: tools/host_vk_mem_probe.m, /tmp/hostptr_probe).
-        const p = std.fmt.bufPrintZ(&buf, "{s}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json", .{build_options.virgl_prefix}) catch return;
+        const p = std.mem.printSentinel(&buf, "{s}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json", .{build_options.virgl_prefix}, 0) catch return;
         _ = setenv("VK_ICD_FILENAMES", p.ptr, 1);
     }
 }

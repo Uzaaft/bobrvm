@@ -84,14 +84,14 @@
   in {
     devShells = forPlatforms hostPlatforms (pkgs: {
       default = pkgs.callPackage ./nix/devShell.nix {
-        zig = zig.packages.${pkgs.stdenv.hostPlatform.system}."0.16.0";
+        zig = zig.packages.${pkgs.stdenv.hostPlatform.system}."0.17.1";
         inherit zon2nix;
       };
     });
 
     packages = builtins.foldl' lib.recursiveUpdate {} [
       (forPlatforms hostPlatforms (pkgs: let
-        zigCompiler = pkgs.zig_0_16;
+        zigCompiler = pkgs.zig_0_17;
         zigDeps = pkgs.callPackage ./build.zig.zon.nix {
           name = "bobrvm-zig-deps";
         };
@@ -179,46 +179,48 @@
       in {
         inherit (self.packages.${pkgs.stdenv.hostPlatform.system}) bobrvm-tools;
         touch-id-fprintd = guestConfig.services.fprintd.package;
-        guest-module = assert guestConfig.services.qemuGuest.enable;
-        assert guestConfig.services.spice-vdagentd.enable;
-        assert lib.hasSuffix "/bin/bobrvm-session-agent"
-        guestConfig.systemd.user.services.bobrvm-session-agent.serviceConfig.ExecStart;
-        assert guestConfig.fileSystems."/mnt/bobrvm".fsType == "9p";
-        assert lib.hasInfix "--inbox /var/lib/bobrvm/inbox"
-        guestConfig.systemd.services.bobrvm-agentd.serviceConfig.ExecStart;
-        assert lib.hasSuffix "--touch-id"
-        guestConfig.systemd.services.bobrvm-agentd.serviceConfig.ExecStart;
-        assert guestConfig.services.fprintd.enable;
-        assert guestConfig.systemd.services.fprintd.environment.FP_BOBRVM_TOUCH_ID
-        == "/run/bobrvm/touch-id.sock";
-        assert guestConfig.virtualisation.docker.enable;
-        assert lib.elem "10.0.2.15:2375"
-        guestConfig.virtualisation.docker.listenOptions;
-        assert lib.hasInfix "--tls=false"
-        guestConfig.virtualisation.docker.extraOptions;
-        assert guestConfig.virtualisation.docker.daemon.settings."default-runtime" == "crun";
-        assert guestConfig.virtualisation.docker.daemon.settings.runtimes.crun.path
-        == "${pkgs.crun}/bin/crun";
-        assert lib.elem pkgs.crun guestConfig.virtualisation.docker.extraPackages;
-        assert guestConfig.systemd.sockets.docker.socketConfig.FreeBind;
-        assert lib.elem "preempt=full" guestConfig.boot.kernelParams;
-        assert lib.elem "transparent_hugepage=never" guestConfig.boot.kernelParams;
-        assert lib.elem "rootflags=noatime,lazytime,commit=30"
-        guestConfig.boot.kernelParams;
-        assert lib.elem "fuse.force_cache_dir=1" guestConfig.boot.kernelParams;
-        assert lib.elem "fuse.dir_cache_timeout_ms=1000" guestConfig.boot.kernelParams;
-          pkgs.runCommand "bobrvm-guest-module-check" {} ''
-            touch "$out"
-          '';
-        guest-module-vsock = assert guestVsockConfig.virtualisation.docker.enable;
-        assert guestVsockConfig.systemd.services.bobrvm-docker-proxy.enable;
-        assert lib.elem "vmw_vsock_virtio_transport" guestVsockConfig.boot.kernelModules;
-        assert !(lib.elem "10.0.2.15:2375"
-          guestVsockConfig.virtualisation.docker.listenOptions);
-        assert guestVsockConfig.virtualisation.docker.extraOptions == "";
-          pkgs.runCommand "bobrvm-guest-module-vsock-check" {} ''
-            touch "$out"
-          '';
+        guest-module =
+          assert guestConfig.services.qemuGuest.enable;
+          assert guestConfig.services.spice-vdagentd.enable;
+          assert lib.hasSuffix "/bin/bobrvm-session-agent"
+          guestConfig.systemd.user.services.bobrvm-session-agent.serviceConfig.ExecStart;
+          assert guestConfig.fileSystems."/mnt/bobrvm".fsType == "9p";
+          assert lib.hasInfix "--inbox /var/lib/bobrvm/inbox"
+          guestConfig.systemd.services.bobrvm-agentd.serviceConfig.ExecStart;
+          assert lib.hasSuffix "--touch-id"
+          guestConfig.systemd.services.bobrvm-agentd.serviceConfig.ExecStart;
+          assert guestConfig.services.fprintd.enable;
+          assert guestConfig.systemd.services.fprintd.environment.FP_BOBRVM_TOUCH_ID
+          == "/run/bobrvm/touch-id.sock";
+          assert guestConfig.virtualisation.docker.enable;
+          assert lib.elem "10.0.2.15:2375"
+          guestConfig.virtualisation.docker.listenOptions;
+          assert lib.hasInfix "--tls=false"
+          guestConfig.virtualisation.docker.extraOptions;
+          assert guestConfig.virtualisation.docker.daemon.settings."default-runtime" == "crun";
+          assert guestConfig.virtualisation.docker.daemon.settings.runtimes.crun.path
+          == "${pkgs.crun}/bin/crun";
+          assert lib.elem pkgs.crun guestConfig.virtualisation.docker.extraPackages;
+          assert guestConfig.systemd.sockets.docker.socketConfig.FreeBind;
+          assert lib.elem "preempt=full" guestConfig.boot.kernelParams;
+          assert lib.elem "transparent_hugepage=never" guestConfig.boot.kernelParams;
+          assert lib.elem "rootflags=noatime,lazytime,commit=30"
+          guestConfig.boot.kernelParams;
+          assert lib.elem "fuse.force_cache_dir=1" guestConfig.boot.kernelParams;
+          assert lib.elem "fuse.dir_cache_timeout_ms=1000" guestConfig.boot.kernelParams;
+            pkgs.runCommand "bobrvm-guest-module-check" {} ''
+              touch "$out"
+            '';
+        guest-module-vsock =
+          assert guestVsockConfig.virtualisation.docker.enable;
+          assert guestVsockConfig.systemd.services.bobrvm-docker-proxy.enable;
+          assert lib.elem "vmw_vsock_virtio_transport" guestVsockConfig.boot.kernelModules;
+          assert !(lib.elem "10.0.2.15:2375"
+            guestVsockConfig.virtualisation.docker.listenOptions);
+          assert guestVsockConfig.virtualisation.docker.extraOptions == "";
+            pkgs.runCommand "bobrvm-guest-module-vsock-check" {} ''
+              touch "$out"
+            '';
       }))
     ];
 

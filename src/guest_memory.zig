@@ -128,7 +128,7 @@ test "guest memory bindings retain independent VM context" {
 }
 
 test "guest memory rejects overflow and out-of-range copies" {
-    var bytes = [_]u8{0} ** 8;
+    var bytes = @as([8]u8, @splat(0));
     var context = TestMemory{ .base = 0x2000, .bytes = &bytes };
     const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
 

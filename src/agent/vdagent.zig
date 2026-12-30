@@ -117,7 +117,7 @@ pub const Vdagent = struct {
 
         var hdr: [MSG_HDR]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], PROTOCOL, .little);
-        std.mem.writeInt(u32, hdr[4..8], @intFromEnum(msg_type), .little);
+        std.mem.writeInt(u32, hdr[4..8], @backingInt(msg_type), .little);
         std.mem.writeInt(u64, hdr[8..16], 0, .little); // opaque
         std.mem.writeInt(u32, hdr[16..20], @intCast(payload_len), .little);
 
@@ -213,7 +213,7 @@ pub const Vdagent = struct {
             }
             if (self.msg_buf.items.len < MSG_HDR + size) break;
             const msg_type = std.mem.readInt(u32, self.msg_buf.items[4..8], .little);
-            self.handleMsg(@enumFromInt(msg_type), self.msg_buf.items[MSG_HDR..][0..size]);
+            self.handleMsg(@fromBackingInt(@intCast(msg_type)), self.msg_buf.items[MSG_HDR..][0..size]);
             self.msg_buf.replaceRangeAssumeCapacity(0, MSG_HDR + size, &.{});
         }
     }
@@ -228,7 +228,7 @@ pub const Vdagent = struct {
         const payload_size = std.mem.readInt(u32, message[16..20], .little);
         if (payload_size > BUF_MAX or message.len != MSG_HDR + payload_size) return false;
         const msg_type = std.mem.readInt(u32, message[4..8], .little);
-        self.handleMsg(@enumFromInt(msg_type), message[MSG_HDR..]);
+        self.handleMsg(@fromBackingInt(@intCast(msg_type)), message[MSG_HDR..]);
         return true;
     }
 
@@ -301,7 +301,7 @@ fn guestMsg(alloc: Allocator, msg_type: MsgType, payload: []const u8) ![]u8 {
     std.mem.writeInt(u32, buf[0..4], VDP_CLIENT_PORT, .little);
     std.mem.writeInt(u32, buf[4..8], @intCast(MSG_HDR + payload.len), .little);
     std.mem.writeInt(u32, buf[8..12], PROTOCOL, .little);
-    std.mem.writeInt(u32, buf[12..16], @intFromEnum(msg_type), .little);
+    std.mem.writeInt(u32, buf[12..16], @backingInt(msg_type), .little);
     std.mem.writeInt(u64, buf[16..24], 0, .little);
     std.mem.writeInt(u32, buf[24..28], @intCast(payload.len), .little);
     @memcpy(buf[28..], payload);
@@ -347,7 +347,7 @@ test "vdagent: caps handshake replies with by-demand clipboard" {
     try testing.expectEqual(@as(usize, 0), vd.msg_buf.capacity);
     try testing.expect(vd.isConnected());
     const reply = firstSentMsg();
-    try testing.expectEqual(@intFromEnum(MsgType.announce_capabilities), reply.msg_type);
+    try testing.expectEqual(@backingInt(MsgType.announce_capabilities), reply.msg_type);
     const caps = std.mem.readInt(u32, reply.payload[4..8], .little);
     try testing.expect(caps & (1 << CAP_CLIPBOARD_BY_DEMAND) != 0);
 }
@@ -372,7 +372,7 @@ test "vdagent: guest grab triggers request; clipboard data reaches callback" {
 
     try testing.expect(vd.guest_owns_clipboard);
     const req = firstSentMsg();
-    try testing.expectEqual(@intFromEnum(MsgType.clipboard_request), req.msg_type);
+    try testing.expectEqual(@backingInt(MsgType.clipboard_request), req.msg_type);
     try testing.expectEqual(CLIP_UTF8_TEXT, std.mem.readInt(u32, req.payload[0..4], .little));
 
     // Guest answers with the data — split across two feeds mid-message.
@@ -401,7 +401,7 @@ test "vdagent: host grab + guest request + data delivery" {
     vd.guest_caps_seen.store(true, .release);
     vd.hostClipboardGrab();
     const grab = firstSentMsg();
-    try testing.expectEqual(@intFromEnum(MsgType.clipboard_grab), grab.msg_type);
+    try testing.expectEqual(@backingInt(MsgType.clipboard_grab), grab.msg_type);
     clearSent();
     vd.sendClipboard("unsolicited");
     try testing.expectEqual(@as(usize, 0), test_sent.items.len);
@@ -416,7 +416,7 @@ test "vdagent: host grab + guest request + data delivery" {
 
     vd.sendClipboard("mac text");
     const clip = firstSentMsg();
-    try testing.expectEqual(@intFromEnum(MsgType.clipboard), clip.msg_type);
+    try testing.expectEqual(@backingInt(MsgType.clipboard), clip.msg_type);
     try testing.expectEqual(CLIP_UTF8_TEXT, std.mem.readInt(u32, clip.payload[0..4], .little));
     try testing.expectEqualStrings("mac text", clip.payload[4..]);
 }

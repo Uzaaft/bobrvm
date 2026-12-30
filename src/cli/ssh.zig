@@ -63,7 +63,7 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
     const argv = try buildArgv(arena, proj.config.ssh_user, host, host_port, extra.items);
     // Null-terminated argv for execvp.
     var c_argv = try arena.alloc(?[*:0]const u8, argv.len + 1);
-    for (argv, 0..) |a, i| c_argv[i] = try arena.dupeZ(u8, a);
+    for (argv, 0..) |a, i| c_argv[i] = try arena.dupeSentinel(u8, a, 0);
     c_argv[argv.len] = null;
 
     log.info("ssh {s}@{s}:{d}", .{ proj.config.ssh_user, host, host_port });

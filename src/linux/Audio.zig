@@ -10,10 +10,7 @@ const std = @import("std");
 const global = @import("../global.zig");
 const snd = @import("../virtio/snd.zig");
 
-const c = @cImport({
-    @cUndef("_FORTIFY_SOURCE");
-    @cInclude("alsa/asoundlib.h");
-});
+const c = @import("alsa_c");
 
 const ring_bytes: usize = 512 * 1024;
 const write_bytes_max: usize = 64 * 1024;

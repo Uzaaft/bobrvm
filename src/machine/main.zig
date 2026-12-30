@@ -50,7 +50,7 @@ const WFI_WAIT_ERROR_BACKSTOP_NS: u64 = 100 * std.time.ns_per_ms;
 // Darwin copy-on-write file clone (instant on APFS; snapshot substrate).
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 extern "c" fn mincore(addr: *const anyopaque, length: usize, vec: [*]u8) c_int;
-const enable_debug_logs = builtin.mode == .Debug;
+const enable_debug_logs = builtin.mode == .debug;
 
 const VcpuExecState = enum(u8) {
     in_userspace = 0,
@@ -423,7 +423,7 @@ const MachTimebase = struct {
 /// aligned to prevent false sharing across vCPU threads.
 const VcpuRunState = struct {
     pending_irq: std.atomic.Value(bool) align(std.atomic.cache_line) = std.atomic.Value(bool).init(false),
-    exec_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@intFromEnum(VcpuExecState.in_userspace)),
+    exec_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(VcpuExecState.in_userspace)),
     vtimer_unmask: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set by a restored secondary once its vCPU exists and its
@@ -502,7 +502,7 @@ pub const Machine = struct {
 
     /// Typed bus registration for every active virtio-mmio slot.
     mmio_devices: [VIRTIO_SLOT_COUNT]?VirtioMmioDevice =
-        .{null} ** VIRTIO_SLOT_COUNT,
+        @splat(null),
 
     /// Virtio block device (primary, slot 1).
     block: ?*virtio.Block = null,
@@ -725,7 +725,7 @@ pub const Machine = struct {
         self.stop();
         self.uart.flushTx();
         if (self.console) |console| console.flushTx();
-        self.mmio_devices = .{null} ** VIRTIO_SLOT_COUNT;
+        self.mmio_devices = @splat(null);
         if (self.acpi_blobs) |*blobs| blobs.deinit(self.alloc);
         self.acpi_blobs = null;
         if (self.ramfb_ticker) |thread| {
@@ -1809,9 +1809,9 @@ pub const Machine = struct {
 
     /// Copy-on-write file clone (instant on APFS); replaces dst.
     pub fn cloneFile(alloc: Allocator, src: []const u8, dst: []const u8) !void {
-        const src_z = try alloc.dupeZ(u8, src);
+        const src_z = try alloc.dupeSentinel(u8, src, 0);
         defer alloc.free(src_z);
-        const dst_z = try alloc.dupeZ(u8, dst);
+        const dst_z = try alloc.dupeSentinel(u8, dst, 0);
         defer alloc.free(dst_z);
         _ = std.c.unlink(dst_z.ptr);
         if (clonefile(src_z.ptr, dst_z.ptr, 0) != 0) return error.CloneFailed;
@@ -2435,7 +2435,7 @@ pub const Machine = struct {
         current_vcpu_machine = self;
         current_vcpu_id = cpu_id;
         defer {
-            state.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
+            state.exec_state.store(@backingInt(VcpuExecState.in_userspace), .release);
             current_vcpu_machine = null;
             current_vcpu_id = 0xFF;
         }
@@ -2521,19 +2521,19 @@ pub const Machine = struct {
 
             // Publish guest-entry state with seq_cst and re-check wake flags
             // before entering hv_vcpu_run so no cross-thread kick is lost.
-            state.exec_state.store(@intFromEnum(VcpuExecState.in_guest), .seq_cst);
+            state.exec_state.store(@backingInt(VcpuExecState.in_guest), .seq_cst);
             if (state.pending_irq.load(.seq_cst) or
                 !self.running.load(.acquire) or
                 self.paused.load(.acquire) or
                 (cpu_id == 0 and self.host_poll_mask.load(.acquire) != 0))
             {
-                state.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
+                state.exec_state.store(@backingInt(VcpuExecState.in_userspace), .release);
                 continue;
             }
 
             const exit_info = try vcpu.run();
             irq_asserted = false;
-            state.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
+            state.exec_state.store(@backingInt(VcpuExecState.in_userspace), .release);
             exit_count += 1;
             if (trace_exits) {
                 trace_exit_counter.store(exit_count, .release);
@@ -2541,8 +2541,8 @@ pub const Machine = struct {
                 log.debug("vCPU {} exit {}: reason={} ec=0x{x} pc=0x{x} va=0x{x} pa=0x{x}", .{
                     cpu_id,
                     exit_count,
-                    @intFromEnum(exit_info.reason),
-                    @intFromEnum(exit_info.exceptionClass()),
+                    @backingInt(exit_info.reason),
+                    @backingInt(exit_info.exceptionClass()),
                     pc,
                     exit_info.virtual_address,
                     exit_info.physical_address,
@@ -2579,7 +2579,7 @@ pub const Machine = struct {
                             // Publish WFI state with seq_cst, then re-check lock-free
                             // GIC/host flags before sleeping on wake_pipe.
                             state.pending_irq.store(false, .seq_cst);
-                            state.exec_state.store(@intFromEnum(VcpuExecState.in_wfi), .seq_cst);
+                            state.exec_state.store(@backingInt(VcpuExecState.in_wfi), .seq_cst);
                             const has_irq = if (self.gic_device) |g|
                                 g.hasDeliverableIrq(cpu_id)
                             else
@@ -2595,7 +2595,7 @@ pub const Machine = struct {
                                 try state.wake_pipe.wait(self.wfiWaitNs(vcpu));
                             }
                             state.exec_state.store(
-                                @intFromEnum(VcpuExecState.in_userspace),
+                                @backingInt(VcpuExecState.in_userspace),
                                 .release,
                             );
                         },
@@ -2608,7 +2608,7 @@ pub const Machine = struct {
                             try self.handleSysReg(vcpu, cpu_id, exit_info);
                         },
                         else => {
-                            log.warn("unhandled exception class: 0x{x}", .{@intFromEnum(ec)});
+                            log.warn("unhandled exception class: 0x{x}", .{@backingInt(ec)});
                             log.warn("syndrome: 0x{x}, VA: 0x{x}, PA: 0x{x}", .{
                                 exit_info.syndrome,
                                 exit_info.virtual_address,
@@ -2743,7 +2743,7 @@ pub const Machine = struct {
             const slot: u8 = @intCast((addr - MemoryLayout.VIRTIO_BASE) / MemoryLayout.VIRTIO_SIZE);
             const offset: u12 = @truncate(addr - MemoryLayout.virtioBase(slot));
             const value: u32 = if (is_write)
-                @truncate(if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt)))
+                @truncate(if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt))))
             else
                 0;
             var result: u32 = 0;
@@ -2753,7 +2753,7 @@ pub const Machine = struct {
             }
 
             if (!is_write and srt != 31) {
-                try vcpu.setReg(@enumFromInt(srt), result);
+                try vcpu.setReg(@fromBackingInt(@intCast(srt)), result);
             }
             try advanceMmioPC(vcpu, info, access.pc);
             return;
@@ -2764,11 +2764,11 @@ pub const Machine = struct {
             addr < MemoryLayout.PCI_MMIO_BASE + MemoryLayout.PCI_MMIO_SIZE)
         {
             if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                 _ = self.pciBarWriteAt(addr, size, value);
             } else {
                 const value = self.pciBarReadAt(addr, size) orelse 0xffffffff;
-                if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
+                if (srt != 31) try vcpu.setReg(@fromBackingInt(@intCast(srt)), value);
             }
             try advanceMmioPC(vcpu, info, access.pc);
             return;
@@ -2780,12 +2780,12 @@ pub const Machine = struct {
             if (self.gic_device) |gic_dev| {
                 const offset = addr - MemoryLayout.GIC_DIST_BASE;
                 if (is_write) {
-                    const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                    const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                     gic_dev.distWrite(offset, size, value);
                 } else {
                     const value = gic_dev.distRead(offset, size);
                     if (srt != 31) {
-                        try vcpu.setReg(@enumFromInt(srt), value);
+                        try vcpu.setReg(@fromBackingInt(@intCast(srt)), value);
                     }
                 }
             }
@@ -2800,12 +2800,12 @@ pub const Machine = struct {
             if (self.gic_device) |gic_dev| {
                 const offset = addr - MemoryLayout.GIC_REDIST_BASE;
                 if (is_write) {
-                    const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                    const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                     gic_dev.redistWrite(offset, size, value);
                 } else {
                     const value = gic_dev.redistRead(offset, size);
                     if (srt != 31) {
-                        try vcpu.setReg(@enumFromInt(srt), value);
+                        try vcpu.setReg(@fromBackingInt(@intCast(srt)), value);
                     }
                 }
             }
@@ -2817,12 +2817,12 @@ pub const Machine = struct {
         if (addr >= MemoryLayout.UART_BASE and addr < MemoryLayout.UART_BASE + MemoryLayout.UART_SIZE) {
             const offset: u12 = @truncate(addr - MemoryLayout.UART_BASE);
             if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                 self.uart.write(offset, @truncate(value));
             } else {
                 const value = self.uart.read(offset);
                 if (srt != 31) {
-                    try vcpu.setReg(@enumFromInt(srt), value);
+                    try vcpu.setReg(@fromBackingInt(@intCast(srt)), value);
                 }
             }
             try advanceMmioPC(vcpu, info, access.pc);
@@ -2833,10 +2833,10 @@ pub const Machine = struct {
         if (addr >= MemoryLayout.ECAM_BASE and addr < MemoryLayout.ECAM_BASE + MemoryLayout.ECAM_SIZE) {
             const offset = addr - MemoryLayout.ECAM_BASE;
             if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                 ecamMmioWrite(self, offset, size, value);
             } else if (srt != 31) {
-                try vcpu.setReg(@enumFromInt(srt), ecamMmioRead(self, offset, size));
+                try vcpu.setReg(@fromBackingInt(@intCast(srt)), ecamMmioRead(self, offset, size));
             }
             try advanceMmioPC(vcpu, info, access.pc);
             return;
@@ -2854,11 +2854,11 @@ pub const Machine = struct {
         if (addr >= MemoryLayout.FW_CFG_BASE and addr < MemoryLayout.FW_CFG_BASE + MemoryLayout.FW_CFG_SIZE) {
             const offset = addr - MemoryLayout.FW_CFG_BASE;
             if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                 self.fw_cfg.write(offset, size, value, self.guestMemory());
             } else {
                 const value = self.fw_cfg.read(offset, size);
-                if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
+                if (srt != 31) try vcpu.setReg(@fromBackingInt(@intCast(srt)), value);
             }
             try advanceMmioPC(vcpu, info, access.pc);
             return;
@@ -2868,12 +2868,12 @@ pub const Machine = struct {
         if (addr >= MemoryLayout.RTC_BASE and addr < MemoryLayout.RTC_BASE + MemoryLayout.RTC_SIZE) {
             const offset: u12 = @truncate(addr - MemoryLayout.RTC_BASE);
             if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                 self.rtc.write(offset, @truncate(value));
             } else {
                 const value = self.rtc.read(offset);
                 if (srt != 31) {
-                    try vcpu.setReg(@enumFromInt(srt), value);
+                    try vcpu.setReg(@fromBackingInt(@intCast(srt)), value);
                 }
             }
             try advanceMmioPC(vcpu, info, access.pc);
@@ -2883,13 +2883,13 @@ pub const Machine = struct {
         // Relocated 64-bit PCI BARs (outside the default 32-bit aperture)
         if (self.ecam_host != null) {
             if (is_write) {
-                const value = if (srt == 31) 0 else try vcpu.getReg(@enumFromInt(srt));
+                const value = if (srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(srt)));
                 if (self.pciBarWriteAt(addr, size, value)) {
                     try advanceMmioPC(vcpu, info, access.pc);
                     return;
                 }
             } else if (self.pciBarReadAt(addr, size)) |value| {
-                if (srt != 31) try vcpu.setReg(@enumFromInt(srt), value);
+                if (srt != 31) try vcpu.setReg(@fromBackingInt(@intCast(srt)), value);
                 try advanceMmioPC(vcpu, info, access.pc);
                 return;
             }
@@ -3120,7 +3120,7 @@ pub const Machine = struct {
         const iss = info.iss();
         const decoded = icc.IccHandler.decodeIss(iss);
         if (self.cpu_states[cpu_id].trace_exits) {
-            const value = if (decoded.is_read or decoded.rt == 31) 0 else vcpu.getReg(@enumFromInt(decoded.rt)) catch 0;
+            const value = if (decoded.is_read or decoded.rt == 31) 0 else vcpu.getReg(@fromBackingInt(@intCast(decoded.rt))) catch 0;
             log.debug("sysreg {s} S{}_{}_C{}_C{}_{} (0x{x}) rt=x{} value=0x{x}", .{
                 if (decoded.is_read) "read" else "write",
                 (decoded.reg >> 14) & 3,
@@ -3144,9 +3144,9 @@ pub const Machine = struct {
             const now_ticks = machTicks() -% self.vtimer_offset;
             if (decoded.is_read) {
                 const value = pmu.read(decoded.reg, now_ticks);
-                if (decoded.rt != 31) try vcpu.setReg(@enumFromInt(decoded.rt), value);
+                if (decoded.rt != 31) try vcpu.setReg(@fromBackingInt(@intCast(decoded.rt)), value);
             } else {
-                const value = if (decoded.rt == 31) 0 else try vcpu.getReg(@enumFromInt(decoded.rt));
+                const value = if (decoded.rt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(decoded.rt)));
                 pmu.write(decoded.reg, value, now_ticks);
             }
             try vcpu.advancePC(info);
@@ -3165,10 +3165,10 @@ pub const Machine = struct {
                     break :blk handler.read(cpu_id, decoded.reg);
                 };
                 if (decoded.rt != 31) {
-                    try vcpu.setReg(@enumFromInt(decoded.rt), value);
+                    try vcpu.setReg(@fromBackingInt(@intCast(decoded.rt)), value);
                 }
             } else {
-                const value = if (decoded.rt == 31) 0 else try vcpu.getReg(@enumFromInt(decoded.rt));
+                const value = if (decoded.rt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(decoded.rt)));
                 if (need_lock) self.machine_lock.lockUncancelable(global.io());
                 defer if (need_lock) self.machine_lock.unlock(global.io());
                 handler.write(cpu_id, decoded.reg, value);
@@ -3192,15 +3192,15 @@ pub const Machine = struct {
             CNTPCT_EL0, CNTPCTSS_EL0, CNTVCTSS_EL0 => {
                 if (is_read and rt != 31) {
                     const counter = machTicks() -% self.vtimer_offset;
-                    vcpu.setReg(@enumFromInt(rt), counter) catch {};
+                    vcpu.setReg(@fromBackingInt(@intCast(rt)), counter) catch {};
                 }
                 return true;
             },
             CNTP_TVAL_EL0, CNTP_CTL_EL0, CNTP_CVAL_EL0 => {
                 if (is_read) {
-                    if (rt != 31) vcpu.setReg(@enumFromInt(rt), 0) catch {};
+                    if (rt != 31) vcpu.setReg(@fromBackingInt(@intCast(rt)), 0) catch {};
                 } else if (reg == CNTP_CTL_EL0) {
-                    const value = if (rt == 31) 0 else vcpu.getReg(@enumFromInt(rt)) catch 0;
+                    const value = if (rt == 31) 0 else vcpu.getReg(@fromBackingInt(@intCast(rt))) catch 0;
                     if (value & 1 != 0) log.warn("guest enabled the EL1 physical timer (unsupported)", .{});
                 }
                 return true;
@@ -3500,7 +3500,7 @@ pub const Machine = struct {
         const flash = &(self.vars_flash orelse return);
         const offset = addr - MemoryLayout.PFLASH_VARS_BASE;
         if (access.is_write) {
-            const value = if (access.srt == 31) 0 else try vcpu.getReg(@enumFromInt(access.srt));
+            const value = if (access.srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(access.srt)));
             const trapped_reads = flash.readsTrap();
             flash.write(offset, access.size, value);
             if (flash.readsTrap() != trapped_reads) {
@@ -3513,7 +3513,7 @@ pub const Machine = struct {
             }
         } else {
             const value = flash.read(offset, access.size);
-            if (access.srt != 31) try vcpu.setReg(@enumFromInt(access.srt), value);
+            if (access.srt != 31) try vcpu.setReg(@fromBackingInt(@intCast(access.srt)), value);
         }
     }
 
@@ -3718,8 +3718,9 @@ pub const Machine = struct {
     }
 
     fn generateDtb(self: *Machine) !void {
-        var stack_allocator = std.heap.stackFallback(dtb.DtbBuilder.scratch_bytes, self.alloc);
-        var builder = dtb.DtbBuilder.init(stack_allocator.get());
+        var stack_allocator_buffer: [dtb.DtbBuilder.scratch_bytes]u8 = undefined;
+        var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, self.alloc);
+        var builder = dtb.DtbBuilder.init(stack_allocator.allocator());
         defer builder.deinit();
 
         // Count virtio devices: console (slot 0) + block devices + gpu
@@ -4277,7 +4278,7 @@ pub const Machine = struct {
         if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
             offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
         {
-            net.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), value);
+            net.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), value);
         }
         return value;
     }
@@ -4407,14 +4408,14 @@ pub const Machine = struct {
     fn pciInputBarRead(pci_input: *pci.VirtioPciDevice, input: *virtio.Input, offset: u32, size: u8) u32 {
         if (offset >= pci.virtio_pci.BAR_DEVICE_CFG_OFFSET) {
             const rel = offset - pci.virtio_pci.BAR_DEVICE_CFG_OFFSET;
-            _ = input.read(@intCast(@intFromEnum(virtio.mmio.Reg.config) + (rel & ~@as(u32, 3))));
+            _ = input.read(@intCast(@backingInt(virtio.mmio.Reg.config) + (rel & ~@as(u32, 3))));
             pci_input.transport.setDeviceConfig(std.mem.asBytes(&input.config));
         }
         const value = pci_input.readBar0(offset, size);
         if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
             offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
         {
-            input.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), value);
+            input.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), value);
         }
         if (traceInput()) {
             log.debug("input {s} bar read off=0x{x} size={} -> 0x{x} (select={} subsel={} cfgsize={})", .{
@@ -4434,7 +4435,7 @@ pub const Machine = struct {
             var index: u32 = 0;
             while (index < size and rel + index < 2) : (index += 1) {
                 const byte: u8 = @truncate(value >> @intCast(index * 8));
-                input.write(@intCast(@intFromEnum(virtio.mmio.Reg.config) + rel + index), byte);
+                input.write(@intCast(@backingInt(virtio.mmio.Reg.config) + rel + index), byte);
             }
         }
     }
@@ -4702,7 +4703,7 @@ pub const Machine = struct {
         if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
             offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
         {
-            gpu_dev.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), value);
+            gpu_dev.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), value);
         }
         return value;
     }
@@ -4746,7 +4747,7 @@ pub const Machine = struct {
         if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
             offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
         {
-            block.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), value);
+            block.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), value);
         }
         return value;
     }
@@ -4765,7 +4766,7 @@ pub const Machine = struct {
 
     fn pciDeviceResetWritten(offset: u32, value: u32) bool {
         const status_offset = pci.virtio_pci.BAR_COMMON_CFG_OFFSET +
-            @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status);
+            @backingInt(pci.virtio_pci.CommonCfgReg.device_status);
         return offset == status_offset and (value & 0xFF) == 0;
     }
 
@@ -5237,12 +5238,12 @@ pub const Machine = struct {
 
         var cur = state.exec_state.load(.seq_cst);
         while (true) {
-            switch (@as(VcpuExecState, @enumFromInt(cur))) {
+            switch (@as(VcpuExecState, @fromBackingInt(@intCast(cur)))) {
                 .in_userspace, .kicked_guest, .kicked_wfi => return,
                 .in_guest => {
                     if (state.exec_state.cmpxchgWeak(
                         cur,
-                        @intFromEnum(VcpuExecState.kicked_guest),
+                        @backingInt(VcpuExecState.kicked_guest),
                         .acq_rel,
                         .acquire,
                     )) |actual| {
@@ -5255,7 +5256,7 @@ pub const Machine = struct {
                 .in_wfi => {
                     if (state.exec_state.cmpxchgWeak(
                         cur,
-                        @intFromEnum(VcpuExecState.kicked_wfi),
+                        @backingInt(VcpuExecState.kicked_wfi),
                         .acq_rel,
                         .acquire,
                     )) |actual| {
@@ -5494,7 +5495,7 @@ test "readRamDataRegions reads only the data regions of a sparse image" {
     // because the surrounding file bytes are zeros.
     const ram_base: u64 = 100;
     const ram_len: usize = 512 * 1024;
-    const header_bytes = [_]u8{0xEE} ** 100;
+    const header_bytes = @as([100]u8, @splat(0xEE));
     var region_a: [16 * 1024]u8 = @splat(0xA5);
     var region_b: [4 * 1024]u8 = @splat(0x5A);
 
@@ -5531,7 +5532,7 @@ test "readRamDataRegions handles an image whose RAM span is one hole" {
 
     const ram_base: u64 = 64 * 1024;
     const ram_len: usize = 256 * 1024;
-    const header_bytes = [_]u8{0xEE} ** 128;
+    const header_bytes = @as([128]u8, @splat(0xEE));
 
     {
         const out = try tmp.dir.createFile(io, "hole.img", .{});
@@ -5592,7 +5593,7 @@ test "PCI block reset releases firmware queue ownership" {
     const device = try pci.VirtioPciDevice.init(testing.allocator, 2, 0, 1, 64);
     defer device.deinit();
     const status_offset = pci.virtio_pci.BAR_COMMON_CFG_OFFSET +
-        @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status);
+        @backingInt(pci.virtio_pci.CommonCfgReg.device_status);
 
     block.request_last_avail = 37;
     Machine.pciBlockBarWrite(device, block, status_offset, 1, 0x0F);
@@ -5610,7 +5611,7 @@ test "PCI GPU reset releases firmware queue ownership" {
     const device = try pci.VirtioPciDevice.init(testing.allocator, 16, 0, 2, 64);
     defer device.deinit();
     const status_offset = pci.virtio_pci.BAR_COMMON_CFG_OFFSET +
-        @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status);
+        @backingInt(pci.virtio_pci.CommonCfgReg.device_status);
 
     machine.gpu.?.ctrl_last_avail = 17;
     machine.gpu.?.cursor_last_avail = 9;
@@ -5691,7 +5692,7 @@ test "PCI dispatch routes config and preserves native 64-bit BAR values" {
     try testing.expect(machine.pciBarWriteAt(bases[2] + 0x70, 8, address));
     try testing.expectEqual(address, machine.pciBarReadAt(bases[2] + 0x70, 8).?);
     machine.block2.?.request_last_avail = 17;
-    const status = @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status);
+    const status = @backingInt(pci.virtio_pci.CommonCfgReg.device_status);
     try testing.expect(machine.pciBarWriteAt(bases[1] + status, 1, 0));
     try testing.expectEqual(@as(u16, 0), machine.block2.?.request_last_avail);
     try testing.expect(machine.pciBarReadAt(0x20000000, 4) == null);
@@ -5708,11 +5709,11 @@ test "kickCpu tracks atomic run states and avoids syscalls on self-kick and user
     const state1 = &machine.cpu_states[1];
 
     // in_userspace: marks pending_irq without changing state or writing wake_pipe.
-    state0.exec_state.store(@intFromEnum(VcpuExecState.in_userspace), .release);
+    state0.exec_state.store(@backingInt(VcpuExecState.in_userspace), .release);
     machine.kickCpu(0);
     try testing.expect(state0.pending_irq.load(.acquire));
     try testing.expectEqual(
-        @intFromEnum(VcpuExecState.in_userspace),
+        @backingInt(VcpuExecState.in_userspace),
         state0.exec_state.load(.acquire),
     );
 
@@ -5724,32 +5725,32 @@ test "kickCpu tracks atomic run states and avoids syscalls on self-kick and user
         current_vcpu_id = 0xFF;
     }
     state0.pending_irq.store(false, .release);
-    state0.exec_state.store(@intFromEnum(VcpuExecState.in_wfi), .release);
+    state0.exec_state.store(@backingInt(VcpuExecState.in_wfi), .release);
     machine.kickCpu(0);
     try testing.expect(state0.pending_irq.load(.acquire));
-    try testing.expectEqual(@intFromEnum(VcpuExecState.in_wfi), state0.exec_state.load(.acquire));
+    try testing.expectEqual(@backingInt(VcpuExecState.in_wfi), state0.exec_state.load(.acquire));
 
     // Cross-CPU kick transitions in_guest -> kicked_guest and coalesces repeats.
     state1.pending_irq.store(false, .release);
-    state1.exec_state.store(@intFromEnum(VcpuExecState.in_guest), .release);
+    state1.exec_state.store(@backingInt(VcpuExecState.in_guest), .release);
     machine.kickCpu(1);
     try testing.expect(state1.pending_irq.load(.acquire));
     try testing.expectEqual(
-        @intFromEnum(VcpuExecState.kicked_guest),
+        @backingInt(VcpuExecState.kicked_guest),
         state1.exec_state.load(.acquire),
     );
     machine.kickCpu(1);
     try testing.expectEqual(
-        @intFromEnum(VcpuExecState.kicked_guest),
+        @backingInt(VcpuExecState.kicked_guest),
         state1.exec_state.load(.acquire),
     );
 
     // Cross-CPU kick transitions in_wfi -> kicked_wfi and signals wake_pipe.
     state1.wake_pipe.drain();
-    state1.exec_state.store(@intFromEnum(VcpuExecState.in_wfi), .release);
+    state1.exec_state.store(@backingInt(VcpuExecState.in_wfi), .release);
     machine.kickCpu(1);
     try testing.expectEqual(
-        @intFromEnum(VcpuExecState.kicked_wfi),
+        @backingInt(VcpuExecState.kicked_wfi),
         state1.exec_state.load(.acquire),
     );
     try state1.wake_pipe.wait(0);

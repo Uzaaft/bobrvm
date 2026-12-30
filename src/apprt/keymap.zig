@@ -13,7 +13,7 @@ pub fn macosToEvdev(keycode: u32) u16 {
 }
 
 const table = blk: {
-    var t = [_]u16{UNMAPPED} ** 128;
+    var t = @as([128]u16, @splat(UNMAPPED));
     // Letters
     t[0x00] = 30; // A
     t[0x01] = 31; // S

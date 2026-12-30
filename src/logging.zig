@@ -6,7 +6,7 @@ const build_options = @import("build_options");
 const global = @import("global.zig");
 const os = @import("os/main.zig");
 
-pub const compiled_level: std.log.Level = @enumFromInt(build_options.log_level);
+pub const compiled_level: std.log.Level = @fromBackingInt(@intCast(build_options.log_level));
 
 pub const std_options: std.Options = .{
     // Keep expensive debug arguments out of non-debug builds unless the
@@ -16,7 +16,7 @@ pub const std_options: std.Options = .{
 };
 
 pub fn enabled(level: std.log.Level) bool {
-    return @intFromEnum(level) <= @intFromEnum(compiled_level);
+    return @backingInt(level) <= @backingInt(compiled_level);
 }
 
 fn log(
@@ -85,7 +85,7 @@ fn macosLogger(comptime scope: @TypeOf(.EnumLiteral)) *os.log.Log {
 test "compiled log level enables equal and higher severity" {
     inline for (std.meta.tags(std.log.Level)) |level| {
         try std.testing.expectEqual(
-            @intFromEnum(level) <= @intFromEnum(compiled_level),
+            @backingInt(level) <= @backingInt(compiled_level),
             enabled(level),
         );
     }

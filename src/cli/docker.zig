@@ -315,7 +315,7 @@ fn configureEnvironment(
     if (!preserve_docker_host) {
         if (socket_path) |value| {
             const docker_host_text = try std.fmt.allocPrint(arena, "unix://{s}", .{value});
-            const docker_host = try arena.dupeZ(u8, docker_host_text);
+            const docker_host = try arena.dupeSentinel(u8, docker_host_text, 0);
             if (setenv("DOCKER_HOST", docker_host.ptr, 1) != 0) {
                 return error.SetEnvironmentFailed;
             }
@@ -327,13 +327,13 @@ fn configureEnvironment(
         _ = unsetenv("DOCKER_CERT_PATH");
     }
     if (config_dir) |value| {
-        const config = try arena.dupeZ(u8, value);
+        const config = try arena.dupeSentinel(u8, value, 0);
         if (setenv("DOCKER_CONFIG", config.ptr, 1) != 0) return error.SetEnvironmentFailed;
     }
 
     const old_path = if (std.c.getenv("PATH")) |path| std.mem.span(path) else "";
     const path_text = try std.fmt.allocPrint(arena, "{s}:{s}", .{ tool_dir, old_path });
-    const path = try arena.dupeZ(u8, path_text);
+    const path = try arena.dupeSentinel(u8, path_text, 0);
     if (setenv("PATH", path.ptr, 1) != 0) return error.SetEnvironmentFailed;
 }
 
@@ -344,10 +344,10 @@ fn execTool(
     args: []const []const u8,
 ) !void {
     var argv = try arena.alloc(?[*:0]const u8, args.len + 2);
-    argv[0] = (try arena.dupeZ(u8, tool.argv0())).ptr;
-    for (args, 0..) |arg, index| argv[index + 1] = (try arena.dupeZ(u8, arg)).ptr;
+    argv[0] = (try arena.dupeSentinel(u8, tool.argv0(), 0)).ptr;
+    for (args, 0..) |arg, index| argv[index + 1] = (try arena.dupeSentinel(u8, arg, 0)).ptr;
     argv[args.len + 1] = null;
-    const path = try arena.dupeZ(u8, tool_path);
+    const path = try arena.dupeSentinel(u8, tool_path, 0);
     _ = execv(path.ptr, @ptrCast(argv.ptr));
     log.err("cannot execute bundled Docker tool: {s}", .{tool_path});
     return error.DockerToolExecFailed;

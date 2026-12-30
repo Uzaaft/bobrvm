@@ -30,7 +30,7 @@ pub export fn bobrvm_deinit() void {
 }
 
 pub export fn bobrvm_network_helper_status() c_int {
-    return @intFromEnum(@import("net/shared.zig").helperStatus());
+    return @backingInt(@import("net/shared.zig").helperStatus());
 }
 
 pub export fn bobrvm_version() [*:0]const u8 {
@@ -61,17 +61,17 @@ pub const BuildMode = enum(c_int) {
 
 pub export fn bobrvm_build_mode() BuildMode {
     return switch (builtin.mode) {
-        .Debug => .debug,
-        .ReleaseSafe => .release_safe,
-        .ReleaseFast => .release_fast,
-        .ReleaseSmall => .release_small,
+        .debug => .debug,
+        .safe => .release_safe,
+        .fast => .release_fast,
+        .small => .release_small,
     };
 }
 
 pub export fn bobrvm_is_debug() bool {
     return switch (builtin.mode) {
-        .Debug, .ReleaseSafe => true,
-        .ReleaseFast, .ReleaseSmall => false,
+        .debug, .safe => true,
+        .fast, .small => false,
     };
 }
 
@@ -83,14 +83,14 @@ pub const LogLevel = enum(c_int) {
 };
 
 pub export fn bobrvm_log_level() LogLevel {
-    return @enumFromInt(@intFromEnum(logging.compiled_level));
+    return @fromBackingInt(@intCast(@backingInt(logging.compiled_level)));
 }
 
 pub export fn bobrvm_log_enabled(level_raw: c_int) bool {
-    if (level_raw < @intFromEnum(LogLevel.err) or
-        level_raw > @intFromEnum(LogLevel.debug)) return false;
-    const level: LogLevel = @enumFromInt(level_raw);
-    return logging.enabled(@enumFromInt(@intFromEnum(level)));
+    if (level_raw < @backingInt(LogLevel.err) or
+        level_raw > @backingInt(LogLevel.debug)) return false;
+    const level: LogLevel = @fromBackingInt(@intCast(level_raw));
+    return logging.enabled(@fromBackingInt(@intCast(@backingInt(level))));
 }
 
 // --------------------------------------------------------------------------
@@ -226,7 +226,7 @@ pub const GuestToolsStatus = extern struct {
 pub export fn bobrvm_vm_guest_tools_status(vm: ?*apprt.VM) GuestToolsStatus {
     const v = vm orelse return .{ .connection = 0, .capabilities = 0 };
     return .{
-        .connection = @intFromEnum(v.guestToolsStatus()),
+        .connection = @backingInt(v.guestToolsStatus()),
         .capabilities = v.guestToolsCapabilities(),
     };
 }
@@ -416,7 +416,7 @@ pub export fn bobrvm_macos_vm_resume(vm: ?*macos_runtime.MacRuntime) void {
 pub export fn bobrvm_macos_vm_state(vm: ?*macos_runtime.MacRuntime) VMState {
     const handle = vm orelse return .failed;
     handle.tick();
-    return @enumFromInt(@intFromEnum(handle.state));
+    return @fromBackingInt(@intCast(@backingInt(handle.state)));
 }
 
 pub export fn bobrvm_macos_vm_display_view(vm: ?*macos_runtime.MacRuntime) ?*anyopaque {
@@ -485,7 +485,7 @@ pub export fn bobrvm_vz_vm_resume(vm: ?*linux_gui_vz.LinuxGUIRuntime) void {
 pub export fn bobrvm_vz_vm_state(vm: ?*linux_gui_vz.LinuxGUIRuntime) VMState {
     const handle = vm orelse return .failed;
     handle.tick();
-    return @enumFromInt(@intFromEnum(handle.state));
+    return @fromBackingInt(@intCast(@backingInt(handle.state)));
 }
 
 pub export fn bobrvm_vz_vm_display_view(

@@ -20,15 +20,15 @@ pub const CommandHeader = struct {
 
     pub fn parse(header: u32) CommandHeader {
         return .{
-            .opcode = @enumFromInt(@as(u8, @truncate(header))),
-            .object_type = @enumFromInt(@as(u8, @truncate(header >> 8))),
+            .opcode = @fromBackingInt(@intCast(@as(u8, @truncate(header)))),
+            .object_type = @fromBackingInt(@intCast(@as(u8, @truncate(header >> 8)))),
             .length = @truncate(header >> 16),
         };
     }
 
     pub fn encode(self: CommandHeader) u32 {
-        return @as(u32, @intFromEnum(self.opcode)) |
-            (@as(u32, @intFromEnum(self.object_type)) << 8) |
+        return @as(u32, @backingInt(self.opcode)) |
+            (@as(u32, @backingInt(self.object_type)) << 8) |
             (@as(u32, self.length) << 16);
     }
 };
@@ -379,27 +379,27 @@ pub const BlendState = struct {
     }
 
     pub fn rtRgbFunc(x: BlendFunc) u32 {
-        return @as(u32, @intFromEnum(x)) << 1;
+        return @as(u32, @backingInt(x)) << 1;
     }
 
     pub fn rtRgbSrcFactor(x: BlendFactor) u32 {
-        return @as(u32, @intFromEnum(x)) << 4;
+        return @as(u32, @backingInt(x)) << 4;
     }
 
     pub fn rtRgbDstFactor(x: BlendFactor) u32 {
-        return @as(u32, @intFromEnum(x)) << 9;
+        return @as(u32, @backingInt(x)) << 9;
     }
 
     pub fn rtAlphaFunc(x: BlendFunc) u32 {
-        return @as(u32, @intFromEnum(x)) << 14;
+        return @as(u32, @backingInt(x)) << 14;
     }
 
     pub fn rtAlphaSrcFactor(x: BlendFactor) u32 {
-        return @as(u32, @intFromEnum(x)) << 17;
+        return @as(u32, @backingInt(x)) << 17;
     }
 
     pub fn rtAlphaDstFactor(x: BlendFactor) u32 {
-        return @as(u32, @intFromEnum(x)) << 22;
+        return @as(u32, @backingInt(x)) << 22;
     }
 
     pub fn rtColorMask(x: u4) u32 {
@@ -410,12 +410,12 @@ pub const BlendState = struct {
     pub fn parseRtBlend(word: u32) RtBlendState {
         return .{
             .blend_enable = (word & 0x1) != 0,
-            .rgb_func = @enumFromInt(@as(u3, @truncate((word >> 1) & 0x7))),
-            .rgb_src_factor = @enumFromInt(@as(u5, @truncate((word >> 4) & 0x1f))),
-            .rgb_dst_factor = @enumFromInt(@as(u5, @truncate((word >> 9) & 0x1f))),
-            .alpha_func = @enumFromInt(@as(u3, @truncate((word >> 14) & 0x7))),
-            .alpha_src_factor = @enumFromInt(@as(u5, @truncate((word >> 17) & 0x1f))),
-            .alpha_dst_factor = @enumFromInt(@as(u5, @truncate((word >> 22) & 0x1f))),
+            .rgb_func = @fromBackingInt(@intCast(@as(u3, @truncate((word >> 1) & 0x7)))),
+            .rgb_src_factor = @fromBackingInt(@intCast(@as(u5, @truncate((word >> 4) & 0x1f)))),
+            .rgb_dst_factor = @fromBackingInt(@intCast(@as(u5, @truncate((word >> 9) & 0x1f)))),
+            .alpha_func = @fromBackingInt(@intCast(@as(u3, @truncate((word >> 14) & 0x7)))),
+            .alpha_src_factor = @fromBackingInt(@intCast(@as(u5, @truncate((word >> 17) & 0x1f)))),
+            .alpha_dst_factor = @fromBackingInt(@intCast(@as(u5, @truncate((word >> 22) & 0x1f)))),
             .color_mask = @truncate((word >> 27) & 0xf),
         };
     }

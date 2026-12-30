@@ -60,7 +60,7 @@ const CallbackState = struct {
 };
 
 fn modelWrite(model: *Model, offset: u12, value: u32) void {
-    switch (@as(mmio.Reg, @enumFromInt(offset))) {
+    switch (@as(mmio.Reg, @fromBackingInt(@intCast(offset)))) {
         .device_features_sel => model.device_features_sel = value,
         .driver_features_sel => model.driver_features_sel = value,
         .driver_features => switch (model.driver_features_sel) {
@@ -123,7 +123,7 @@ fn modelRead(model: *const Model, offset: u12) u32 {
     else
         null;
     const shm_exists = model.shm_sel == model.shm_region_id and model.shm_region_len != 0;
-    return switch (@as(mmio.Reg, @enumFromInt(offset))) {
+    return switch (@as(mmio.Reg, @fromBackingInt(@intCast(offset)))) {
         .magic => mmio.MAGIC,
         .version => mmio.VERSION,
         .device_id => 7,
@@ -154,7 +154,7 @@ fn expectState(transport: *mmio.Transport, model: *const Model, callbacks: Callb
         .shm_base_low,    .shm_base_high,
     };
     for (read_offsets) |reg| {
-        const offset: u12 = @intFromEnum(reg);
+        const offset: u12 = @backingInt(reg);
         try testing.expectEqual(modelRead(model, offset), transport.read(offset));
     }
     try testing.expectEqual(model.driver_features, transport.driver_features);

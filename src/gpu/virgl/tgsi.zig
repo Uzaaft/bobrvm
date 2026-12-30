@@ -205,7 +205,7 @@ const op_map = std.StaticStringMap(Op).initComptime(.{
 });
 
 pub const Instr = struct {
-    op: [16]u8 = [_]u8{0} ** 16,
+    op: [16]u8 = @as([16]u8, @splat(0)),
     op_len: usize = 0,
     tag: Op = .unsupported,
     saturate: bool = false,
@@ -246,7 +246,7 @@ pub const Program = struct {
     /// pattern (e.g. `IMM[0] UINT32 {1065353216}` is 1.0f); keeping bits
     /// makes every flavour exact and survives round-tripping.
     imms: [MAX_IMM][4]u32 = undefined,
-    imm_present: [MAX_IMM]bool = [_]bool{false} ** MAX_IMM,
+    imm_present: [MAX_IMM]bool = @as([MAX_IMM]bool, @splat(false)),
     /// Whether any CONST[] was referenced (needs a uniform buffer binding).
     uses_const: bool = false,
     uses_sampler: bool = false,
@@ -1025,8 +1025,9 @@ fn emitLocals(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Pro
 pub fn emit(alloc: Allocator, prog: *const Program) Error!Msl {
     std.debug.assert(prog.n_instr <= MAX_INSTRS);
     std.debug.assert(prog.n_in <= MAX_DECLS and prog.n_out <= MAX_DECLS);
-    var stack_allocator = std.heap.stackFallback(emit_scratch_bytes, alloc);
-    const temp_alloc = stack_allocator.get();
+    var stack_allocator_buffer: [emit_scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, alloc);
+    const temp_alloc = stack_allocator.allocator();
     var w: std.ArrayListUnmanaged(u8) = .empty;
     defer w.deinit(temp_alloc);
 
@@ -1035,10 +1036,10 @@ pub fn emit(alloc: Allocator, prog: *const Program) Error!Msl {
 
     if (prog.stage == .vertex) {
         try emitVertex(&w, temp_alloc, prog);
-        return .{ .source = try alloc.dupeZ(u8, w.items), .entry = "vs_main", .stage = .vertex };
+        return .{ .source = try alloc.dupeSentinel(u8, w.items, 0), .entry = "vs_main", .stage = .vertex };
     } else if (prog.stage == .fragment) {
         try emitFragment(&w, temp_alloc, prog);
-        return .{ .source = try alloc.dupeZ(u8, w.items), .entry = "fs_main", .stage = .fragment };
+        return .{ .source = try alloc.dupeSentinel(u8, w.items, 0), .entry = "fs_main", .stage = .fragment };
     }
     return Error.Malformed;
 }

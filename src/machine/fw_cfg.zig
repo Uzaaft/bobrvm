@@ -286,7 +286,7 @@ fn dmaDescriptor(ram: []u8, at: usize, control: u32, length: u32, address: u64) 
 }
 
 test "signature and id stream through the data register" {
-    var ram = [_]u8{0} ** 64;
+    var ram = @as([64]u8, @splat(0));
     var context = TestMemory{ .base = 0x1000, .bytes = &ram };
     const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
     var cfg = FwCfg.init();
@@ -307,7 +307,7 @@ test "file directory lists published files big-endian" {
     const sel = try cfg.addFile("etc/acpi/rsdp", &payload, null, null);
     try testing.expectEqual(Selector.FILE_FIRST, sel);
 
-    var ram = [_]u8{0} ** 64;
+    var ram = @as([64]u8, @splat(0));
     var context = TestMemory{ .base = 0x1000, .bytes = &ram };
     const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
     selectViaMmio(&cfg, Selector.FILE_DIR, memory);
@@ -325,7 +325,7 @@ test "file directory lists published files big-endian" {
 }
 
 test "DMA select+read copies a file and zero-fills past its end" {
-    var ram = [_]u8{0xAA} ** 128;
+    var ram = @as([128]u8, @splat(0xAA));
     var context = TestMemory{ .base = 0x1000, .bytes = &ram };
     const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
     var cfg = FwCfg.init();
@@ -343,7 +343,7 @@ test "DMA select+read copies a file and zero-fills past its end" {
 }
 
 test "DMA address accepts split 32-bit halves and skips advance the offset" {
-    var ram = [_]u8{0} ** 128;
+    var ram = @as([128]u8, @splat(0));
     var context = TestMemory{ .base = 0x1000, .bytes = &ram };
     const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
     var cfg = FwCfg.init();
@@ -370,12 +370,12 @@ test "DMA write lands in writable files and notifies; read-only files error" {
             last_len = bytes.len;
         }
     };
-    var ram = [_]u8{0} ** 128;
+    var ram = @as([128]u8, @splat(0));
     var context = TestMemory{ .base = 0x1000, .bytes = &ram };
     const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
     var cfg = FwCfg.init();
-    var writable = [_]u8{0} ** 8;
-    var readonly = [_]u8{0} ** 8;
+    var writable = @as([8]u8, @splat(0));
+    var readonly = @as([8]u8, @splat(0));
     const w = try cfg.addFile("etc/ramfb", &writable, Sink.cb, null);
     const r = try cfg.addFile("etc/fixed", &readonly, null, null);
 
@@ -395,7 +395,7 @@ test "DMA write lands in writable files and notifies; read-only files error" {
 }
 
 test "unknown selectors read as zero and the file table is bounded" {
-    var ram = [_]u8{0} ** 16;
+    var ram = @as([16]u8, @splat(0));
     var context = TestMemory{ .base = 0x1000, .bytes = &ram };
     const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
     var cfg = FwCfg.init();
@@ -403,7 +403,7 @@ test "unknown selectors read as zero and the file table is bounded" {
     try testing.expectEqual(@as(u64, 0), cfg.read(REG_DATA, 8));
 
     var payload = [_]u8{0};
-    try testing.expectError(error.NameTooLong, cfg.addFile("a" ** 56, &payload, null, null));
+    try testing.expectError(error.NameTooLong, cfg.addFile(&@as([56]u8, @splat('a')), &payload, null, null));
     var index: u8 = 0;
     while (index < FILES_MAX) : (index += 1) {
         var name: [8]u8 = undefined;

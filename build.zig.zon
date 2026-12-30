@@ -2,16 +2,27 @@
     .name = .bobrvm,
     .version = "0.1.0",
     .fingerprint = 0x63a0af4de3f13c99,
-    .minimum_zig_version = "0.16.0",
+    .minimum_zig_version = "0.17.1",
 
     .dependencies = .{
         .ghostty = .{
-            .url = "https://github.com/ghostty-org/ghostty/archive/46edeee407ff1cd15fb7db3837025386b2f3a327.tar.gz",
-            .hash = "ghostty-1.3.2-dev-5UdBC17wLgXKiR2mn6rEIroP2yECTQ0277llfuOMdWvK",
+            .url = "https://github.com/ghostty-org/ghostty/archive/96e0008d8cd84f4e7ee15378ac2d2d8a2036ec9d.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBC4UVsQX4odO3EcegiNnGEWe6kzpPuwUVJYE3BBNa",
         },
         .zig_objc = .{
-            .url = "git+https://github.com/mitchellh/zig-objc?ref=main#c8de82ff80281215ad92900866dab7103a8efa8b",
-            .hash = "zig_objc-0.0.0-Ir_Sp9gsAQCPAJc0oF5xoWePHWP6Y6tCphDeyNUThJoi",
+            .url = "git+https://github.com/mitchellh/zig-objc?ref=main#bee663fdfaa0c554235dc36b1dce88d136a190ec",
+            .hash = "zig_objc-0.0.0-Ir_Sp_4tAQDXtPi51nW_jD9LOEzBvU9lofwO9Pzi6IB4",
+        },
+        .translate_c = .{
+            .url = "https://codeberg.org/ziglang/translate-c/archive/cfac21f3199b2b02ce3fd7db652aa456421fe4ab.tar.gz",
+            .hash = "translate_c-2.0.2-Q_BUWvBNBwDnyehSiuAJmdFcMYHYGA-Jc3KiYdrV2Dqx",
+        },
+        // translate_c's aro, pinned to the same hash as a GitHub tarball because
+        // Zig's git client cannot fetch from Codeberg. Keep it eager and in sync
+        // with translate_c's build.zig.zon.
+        .aro = .{
+            .url = "https://github.com/Vexu/arocc/archive/630d99ed60fe61ccabe721f1af60881f8b2adde3.tar.gz",
+            .hash = "aro-0.0.0-JSD1QvCRNwC2O1Jkop9TO6sXb1U1vhrH8FnYK1VdEMKn",
         },
     },
 

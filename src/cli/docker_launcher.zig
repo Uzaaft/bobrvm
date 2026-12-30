@@ -67,10 +67,11 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
         (endpoint_required and !explicit_host and !pathExists(socket_path.?)))
     {
         var bobrvm_buffer: [path_bytes_max]u8 = undefined;
-        const bobrvm = try std.fmt.bufPrintZ(
+        const bobrvm = try std.mem.printSentinel(
             &bobrvm_buffer,
             "{s}/../bin/bobrvm",
             .{tool_dir},
+            0,
         );
         const argv0: [:0]const u8 = if (invocation == .compose)
             "docker-compose"
@@ -82,10 +83,11 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     var docker_host_buffer: [path_bytes_max]u8 = undefined;
     try configureEnvironment(socket_path, explicit_host, &docker_host_buffer);
     var tool_buffer: [path_bytes_max]u8 = undefined;
-    const tool_path = try std.fmt.bufPrintZ(
+    const tool_path = try std.mem.printSentinel(
         &tool_buffer,
         "{s}/{s}",
         .{ tool_dir, selection.tool.fileName() },
+        0,
     );
     return exec(
         arguments,
@@ -150,13 +152,13 @@ fn sharedSocketPath(buffer: *[path_bytes_max]u8) ![:0]u8 {
     if (std.c.getenv("XDG_CONFIG_HOME")) |value_ptr| {
         const value = std.mem.span(value_ptr);
         if (std.fs.path.isAbsolute(value)) {
-            return std.fmt.bufPrintZ(buffer, "{s}/bobrvm/docker/docker.sock", .{value});
+            return std.mem.printSentinel(buffer, "{s}/bobrvm/docker/docker.sock", .{value}, 0);
         }
     }
     const home_ptr = std.c.getenv("HOME") orelse return error.HomeMissing;
     const home = std.mem.span(home_ptr);
     if (!std.fs.path.isAbsolute(home)) return error.HomeMissing;
-    return std.fmt.bufPrintZ(buffer, "{s}/.config/bobrvm/docker/docker.sock", .{home});
+    return std.mem.printSentinel(buffer, "{s}/.config/bobrvm/docker/docker.sock", .{home}, 0);
 }
 
 fn pathExists(path: [:0]const u8) bool {
@@ -171,10 +173,11 @@ fn configureEnvironment(
     if (setenv("GOMAXPROCS", "1", 0) != 0) return error.SetEnvironmentFailed;
     if (explicit_host) return;
     if (socket_path) |value| {
-        const docker_host = try std.fmt.bufPrintZ(
+        const docker_host = try std.mem.printSentinel(
             docker_host_buffer,
             "unix://{s}",
             .{value},
+            0,
         );
         if (setenv("DOCKER_HOST", docker_host.ptr, 1) != 0) {
             return error.SetEnvironmentFailed;

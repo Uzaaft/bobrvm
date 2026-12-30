@@ -1232,7 +1232,7 @@ const State = struct {
         );
         var selected_index: c_int = -1;
         for (names, 0..) |name, index| {
-            const terminated = self.allocator.dupeZ(u8, name) catch continue;
+            const terminated = self.allocator.dupeSentinel(u8, name, 0) catch continue;
             defer self.allocator.free(terminated);
             c.gtk_combo_box_text_append_text(selector, terminated.ptr);
             if (self.library_shell) self.appendLibraryMachine(name);
@@ -1286,10 +1286,11 @@ const State = struct {
         c.adw_view_stack_set_visible_child_name(self.view_stack.?, "library");
         c.adw_window_title_set_title(self.content_title.?, "Library");
         var subtitle_buffer: [64]u8 = undefined;
-        const subtitle = std.fmt.bufPrintZ(
+        const subtitle = std.mem.printSentinel(
             &subtitle_buffer,
             "{} virtual machine{s}",
             .{ self.library_count, if (self.library_count == 1) "" else "s" },
+            0,
         ) catch "Virtual machines";
         c.adw_window_title_set_subtitle(self.content_title.?, subtitle.ptr);
         c.gtk_widget_set_visible(self.start_button.?, c.FALSE);
@@ -1358,7 +1359,7 @@ const State = struct {
     }
 
     fn appendLibraryMachine(self: *State, name: []const u8) void {
-        const title = self.allocator.dupeZ(u8, name) catch return;
+        const title = self.allocator.dupeSentinel(u8, name, 0) catch return;
         defer self.allocator.free(title);
         var subtitle_buffer: [128]u8 = undefined;
         const subtitle = self.libraryMachineSubtitle(name, &subtitle_buffer);
@@ -1376,11 +1377,11 @@ const State = struct {
         buffer: *[128]u8,
     ) [:0]const u8 {
         var loaded = SavedConfig.load(self.allocator, name) catch {
-            return std.fmt.bufPrintZ(buffer, "Saved virtual machine", .{}) catch unreachable;
+            return std.mem.printSentinel(buffer, "Saved virtual machine", .{}, 0) catch unreachable;
         };
         defer loaded.deinit();
         const config = loaded.config;
-        return std.fmt.bufPrintZ(
+        return std.mem.printSentinel(
             buffer,
             "{} processors · {} MiB memory · {s}",
             .{
@@ -1388,7 +1389,8 @@ const State = struct {
                 config.memory_mb,
                 if (config.disk_path == null) "No disk" else "Disk attached",
             },
-        ) catch std.fmt.bufPrintZ(buffer, "Saved virtual machine", .{}) catch unreachable;
+            0,
+        ) catch std.mem.printSentinel(buffer, "Saved virtual machine", .{}, 0) catch unreachable;
     }
 
     fn appendLibraryCard(
@@ -1534,7 +1536,7 @@ const State = struct {
 
     fn setError(self: *State, err: anyerror) void {
         var buffer: [160]u8 = undefined;
-        const message = std.fmt.bufPrintZ(&buffer, "VM error: {s}", .{@errorName(err)}) catch
+        const message = std.mem.printSentinel(&buffer, "VM error: {s}", .{@errorName(err)}, 0) catch
             "VM error";
         c.gtk_label_set_text(self.status.?, message.ptr);
     }
@@ -1887,7 +1889,7 @@ fn activate(app: *c.GtkApplication, userdata: ?*anyopaque) callconv(.c) void {
     }
     var title_buffer: [160]u8 = undefined;
     const title = if (state.session_name) |name|
-        std.fmt.bufPrintZ(&title_buffer, "bobrvm — {s}", .{name}) catch "bobrvm"
+        std.mem.printSentinel(&title_buffer, "bobrvm — {s}", .{name}, 0) catch "bobrvm"
     else
         "bobrvm";
     c.gtk_window_set_title(window, title.ptr);
@@ -1910,7 +1912,7 @@ fn activate(app: *c.GtkApplication, userdata: ?*anyopaque) callconv(.c) void {
         c.adw_header_bar_set_title_widget(header, switcher_widget);
     }
     c.adw_toolbar_view_add_top_bar(toolbar, header_widget);
-    if (builtin.mode == .Debug) {
+    if (builtin.mode == .debug) {
         const banner = c.adw_banner_new("Debug build — performance may be degraded") orelse return;
         c.adw_toolbar_view_add_top_bar(toolbar, banner);
     }
@@ -2704,7 +2706,7 @@ fn setEntryValue(state: *State, entry: *c.GtkEditable, value: ?[]const u8) void 
         c.gtk_editable_set_text(entry, "");
         return;
     };
-    const terminated = state.allocator.dupeZ(u8, bytes) catch return;
+    const terminated = state.allocator.dupeSentinel(u8, bytes, 0) catch return;
     defer state.allocator.free(terminated);
     c.gtk_editable_set_text(entry, terminated.ptr);
 }

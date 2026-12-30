@@ -2525,14 +2525,14 @@ test "runner: stageAndSendInboxFile enforces 0o700 dir, 0o600 file, cleans up on
             self.seen_path = try testing.allocator.dupe(u8, path);
             if (std.fs.path.dirname(path)) |d| {
                 self.seen_dir = try testing.allocator.dupe(u8, d);
-                const d_z = try testing.allocator.dupeZ(u8, d);
+                const d_z = try testing.allocator.dupeSentinel(u8, d, 0);
                 defer testing.allocator.free(d_z);
                 var dst: std.c.Stat = undefined;
                 if (std.c.fstatat(std.c.AT.FDCWD, d_z, &dst, std.c.AT.SYMLINK_NOFOLLOW) == 0) {
                     self.dir_mode = dst.mode & 0o777;
                 }
             }
-            const p_z = try testing.allocator.dupeZ(u8, path);
+            const p_z = try testing.allocator.dupeSentinel(u8, path, 0);
             defer testing.allocator.free(p_z);
             var fst: std.c.Stat = undefined;
             if (std.c.fstatat(std.c.AT.FDCWD, p_z, &fst, std.c.AT.SYMLINK_NOFOLLOW) == 0) {
@@ -2957,7 +2957,7 @@ test "runner: writeFileAtomicPrivate enforces 0o600 mode and rejects symlinks" {
     defer testing.allocator.free(out_path);
     try writeFileAtomicPrivate(testing.allocator, out_path, "PNG-DATA-1");
 
-    const out_z = try testing.allocator.dupeZ(u8, out_path);
+    const out_z = try testing.allocator.dupeSentinel(u8, out_path, 0);
     defer testing.allocator.free(out_z);
     const mode = try lstatModeNoFollow(out_z);
     try testing.expectEqual(@as(std.c.mode_t, 0o600), mode & 0o777);
@@ -2973,12 +2973,12 @@ test "runner: writeFileAtomicPrivate enforces 0o600 mode and rejects symlinks" {
     const target_path = try std.fs.path.join(testing.allocator, &.{ dir, "victim.txt" });
     defer testing.allocator.free(target_path);
     try writeFileAtomicPrivate(testing.allocator, target_path, "ORIGINAL");
-    const target_z = try testing.allocator.dupeZ(u8, target_path);
+    const target_z = try testing.allocator.dupeSentinel(u8, target_path, 0);
     defer testing.allocator.free(target_z);
 
     const sym_path = try std.fs.path.join(testing.allocator, &.{ dir, "link.png" });
     defer testing.allocator.free(sym_path);
-    const sym_z = try testing.allocator.dupeZ(u8, sym_path);
+    const sym_z = try testing.allocator.dupeSentinel(u8, sym_path, 0);
     defer testing.allocator.free(sym_z);
     try testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z, sym_z));
 
@@ -3081,7 +3081,7 @@ test "runner: writeQgaFileFromRequest reads host_source_path and rejects oversiz
     // Oversized host_source_path (> MAX_FILE_BYTES) must fail before opening guest file.
     const big_path = try std.fs.path.join(testing.allocator, &.{ dir, "oversized.bin" });
     defer testing.allocator.free(big_path);
-    const big_z = try testing.allocator.dupeZ(u8, big_path);
+    const big_z = try testing.allocator.dupeSentinel(u8, big_path, 0);
     defer testing.allocator.free(big_z);
     const big_fd = std.c.open(
         big_z,
@@ -3187,7 +3187,7 @@ test "runner: readHostFileBounded rejects FIFO without blocking and rejects dire
 
     const fifo_path = try std.fs.path.join(testing.allocator, &.{ dir, "pipe.fifo" });
     defer testing.allocator.free(fifo_path);
-    const fifo_z = try testing.allocator.dupeZ(u8, fifo_path);
+    const fifo_z = try testing.allocator.dupeSentinel(u8, fifo_path, 0);
     defer testing.allocator.free(fifo_z);
     try testing.expectEqual(@as(c_int, 0), fifo_ext.mkfifo(fifo_z, 0o600));
 

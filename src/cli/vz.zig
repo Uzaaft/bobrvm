@@ -36,7 +36,7 @@ pub fn upProject(arena: Allocator, proj: *const project.Project) !void {
     const machine_id = try std.fmt.allocPrintSentinel(arena, "{s}/machine.id", .{
         proj.state_dir,
     }, 0);
-    const warm = try arena.dupeZ(u8, proj.warm_image);
+    const warm = try arena.dupeSentinel(u8, proj.warm_image, 0);
     var forwards: [@import("Config.zig").MAX_FORWARDS]mininat.Forward = undefined;
     for (config.forwards[0..config.forward_count], 0..) |forward, index| {
         forwards[index] = .{
@@ -46,16 +46,16 @@ pub fn upProject(arena: Allocator, proj: *const project.Project) !void {
     }
 
     var machine = try linux_vz.Machine.init(&.{
-        .kernel_path = try arena.dupeZ(u8, config.kernel_path.?),
-        .initrd_path = if (config.initrd_path) |path| try arena.dupeZ(u8, path) else null,
-        .cmdline = try arena.dupeZ(u8, config.cmdline),
+        .kernel_path = try arena.dupeSentinel(u8, config.kernel_path.?, 0),
+        .initrd_path = if (config.initrd_path) |path| try arena.dupeSentinel(u8, path, 0) else null,
+        .cmdline = try arena.dupeSentinel(u8, config.cmdline, 0),
         .memory_bytes = config.memory_mb * 1024 * 1024,
         .vcpu_count = config.vcpu_count,
         .console_in = console.guest_fd,
         .console_out = console.guest_fd,
-        .disk_path = if (config.disk_path) |path| try arena.dupeZ(u8, path) else null,
+        .disk_path = if (config.disk_path) |path| try arena.dupeSentinel(u8, path, 0) else null,
         .disk_read_only = config.disk_read_only,
-        .disk2_path = if (config.disk2_path) |path| try arena.dupeZ(u8, path) else null,
+        .disk2_path = if (config.disk2_path) |path| try arena.dupeSentinel(u8, path, 0) else null,
         .disk2_read_only = config.disk2_read_only,
         .enable_net = config.enable_net,
         .network_shared = config.network_shared,
@@ -63,7 +63,7 @@ pub fn upProject(arena: Allocator, proj: *const project.Project) !void {
         .forwards = forwards[0..config.forward_count],
         .docker_socket_path = config.docker_socket_path,
         .docker_vsock = config.docker_vsock,
-        .shared_dir = if (config.shared_dir) |path| try arena.dupeZ(u8, path) else null,
+        .shared_dir = if (config.shared_dir) |path| try arena.dupeSentinel(u8, path, 0) else null,
         .share_read_only = config.share_read_only,
         .machine_id_path = machine_id,
     });
@@ -199,11 +199,11 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
             printHelp();
             return;
         } else if (std.mem.eql(u8, arg, "--kernel") or std.mem.eql(u8, arg, "-k")) {
-            kernel = try arena.dupeZ(u8, args.next() orelse return error.InvalidArgument);
+            kernel = try arena.dupeSentinel(u8, args.next() orelse return error.InvalidArgument, 0);
         } else if (std.mem.eql(u8, arg, "--initrd") or std.mem.eql(u8, arg, "-i")) {
-            initrd = try arena.dupeZ(u8, args.next() orelse return error.InvalidArgument);
+            initrd = try arena.dupeSentinel(u8, args.next() orelse return error.InvalidArgument, 0);
         } else if (std.mem.eql(u8, arg, "--cmdline")) {
-            cmdline = try arena.dupeZ(u8, args.next() orelse return error.InvalidArgument);
+            cmdline = try arena.dupeSentinel(u8, args.next() orelse return error.InvalidArgument, 0);
         } else if (std.mem.eql(u8, arg, "--memory") or std.mem.eql(u8, arg, "-m")) {
             const value = args.next() orelse return error.InvalidArgument;
             memory_mb = std.fmt.parseInt(u64, value, 10) catch return error.InvalidArgument;
@@ -211,9 +211,9 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
             const value = args.next() orelse return error.InvalidArgument;
             cpus = std.fmt.parseInt(u8, value, 10) catch return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--restore")) {
-            restore = try arena.dupeZ(u8, args.next() orelse return error.InvalidArgument);
+            restore = try arena.dupeSentinel(u8, args.next() orelse return error.InvalidArgument, 0);
         } else if (std.mem.eql(u8, arg, "--machine-id")) {
-            machine_id = try arena.dupeZ(u8, args.next() orelse return error.InvalidArgument);
+            machine_id = try arena.dupeSentinel(u8, args.next() orelse return error.InvalidArgument, 0);
         } else {
             log.err("unknown argument: {s}", .{arg});
             return error.InvalidArgument;
@@ -265,7 +265,7 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
         if (std.mem.indexOfScalar(u8, spec, ':')) |colon| {
             if (std.fmt.parseInt(u32, spec[0..colon], 10)) |delay_s| {
                 suspend_deadline_ms = nowMs() + @as(i64, delay_s) * 1000;
-                suspend_path = try arena.dupeZ(u8, spec[colon + 1 ..]);
+                suspend_path = try arena.dupeSentinel(u8, spec[colon + 1 ..], 0);
             } else |_| {}
         }
     }

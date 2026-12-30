@@ -358,7 +358,7 @@ pub const App = struct {
     runtime: RuntimeConfig,
     vms_head: ?*VM,
     vm_count: usize,
-    debug_allocator: if (builtin.mode == .Debug) std.heap.DebugAllocator(.{}) else void,
+    debug_allocator: if (builtin.mode == .debug) std.heap.DebugAllocator(.{}) else void,
 
     pub const CreateError = Allocator.Error;
 
@@ -376,9 +376,9 @@ pub const App = struct {
             .runtime = runtime.*,
             .vms_head = null,
             .vm_count = 0,
-            .debug_allocator = if (builtin.mode == .Debug) .init else {},
+            .debug_allocator = if (builtin.mode == .debug) .init else {},
         };
-        app.alloc = if (builtin.mode == .Debug)
+        app.alloc = if (builtin.mode == .debug)
             app.debug_allocator.allocator()
         else
             std.heap.c_allocator;
@@ -403,7 +403,7 @@ pub const App = struct {
 
         while (self.vms_head) |vm| vm.destroy();
         assert(self.vm_count == 0);
-        if (builtin.mode == .Debug) _ = self.debug_allocator.deinit();
+        if (builtin.mode == .debug) _ = self.debug_allocator.deinit();
         std.heap.c_allocator.destroy(self);
 
         log.info("app destroyed", .{});
@@ -1046,9 +1046,10 @@ pub const VM = struct {
         const cb = self.app.runtime.write_clipboard orelse return;
         assert(clipboard_scratch_bytes > 0);
         assert(text.len < std.math.maxInt(usize));
-        var stack_allocator = std.heap.stackFallback(clipboard_scratch_bytes, self.alloc);
-        const temp_alloc = stack_allocator.get();
-        const c = temp_alloc.dupeZ(u8, text) catch return;
+        var stack_allocator_buffer: [clipboard_scratch_bytes]u8 = undefined;
+        var stack_allocator: std.heap.BufferFirstAllocator = .init(&stack_allocator_buffer, self.alloc);
+        const temp_alloc = stack_allocator.allocator();
+        const c = temp_alloc.dupeSentinel(u8, text, 0) catch return;
         defer temp_alloc.free(c);
         cb(self.app.runtime.userdata, c.ptr);
     }
@@ -1084,7 +1085,7 @@ pub const VM = struct {
             self.app.runtime.userdata,
             self,
             request_id,
-            @intFromEnum(request.operation),
+            @backingInt(request.operation),
             terminated.ptr,
         );
     }

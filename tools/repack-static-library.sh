@@ -4,6 +4,11 @@ set -eu
 
 input=$1
 output=$2
+# Extraction runs inside the work directory, so anchor a relative input here.
+case $input in
+    /*) ;;
+    *) input=$PWD/$input ;;
+esac
 work_dir=$(mktemp -d "/tmp/bobrvm-archive.XXXXXX")
 
 cleanup() {

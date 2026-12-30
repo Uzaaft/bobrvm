@@ -114,7 +114,7 @@ pub const FramebufferState = struct {
     height: u32 = 0,
     nr_cbufs: u32 = 0,
     zsurf: ?ObjectHandle = null,
-    cbufs: [8]?ObjectHandle = .{null} ** 8,
+    cbufs: [8]?ObjectHandle = @splat(null),
 };
 
 /// Viewport state.
@@ -183,7 +183,7 @@ pub const Context = struct {
     ubo_offsets: [6][16]u32,
     ubo_sizes: [6][16]u32,
     /// Per-stage bitmask of non-zero UBO slots (bit `d` set iff `ubo_handles[s][d] != 0`).
-    ubo_mask: [6]u16 = .{0} ** 6,
+    ubo_mask: [6]u16 = @splat(0),
 
     // Inline constants (set_constant_buffer): raw little-endian float
     // words per stage (0 = vertex, 1 = fragment; other stages accepted
@@ -209,24 +209,24 @@ pub const Context = struct {
             .sampler_views = std.AutoHashMap(ObjectHandle, SamplerView).init(alloc),
             .bound = .{},
             .framebuffer = .{},
-            .viewports = [_]ViewportState{.{}} ** 16,
-            .scissors = [_]ScissorState{.{}} ** 16,
+            .viewports = @as([16]ViewportState, @splat(.{})),
+            .scissors = @as([16]ScissorState, @splat(.{})),
             .stencil_ref = .{ 0, 0 },
             .blend_color = .{ 0, 0, 0, 0 },
             .sample_mask = 0xffffffff,
-            .vbo_handles = .{0} ** 16,
-            .vbo_strides = .{0} ** 16,
-            .vbo_offsets = .{0} ** 16,
+            .vbo_handles = @splat(0),
+            .vbo_strides = @splat(0),
+            .vbo_offsets = @splat(0),
             .index_buffer = 0,
             .index_offset = 0,
             .index_size = 2,
-            .sampler_views_bound = .{.{null} ** 16} ** 6,
-            .samplers_bound = .{.{null} ** 16} ** 6,
-            .ubo_handles = .{.{0} ** 16} ** 6,
-            .ubo_offsets = .{.{0} ** 16} ** 6,
-            .ubo_sizes = .{.{0} ** 16} ** 6,
+            .sampler_views_bound = @splat(@splat(null)),
+            .samplers_bound = @splat(@splat(null)),
+            .ubo_handles = @splat(@splat(0)),
+            .ubo_offsets = @splat(@splat(0)),
+            .ubo_sizes = @splat(@splat(0)),
             .const_data = undefined,
-            .const_data_len = .{0} ** 6,
+            .const_data_len = @splat(0),
         };
         return ctx;
     }
@@ -593,7 +593,7 @@ test "Context inline constants allocation profile" {
     var ctx = try Context.init(std.testing.allocator, 1);
     defer ctx.deinit();
 
-    const constants = [_]u8{0x3F} ** 16;
+    const constants = @as([16]u8, @splat(0x3F));
     var counted = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     ctx.alloc = counted.allocator();
     ctx.setConstants(0, &constants);

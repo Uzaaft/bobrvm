@@ -51,12 +51,12 @@ pub const stats = struct {
     /// Per-opcode counts, and which opcodes we skipped without handling.
     /// A command carrying state we need (e.g. the vertex layout) shows up
     /// here as "unhandled" instead of vanishing silently.
-    pub var opcodes: [256]u32 = [_]u32{0} ** 256;
-    pub var opcodes_unhandled: [256]u32 = [_]u32{0} ** 256;
+    pub var opcodes: [256]u32 = @as([256]u32, @splat(0));
+    pub var opcodes_unhandled: [256]u32 = @as([256]u32, @splat(0));
 
     pub fn noteOpcode(op: virgl.protocol.Command, unhandled: bool) void {
         if (!on()) return;
-        const i: usize = @intFromEnum(op);
+        const i: usize = @backingInt(op);
         if (i >= 256) return;
         if (unhandled) opcodes_unhandled[i] += 1 else opcodes[i] += 1;
     }
@@ -66,7 +66,7 @@ pub const stats = struct {
         for (opcodes, 0..) |n, i| {
             const u = opcodes_unhandled[i];
             if (n == 0 and u == 0) continue;
-            const op: virgl.protocol.Command = @enumFromInt(@as(u8, @intCast(i)));
+            const op: virgl.protocol.Command = @fromBackingInt(@intCast(@as(u8, @intCast(i))));
             log.info("opcode {d} ({s}): seen={} unhandled={}", .{ i, @tagName(op), n, u });
         }
     }
@@ -75,19 +75,19 @@ pub const stats = struct {
     /// binding (e.g. vertex_elements) can be traced to the wire.
     /// Handle of the object in the create/bind currently being noted.
     pub var last_handle: u32 = 0;
-    pub var creates_by_type: [16]u32 = [_]u32{0} ** 16;
-    pub var binds_by_type: [16]u32 = [_]u32{0} ** 16;
+    pub var creates_by_type: [16]u32 = @as([16]u32, @splat(0));
+    pub var binds_by_type: [16]u32 = @as([16]u32, @splat(0));
 
     pub fn noteObject(kind: []const u8, obj: virgl.protocol.ObjectType, length: u16) void {
         if (!on()) return;
-        const t: usize = @intFromEnum(obj);
+        const t: usize = @backingInt(obj);
         if (t < 16) {
             if (kind[0] == 'c') creates_by_type[t] += 1 else binds_by_type[t] += 1;
         }
         if (object_logged < 120) {
             object_logged += 1;
             log.info("{s}_object type={s}({d}) len={} handle={}", .{
-                kind, @tagName(obj), @intFromEnum(obj), length, last_handle,
+                kind, @tagName(obj), @backingInt(obj), length, last_handle,
             });
         }
     }
@@ -164,7 +164,7 @@ pub const stats = struct {
         for (creates_by_type, 0..) |n, t| {
             const b = binds_by_type[t];
             if (n == 0 and b == 0) continue;
-            const ot: virgl.protocol.ObjectType = @enumFromInt(@as(u8, @intCast(t)));
+            const ot: virgl.protocol.ObjectType = @fromBackingInt(@intCast(@as(u8, @intCast(t))));
             log.info("object type {d} ({s}): created={} bound={}", .{ t, @tagName(ot), n, b });
         }
     }
@@ -634,8 +634,8 @@ pub const GpuDevice = struct {
         if (data.len < 44) return;
 
         const handle = std.mem.readInt(u32, data[0..4], .little);
-        const target = @as(virgl.context.ResourceTarget, @enumFromInt(data[4]));
-        const format = @as(virgl.protocol.Format, @enumFromInt(std.mem.readInt(u32, data[8..12], .little)));
+        const target = @as(virgl.context.ResourceTarget, @fromBackingInt(@intCast(data[4])));
+        const format = @as(virgl.protocol.Format, @fromBackingInt(@intCast(std.mem.readInt(u32, data[8..12], .little))));
         const bind = std.mem.readInt(u32, data[12..16], .little);
         const width = std.mem.readInt(u32, data[16..20], .little);
         const height = std.mem.readInt(u32, data[20..24], .little);
@@ -754,7 +754,7 @@ pub const GpuDevice = struct {
                             // Surface create payload: [res_handle, format, ...].
                             if (payload.len >= 2) {
                                 const res_handle = payload[0];
-                                const fmt: virgl.protocol.Format = @enumFromInt(payload[1]);
+                                const fmt: virgl.protocol.Format = @fromBackingInt(@intCast(payload[1]));
                                 try ctx.createSurface(handle, res_handle, fmt);
                             }
                         },
@@ -762,7 +762,7 @@ pub const GpuDevice = struct {
                             // [res_handle, format, first/last elem, swizzle].
                             if (payload.len >= 2) {
                                 const res_handle = payload[0];
-                                const fmt: virgl.protocol.Format = @enumFromInt(payload[1]);
+                                const fmt: virgl.protocol.Format = @fromBackingInt(@intCast(payload[1]));
                                 try ctx.createSamplerView(handle, res_handle, fmt);
                             }
                         },
@@ -1239,7 +1239,7 @@ pub const GpuDevice = struct {
         if (extra.len == 0) return 0;
         var h = std.hash.Wyhash.init(0);
         for (extra) |f| {
-            const v: u32 = @intCast(@intFromEnum(f));
+            const v: u32 = @intCast(@backingInt(f));
             h.update(std.mem.asBytes(&v));
         }
         return h.final();
@@ -1344,7 +1344,7 @@ pub const GpuDevice = struct {
             .fs_gen = ctx.bound_fs_gen,
             .ve_gen = ctx.bound_ve_gen,
             .blend_gen = ctx.bound_blend_gen,
-            .fmt = @intCast(@intFromEnum(target.format)),
+            .fmt = @intCast(@backingInt(target.format)),
             .extra_fmts_hash = hashExtraFormats(extra_fmt[0..n_extra]),
             .vbo_strides_hash = hashActiveVboStrides(ctx),
             .has_depth = has_depth,
@@ -1604,7 +1604,7 @@ test "GpuDevice renders with translated guest shaders end to end" {
     b.w(0);
     b.w(0);
     b.w(0); // buffer index 0 (real wire order: offset, divisor, buffer, format)
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     // bind_shader vs, fs
     b.cmd(31, 0, 2);
     b.w(50);
@@ -1619,7 +1619,7 @@ test "GpuDevice renders with translated guest shaders end to end" {
     b.cmd(1, 8, 3);
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     // set_framebuffer
     b.cmd(5, 0, 3);
     b.w(1);
@@ -1644,7 +1644,7 @@ test "GpuDevice renders with translated guest shaders end to end" {
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -1735,7 +1735,7 @@ test "GpuDevice draws indexed with uniform constants (buffer(1) binding)" {
     b.w(0);
     b.w(0);
     b.w(0); // buffer index 0 (real wire order: offset, divisor, buffer, format)
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     b.cmd(31, 0, 2); // bind vs
     b.w(50);
     b.w(0);
@@ -1747,7 +1747,7 @@ test "GpuDevice draws indexed with uniform constants (buffer(1) binding)" {
     b.cmd(1, 8, 3); // surface
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3); // set_framebuffer
     b.w(1);
     b.w(0);
@@ -1783,7 +1783,7 @@ test "GpuDevice draws indexed with uniform constants (buffer(1) binding)" {
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(1); // indexed
     for (0..8) |_| b.w(0);
 
@@ -1872,7 +1872,7 @@ test "GpuDevice samples a guest texture through TEX (fragment texturing)" {
     b.w(0);
     b.w(0);
     b.w(0); // buffer index 0 (real wire order: offset, divisor, buffer, format)
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     b.cmd(31, 0, 2); // bind vs
     b.w(50);
     b.w(0);
@@ -1885,7 +1885,7 @@ test "GpuDevice samples a guest texture through TEX (fragment texturing)" {
     b.cmd(1, 6, 6);
     b.w(70);
     b.w(tex);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.w(0);
     b.w(0);
     b.w(0);
@@ -1897,7 +1897,7 @@ test "GpuDevice samples a guest texture through TEX (fragment texturing)" {
     b.cmd(1, 8, 3); // surface
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3); // set_framebuffer
     b.w(1);
     b.w(0);
@@ -1918,7 +1918,7 @@ test "GpuDevice samples a guest texture through TEX (fragment texturing)" {
     b.cmd(8, 0, 12); // draw
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -2014,7 +2014,7 @@ test "GpuDevice depth-tests draws (far fragment loses to near)" {
             self.cmd(8, 0, 12);
             self.w(start);
             self.w(3);
-            self.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+            self.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
             for (0..9) |_| self.w(0);
         }
     };
@@ -2026,7 +2026,7 @@ test "GpuDevice depth-tests draws (far fragment loses to near)" {
     b.w(0);
     b.w(0);
     b.w(0); // buffer index 0 (real wire order: offset, divisor, buffer, format)
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32b32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32b32_float));
     // DSA: depth enabled, write enabled, func LESS (bits: 1|2|(1<<2)).
     b.cmd(1, 3, 5);
     b.w(53);
@@ -2047,7 +2047,7 @@ test "GpuDevice depth-tests draws (far fragment loses to near)" {
     b.cmd(1, 8, 3); // color surface
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(1, 8, 3); // depth surface
     b.w(61);
     b.w(zres);
@@ -2143,7 +2143,7 @@ test "GpuDevice executes TGSI control flow (IF on a uniform)" {
     b.w(0);
     b.w(0);
     b.w(0); // buffer index 0 (real wire order: offset, divisor, buffer, format)
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     b.cmd(31, 0, 2);
     b.w(50);
     b.w(0);
@@ -2155,7 +2155,7 @@ test "GpuDevice executes TGSI control flow (IF on a uniform)" {
     b.cmd(1, 8, 3);
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3);
     b.w(1);
     b.w(0);
@@ -2184,7 +2184,7 @@ test "GpuDevice executes TGSI control flow (IF on a uniform)" {
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -2256,7 +2256,7 @@ test "GpuDevice applies guest blend state (additive over)" {
             self.cmd(8, 0, 12);
             self.w(0);
             self.w(3);
-            self.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+            self.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
             for (0..9) |_| self.w(0);
         }
     };
@@ -2268,7 +2268,7 @@ test "GpuDevice applies guest blend state (additive over)" {
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
     // Blend state: RT0 blend_enable, ADD, src=ONE, dst=ONE (additive).
     // Word layout (state.zig BlendState.parse): s0 flags at [0]; RT states
     // begin at data[1], one u32 each. RtBlendState bit layout (protocol
@@ -2299,7 +2299,7 @@ test "GpuDevice applies guest blend state (additive over)" {
     b.cmd(1, 8, 3);
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3);
     b.w(1);
     b.w(0);
@@ -2391,7 +2391,7 @@ test "GpuDevice renders to two color attachments (MRT)" {
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
     b.cmd(31, 0, 2);
     b.w(50);
     b.w(0);
@@ -2403,11 +2403,11 @@ test "GpuDevice renders to two color attachments (MRT)" {
     b.cmd(1, 8, 3);
     b.w(60);
     b.w(rt0);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(1, 8, 3);
     b.w(61);
     b.w(rt1);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     // set_framebuffer: nr_cbufs=2, zsurf=0, cbuf0=60, cbuf1=61
     b.cmd(5, 0, 4);
     b.w(2);
@@ -2430,7 +2430,7 @@ test "GpuDevice renders to two color attachments (MRT)" {
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -2502,7 +2502,7 @@ test "GpuDevice instanced draw uses gl_InstanceID (SV/INSTANCEID)" {
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
     b.cmd(31, 0, 2);
     b.w(50);
     b.w(0);
@@ -2514,7 +2514,7 @@ test "GpuDevice instanced draw uses gl_InstanceID (SV/INSTANCEID)" {
     b.cmd(1, 8, 3);
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3);
     b.w(1);
     b.w(0);
@@ -2536,7 +2536,7 @@ test "GpuDevice instanced draw uses gl_InstanceID (SV/INSTANCEID)" {
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(0); // indexed
     b.w(2); // instance_count
     for (0..7) |_| b.w(0);
@@ -2629,7 +2629,7 @@ test "GpuDevice honors primitive restart in indexed triangle strips" {
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
     b.cmd(31, 0, 2);
     b.w(50);
     b.w(0);
@@ -2641,7 +2641,7 @@ test "GpuDevice honors primitive restart in indexed triangle strips" {
     b.cmd(1, 8, 3);
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3);
     b.w(1);
     b.w(0);
@@ -2668,7 +2668,7 @@ test "GpuDevice honors primitive restart in indexed triangle strips" {
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(7);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangle_strip));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangle_strip));
     b.w(1); // indexed
     b.w(1); // instance_count
     b.w(0); // index_bias
@@ -2762,7 +2762,7 @@ test "GpuDevice binds a named UBO (set_uniform_buffer, CONST[1][0])" {
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float)); // offset, divisor, buffer, format
     b.cmd(31, 0, 2);
     b.w(50);
     b.w(0);
@@ -2774,7 +2774,7 @@ test "GpuDevice binds a named UBO (set_uniform_buffer, CONST[1][0])" {
     b.cmd(1, 8, 3);
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3);
     b.w(1);
     b.w(0);
@@ -2802,7 +2802,7 @@ test "GpuDevice binds a named UBO (set_uniform_buffer, CONST[1][0])" {
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -2824,7 +2824,7 @@ test "GpuDevice captures shader TGSI text and binds by stage" {
     const vs_text = "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\n0: MOV OUT[0], IN[0]\n1: END\n";
     // Pack the text (nul-terminated) into TGSI words (4 chars/word, little).
     const nwords: usize = (vs_text.len + 1 + 3) / 4;
-    var words: [64]u32 = .{0} ** 64;
+    var words: [64]u32 = @splat(0);
     for (vs_text, 0..) |ch, i| {
         words[i / 4] |= @as(u32, ch) << @intCast((i % 4) * 8);
     }
@@ -2924,7 +2924,7 @@ test "GpuDevice routes a guest draw_vbo command stream to Metal" {
     i += 1;
     w[i] = rt_handle;
     i += 1;
-    w[i] = @intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm);
+    w[i] = @backingInt(virgl.protocol.Format.b8g8r8a8_unorm);
     i += 1;
     // set_framebuffer_state
     w[i] = 5 | (3 << 16);
@@ -2970,7 +2970,7 @@ test "GpuDevice routes a guest draw_vbo command stream to Metal" {
     i += 1;
     w[i] = 3; // count
     i += 1;
-    w[i] = @intFromEnum(virgl.protocol.PrimitiveType.triangles);
+    w[i] = @backingInt(virgl.protocol.PrimitiveType.triangles);
     i += 1;
     // remaining draw_vbo payload words: indexed, instance_count, index_bias,
     // start_instance, primitive_restart, restart_index, min_index, max_index, cso
@@ -3003,10 +3003,10 @@ test "GpuDevice routes a guest clear command stream to Metal" {
     const surf_handle: u32 = 20;
 
     // resource_create_3d for a 32x32 BGRA render target (44-byte payload).
-    var res: [44]u8 = .{0} ** 44;
+    var res: [44]u8 = @splat(0);
     std.mem.writeInt(u32, res[0..4], rt_handle, .little);
-    res[4] = @intFromEnum(virgl.context.ResourceTarget.texture_2d);
-    std.mem.writeInt(u32, res[8..12], @intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm), .little);
+    res[4] = @backingInt(virgl.context.ResourceTarget.texture_2d);
+    std.mem.writeInt(u32, res[8..12], @backingInt(virgl.protocol.Format.b8g8r8a8_unorm), .little);
     std.mem.writeInt(u32, res[12..16], PipeBind.render_target, .little);
     std.mem.writeInt(u32, res[16..20], 32, .little); // width
     std.mem.writeInt(u32, res[20..24], 32, .little); // height
@@ -3029,7 +3029,7 @@ test "GpuDevice routes a guest clear command stream to Metal" {
     i += 1;
     w[i] = rt_handle;
     i += 1;
-    w[i] = @intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm);
+    w[i] = @backingInt(virgl.protocol.Format.b8g8r8a8_unorm);
     i += 1;
     // set_framebuffer_state(5), length 3
     w[i] = 5 | (3 << 16);
@@ -3129,7 +3129,7 @@ test "GpuDevice caches compiled shaders across blend permutations and negative-c
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     b.cmd(1, 1, 4); // blend state 70 (disabled)
     b.w(70);
     b.w(0);
@@ -3143,7 +3143,7 @@ test "GpuDevice caches compiled shaders across blend permutations and negative-c
     b.cmd(1, 8, 3); // surface 60
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3); // set_framebuffer
     b.w(1);
     b.w(0);
@@ -3167,7 +3167,7 @@ test "GpuDevice caches compiled shaders across blend permutations and negative-c
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     b.cmd(2, 1, 1);
@@ -3175,7 +3175,7 @@ test "GpuDevice caches compiled shaders across blend permutations and negative-c
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     // Switch to malformed fs_bad and draw 10 times: must attempt compile/build only ONCE!
@@ -3186,7 +3186,7 @@ test "GpuDevice caches compiled shaders across blend permutations and negative-c
         b.cmd(8, 0, 12);
         b.w(0);
         b.w(3);
-        b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+        b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
         for (0..9) |_| b.w(0);
     }
 
@@ -3248,7 +3248,7 @@ test "GpuDevice depth-only clear preserves color attachment" {
     b.cmd(1, 8, 3); // color surface 60
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(1, 8, 3); // depth surface 61
     b.w(61);
     b.w(zres);
@@ -3293,10 +3293,10 @@ test "GpuDevice resource_create_3d with stride-overflowing width does not panic"
     var gpu = GpuDevice.init(alloc);
     defer gpu.deinit();
 
-    var res: [44]u8 = .{0} ** 44;
+    var res: [44]u8 = @splat(0);
     std.mem.writeInt(u32, res[0..4], 99, .little);
-    res[4] = @intFromEnum(virgl.context.ResourceTarget.texture_2d);
-    std.mem.writeInt(u32, res[8..12], @intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm), .little);
+    res[4] = @backingInt(virgl.context.ResourceTarget.texture_2d);
+    std.mem.writeInt(u32, res[8..12], @backingInt(virgl.protocol.Format.b8g8r8a8_unorm), .little);
     std.mem.writeInt(u32, res[12..16], PipeBind.render_target, .little);
     std.mem.writeInt(u32, res[16..20], 0x3fff_fffd, .little);
     std.mem.writeInt(u32, res[20..24], 1, .little);
@@ -3362,11 +3362,11 @@ test "GpuDevice rejects wrong-stage shader overwrite and cached stage mismatches
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     b.cmd(1, 8, 3); // surface 60
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3); // set_framebuffer
     b.w(1);
     b.w(0);
@@ -3387,14 +3387,14 @@ test "GpuDevice rejects wrong-stage shader overwrite and cached stage mismatches
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
     // Overwrite bound VS handle 50 with a FRAG shader, then draw.
     b.shader(50, fs_ok);
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -3463,11 +3463,11 @@ test "GpuDevice ignores guest VBO slots 14 and 15 above Metal buffer index 30" {
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     b.cmd(1, 8, 3); // surface 60
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3); // set_framebuffer
     b.w(1);
     b.w(0);
@@ -3492,7 +3492,7 @@ test "GpuDevice ignores guest VBO slots 14 and 15 above Metal buffer index 30" {
     b.cmd(8, 0, 12); // draw_vbo
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -3569,7 +3569,7 @@ test "GpuDevice clamps scissor rect to smaller depth attachment render pass boun
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32b32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32b32_float));
     b.cmd(1, 3, 5); // DSA: depth enabled, write enabled, func LESS
     b.w(53);
     b.w(1 | 2 | (1 << 2));
@@ -3579,7 +3579,7 @@ test "GpuDevice clamps scissor rect to smaller depth attachment render pass boun
     b.cmd(1, 8, 3); // color surface 60 (64x64)
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(1, 8, 3); // depth surface 61 (32x24)
     b.w(61);
     b.w(zres);
@@ -3610,7 +3610,7 @@ test "GpuDevice clamps scissor rect to smaller depth attachment render pass boun
     b.cmd(8, 0, 12); // draw_vbo
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
     // Scissor (40,0)..(60,20) lies completely beyond pass_w=32 (x >= active_pass_w).
     b.cmd(15, 0, 3); // set_scissor_state
@@ -3620,7 +3620,7 @@ test "GpuDevice clamps scissor rect to smaller depth attachment render pass boun
     b.cmd(8, 0, 12); // draw_vbo
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));
@@ -3694,11 +3694,11 @@ test "GpuDevice drawFanWithPipeline and indexed draw reject overflowing guest st
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32b32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32b32_float));
     b.cmd(1, 8, 3); // surface 60
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3); // set_framebuffer
     b.w(1);
     b.w(0);
@@ -3723,33 +3723,33 @@ test "GpuDevice drawFanWithPipeline and indexed draw reject overflowing guest st
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(1); // indexed = true
     for (0..8) |_| b.w(0);
     // 1) triangle_fan with start=0x2000_0000, stride=12 (start * stride overflows u32).
     b.cmd(8, 0, 12);
     b.w(0x2000_0000);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangle_fan));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangle_fan));
     for (0..9) |_| b.w(0);
     // 2) triangle_fan with count=0x5555_5558 ((count - 2) * 3 overflows u32).
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(0x5555_5558);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangle_fan));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangle_fan));
     for (0..9) |_| b.w(0);
     // 3) indexed draw with start=0x4000_0000, index_size=4 (start * index_size overflows u32).
     b.cmd(8, 0, 12);
     b.w(0x4000_0000);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(1); // indexed = true
     for (0..8) |_| b.w(0);
     // 4) indexed draw OOB count=100 on 16-byte index buffer.
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(100);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(1); // indexed = true
     for (0..8) |_| b.w(0);
     // 5) indexed draw with unaligned ibuf_offset=2, index_size=4.
@@ -3760,7 +3760,7 @@ test "GpuDevice drawFanWithPipeline and indexed draw reject overflowing guest st
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(1);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(1); // indexed = true
     for (0..8) |_| b.w(0);
     // 6) VBO offset=4096 on 36-byte vertex buffer (non-indexed and indexed).
@@ -3775,12 +3775,12 @@ test "GpuDevice drawFanWithPipeline and indexed draw reject overflowing guest st
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(1); // indexed = true
     for (0..8) |_| b.w(0);
 
@@ -3913,15 +3913,15 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.w(0);
     b.w(0);
     b.w(0);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32_float));
     b.w(0);
     b.w(0);
     b.w(1);
-    b.w(@intFromEnum(virgl.protocol.Format.r32g32b32a32_float));
+    b.w(@backingInt(virgl.protocol.Format.r32g32b32a32_float));
     b.cmd(1, 8, 3); // surface 60
     b.w(60);
     b.w(rt);
-    b.w(@intFromEnum(virgl.protocol.Format.b8g8r8a8_unorm));
+    b.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
     b.cmd(5, 0, 3); // set_framebuffer
     b.w(1);
     b.w(0);
@@ -3956,7 +3956,7 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     // 2) OOB slot-1 VBO (offset=4096 on 48B VBO) -> rejected cleanly.
@@ -3970,7 +3970,7 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     // 3) In-bounds slot-1 VBO tail overflow (offset=40, stride=16 on 48B VBO) -> rejected cleanly.
@@ -3984,7 +3984,7 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     // 4) Restore valid VBOs, test OOB UBO (offset=4096 on 32B UBO) -> rejected cleanly.
@@ -4004,7 +4004,7 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     // 5) Unaligned UBO (offset=2 on 32B UBO) -> rejected cleanly.
@@ -4017,7 +4017,7 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     // 6) In-bounds primary VBO offset=20, stride=8 on 24B VBO (non-indexed, indexed, fan).
@@ -4037,18 +4037,18 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.cmd(8, 0, 12); // non-indexed
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
     b.cmd(8, 0, 12); // indexed
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     b.w(1);
     for (0..8) |_| b.w(0);
     b.cmd(8, 0, 12); // fan
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangle_fan));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangle_fan));
     for (0..9) |_| b.w(0);
 
     // 7) Passing control: valid VBOs + aligned UBO offset=16 (green element 1).
@@ -4068,7 +4068,7 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     b.cmd(8, 0, 12);
     b.w(0);
     b.w(3);
-    b.w(@intFromEnum(virgl.protocol.PrimitiveType.triangles));
+    b.w(@backingInt(virgl.protocol.PrimitiveType.triangles));
     for (0..9) |_| b.w(0);
 
     try gpu.submit(1, std.mem.sliceAsBytes(storage[0..b.i]));

@@ -131,15 +131,15 @@ pub fn visit(
     const alloc = inventory.arena.allocator();
     for (inventory.entries) |entry| {
         const projection = CEntry{
-            .id = try alloc.dupeZ(u8, entry.id),
-            .name = try alloc.dupeZ(u8, entry.name),
-            .backend = try alloc.dupeZ(u8, entry.backend),
-            .config_path = try alloc.dupeZ(u8, entry.config_path),
-            .disk_path = if (entry.disk_path) |p| try alloc.dupeZ(u8, p) else null,
+            .id = try alloc.dupeSentinel(u8, entry.id, 0),
+            .name = try alloc.dupeSentinel(u8, entry.name, 0),
+            .backend = try alloc.dupeSentinel(u8, entry.backend, 0),
+            .config_path = try alloc.dupeSentinel(u8, entry.config_path, 0),
+            .disk_path = if (entry.disk_path) |p| try alloc.dupeSentinel(u8, p, 0) else null,
             .memory_bytes = entry.memory_bytes,
             .cpus = entry.cpus,
-            .source = @intFromEnum(entry.source),
-            .disk_status = @intFromEnum(entry.disk_status),
+            .source = @backingInt(entry.source),
+            .disk_status = @backingInt(entry.disk_status),
         };
         callback(userdata, &projection);
     }
@@ -1032,8 +1032,8 @@ test "inventory controlSocketPath avoids collisions across sanitized ids and lon
     defer alloc.free(dash_id);
     try std.testing.expect(!std.mem.eql(u8, colon_id, dash_id));
 
-    const long_dir_a = "/tmp/" ++ ("a" ** 105) ++ "/run";
-    const long_dir_b = "/tmp/" ++ ("b" ** 105) ++ "/run";
+    const long_dir_a = "/tmp/" ++ (&@as([105]u8, @splat('a'))) ++ "/run";
+    const long_dir_b = "/tmp/" ++ (&@as([105]u8, @splat('b'))) ++ "/run";
     const long_a = try controlSocketPath(alloc, long_dir_a, .cli, "devbox");
     defer alloc.free(long_a);
     const long_b = try controlSocketPath(alloc, long_dir_b, .cli, "devbox");
@@ -1106,7 +1106,7 @@ test "inventory treats empty control_socket_path as default and rejects invalid 
     try writeFixture(
         tmp.dir,
         "cli/oversizedsock.json",
-        "{\"memory_mb\":512,\"vcpu_count\":2,\"control_socket_path\":\"" ++ ("x" ** 104) ++ "\"}",
+        "{\"memory_mb\":512,\"vcpu_count\":2,\"control_socket_path\":\"" ++ (&@as([104]u8, @splat('x'))) ++ "\"}",
     );
     // Unsafe CLI record filenames rejected by unified Config.validateName.
     try writeFixture(tmp.dir, "cli/my..vm.json", "{\"memory_mb\":512,\"vcpu_count\":2}");
@@ -1114,12 +1114,12 @@ test "inventory treats empty control_socket_path as default and rejects invalid 
     try writeFixture(tmp.dir, "cli/-bad.json", "{\"memory_mb\":512,\"vcpu_count\":2}");
     try writeFixture(
         tmp.dir,
-        "cli/" ++ ("c" ** 129) ++ ".json",
+        "cli/" ++ (&@as([129]u8, @splat('c'))) ++ ".json",
         "{\"memory_mb\":512,\"vcpu_count\":2}",
     );
     try writeFixture(
         tmp.dir,
-        "cli/" ++ ("m" ** 128) ++ ".json",
+        "cli/" ++ (&@as([128]u8, @splat('m'))) ++ ".json",
         "{\"memory_mb\":512,\"vcpu_count\":2}",
     );
 
@@ -1143,7 +1143,7 @@ test "inventory treats empty control_socket_path as default and rejects invalid 
     defer loaded.deinit();
     try std.testing.expectEqualStrings(expected_sock, loaded.config.control_socket_path.?);
 
-    _ = try inv.find("m" ** 128);
+    _ = try inv.find(&@as([128]u8, @splat('m')));
     try std.testing.expectError(error.VmNotFound, inv.find("my..vm"));
     try std.testing.expectError(error.VmNotFound, inv.find(".dotvm"));
     try std.testing.expectError(error.VmNotFound, inv.find("-bad"));

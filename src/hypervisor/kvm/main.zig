@@ -6,13 +6,7 @@
 const std = @import("std");
 const assert = @import("../../quirks.zig").inlineAssert;
 
-pub const c = @cImport({
-    @cUndef("_FORTIFY_SOURCE");
-    @cInclude("fcntl.h");
-    @cInclude("linux/kvm.h");
-    @cInclude("sys/eventfd.h");
-    @cInclude("sys/ioctl.h");
-});
+pub const c = @import("kvm_c");
 
 pub const API_VERSION: c_int = 12;
 
@@ -271,7 +265,7 @@ pub const Kvm = struct {
     }
 
     fn checkExtension(fd: std.posix.fd_t, capability: Capability) bool {
-        return c.ioctl(fd, c.KVM_CHECK_EXTENSION, @intFromEnum(capability)) > 0;
+        return c.ioctl(fd, c.KVM_CHECK_EXTENSION, @backingInt(capability)) > 0;
     }
 
     fn checkExtensionValue(fd: std.posix.fd_t, capability: c_int, fallback: u32) u32 {

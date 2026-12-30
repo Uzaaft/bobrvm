@@ -33,7 +33,7 @@ stdenv.mkDerivation (finalAttrs: {
 
   zigDeps = zig.fetchDeps {
     inherit (finalAttrs) pname version src;
-    hash = "sha256-8Jxd6eCAVre82oRiAkAh0jS7AxBFTGXMEIhHxDJhupI=";
+    hash = "sha256-jj9wbdmHS/cMHakivu3y+D4l6eENxxhHrQdZIsSAj6o=";
   };
 
   nativeBuildInputs = [zig];
@@ -53,8 +53,8 @@ stdenv.mkDerivation (finalAttrs: {
     zig build test-compile
     mapfile -t test_binaries < <(find "$ZIG_LOCAL_CACHE_DIR/o" \
       -type f -name 'bobrvm-*-tests' -perm -0100)
-    if [[ "''${#test_binaries[@]}" -ne 2 ]]; then
-      echo "expected two Zig test binaries, found ''${#test_binaries[@]}" >&2
+    if [[ "''${#test_binaries[@]}" -ne 3 ]]; then
+      echo "expected three Zig test binaries, found ''${#test_binaries[@]}" >&2
       exit 1
     fi
     for test_binary in "''${test_binaries[@]}"; do

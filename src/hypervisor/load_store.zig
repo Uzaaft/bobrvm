@@ -42,7 +42,7 @@ pub fn applyLoadStoreWriteback(vcpu: *Vcpu, rn: u5, delta: i64) !void {
         return;
     }
 
-    const register: Register = @enumFromInt(rn);
+    const register: Register = @fromBackingInt(@intCast(rn));
     const base = try vcpu.getReg(register);
     const updated = if (delta >= 0)
         base +% @as(u64, @intCast(delta))

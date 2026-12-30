@@ -123,7 +123,7 @@ pub const ChmapInfo = extern struct {
     hdr: Info = .{},
     direction: u8 = 0,
     channels: u8 = 0,
-    positions: [CHMAP_MAX_SIZE]u8 = [_]u8{0} ** CHMAP_MAX_SIZE,
+    positions: [CHMAP_MAX_SIZE]u8 = @as([CHMAP_MAX_SIZE]u8, @splat(0)),
 };
 
 /// virtio_snd_pcm_hdr: request header referencing a specific stream.
@@ -281,13 +281,13 @@ pub const Snd = struct {
             .channels = stream.channels,
             .format = stream.format,
             .rate = stream.rate,
-            .stream_state = @intFromEnum(stream.state),
+            .stream_state = @backingInt(stream.state),
         };
     }
 
     pub fn restoreSnapshotState(self: *Snd, state: SnapshotState) !void {
-        if (state.stream_state > @intFromEnum(Stream.State.released)) return error.Corrupt;
-        if (state.stream_state != @intFromEnum(Stream.State.unset) and !validParams(
+        if (state.stream_state > @backingInt(Stream.State.released)) return error.Corrupt;
+        if (state.stream_state != @backingInt(Stream.State.unset) and !validParams(
             state.buffer_bytes,
             state.period_bytes,
             state.channels,
@@ -302,7 +302,7 @@ pub const Snd = struct {
             .channels = state.channels,
             .format = state.format,
             .rate = state.rate,
-            .state = @enumFromInt(state.stream_state),
+            .state = @fromBackingInt(@intCast(state.stream_state)),
         };
     }
 
@@ -311,14 +311,14 @@ pub const Snd = struct {
     // =========================================================================
 
     pub fn read(self: *Snd, offset: u12) u32 {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
 
     pub fn write(self: *Snd, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
+        if (offset >= @backingInt(mmio.Reg.config)) {
             // Config space is entirely read-only for virtio-snd.
             return;
         }
@@ -658,7 +658,7 @@ fn setupCtrlChain(snd: *Snd, req_len: u32, resp_len: u32) void {
         .driver_addr = 0x400,
         .device_addr = 0x600,
     };
-    snd.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    snd.write(@backingInt(mmio.Reg.status), 0x0C);
 }
 
 /// Post avail entry for descriptor head 0 at position `pos` and bump the
@@ -672,12 +672,12 @@ test "Snd init and identity" {
     const snd = try Snd.init(testing.allocator);
     defer snd.deinit();
 
-    try testing.expectEqual(mmio.MAGIC, snd.read(@intFromEnum(mmio.Reg.magic)));
-    try testing.expectEqual(@as(u32, 25), snd.read(@intFromEnum(mmio.Reg.device_id)));
-    try testing.expectEqual(mmio.VERSION, snd.read(@intFromEnum(mmio.Reg.version)));
+    try testing.expectEqual(mmio.MAGIC, snd.read(@backingInt(mmio.Reg.magic)));
+    try testing.expectEqual(@as(u32, 25), snd.read(@backingInt(mmio.Reg.device_id)));
+    try testing.expectEqual(mmio.VERSION, snd.read(@backingInt(mmio.Reg.version)));
 
     // Config space: jacks/streams/chmaps all read back as 1.
-    const cfg = @intFromEnum(mmio.Reg.config);
+    const cfg = @backingInt(mmio.Reg.config);
     try testing.expectEqual(@as(u32, 1), snd.read(cfg + 0)); // jacks
     try testing.expectEqual(@as(u32, 1), snd.read(cfg + 4)); // streams
     try testing.expectEqual(@as(u32, 1), snd.read(cfg + 8)); // chmaps
@@ -701,7 +701,7 @@ test "Snd PCM_INFO query returns one OUTPUT stream" {
     @memcpy(TestMem.mem[0x800..][0..@sizeOf(QueryInfo)], std.mem.asBytes(&q));
 
     postAvail(0);
-    snd.write(@intFromEnum(mmio.Reg.queue_notify), CONTROLQ);
+    snd.write(@backingInt(mmio.Reg.queue_notify), CONTROLQ);
 
     // Response header: status OK.
     const status = std.mem.readInt(u32, TestMem.mem[0xA00..][0..4], .little);
@@ -740,7 +740,7 @@ test "Snd JACK_INFO and CHMAP_INFO queries" {
     };
     @memcpy(TestMem.mem[0x800..][0..@sizeOf(QueryInfo)], std.mem.asBytes(&q));
     postAvail(0);
-    snd.write(@intFromEnum(mmio.Reg.queue_notify), CONTROLQ);
+    snd.write(@backingInt(mmio.Reg.queue_notify), CONTROLQ);
     try testing.expectEqual(S_OK, std.mem.readInt(u32, TestMem.mem[0xA00..][0..4], .little));
     // jack_info.connected == 1 (Info hdr is 4 bytes, +features 4, +defconf 4,
     // +caps 4 => connected at offset 16).
@@ -755,7 +755,7 @@ test "Snd JACK_INFO and CHMAP_INFO queries" {
     };
     @memcpy(TestMem.mem[0x800..][0..@sizeOf(QueryInfo)], std.mem.asBytes(&q));
     postAvail(1);
-    snd.write(@intFromEnum(mmio.Reg.queue_notify), CONTROLQ);
+    snd.write(@backingInt(mmio.Reg.queue_notify), CONTROLQ);
     try testing.expectEqual(S_OK, std.mem.readInt(u32, TestMem.mem[0xA00..][0..4], .little));
     // chmap_info: direction (offset 4), channels (5), positions[0..2] (6,7).
     const chmap_base = 0xA00 + @sizeOf(Hdr);
@@ -786,7 +786,7 @@ test "Snd SET_PARAMS then PREPARE/START stores params and returns OK" {
     };
     @memcpy(TestMem.mem[0x800..][0..@sizeOf(SetParams)], std.mem.asBytes(&p));
     postAvail(0);
-    snd.write(@intFromEnum(mmio.Reg.queue_notify), CONTROLQ);
+    snd.write(@backingInt(mmio.Reg.queue_notify), CONTROLQ);
     try testing.expectEqual(S_OK, std.mem.readInt(u32, TestMem.mem[0xA00..][0..4], .little));
     try testing.expectEqual(@as(u32, 4096), snd.streams[0].period_bytes);
     try testing.expectEqual(@as(u32, 8192), snd.streams[0].buffer_bytes);
@@ -796,7 +796,7 @@ test "Snd SET_PARAMS then PREPARE/START stores params and returns OK" {
     const prep = PcmHdr{ .hdr = .{ .code = R_PCM_PREPARE }, .stream_id = 0 };
     @memcpy(TestMem.mem[0x800..][0..@sizeOf(PcmHdr)], std.mem.asBytes(&prep));
     postAvail(1);
-    snd.write(@intFromEnum(mmio.Reg.queue_notify), CONTROLQ);
+    snd.write(@backingInt(mmio.Reg.queue_notify), CONTROLQ);
     try testing.expectEqual(S_OK, std.mem.readInt(u32, TestMem.mem[0xA00..][0..4], .little));
     try testing.expectEqual(Stream.State.prepared, snd.streams[0].state);
 
@@ -804,7 +804,7 @@ test "Snd SET_PARAMS then PREPARE/START stores params and returns OK" {
     const start = PcmHdr{ .hdr = .{ .code = R_PCM_START }, .stream_id = 0 };
     @memcpy(TestMem.mem[0x800..][0..@sizeOf(PcmHdr)], std.mem.asBytes(&start));
     postAvail(2);
-    snd.write(@intFromEnum(mmio.Reg.queue_notify), CONTROLQ);
+    snd.write(@backingInt(mmio.Reg.queue_notify), CONTROLQ);
     try testing.expectEqual(S_OK, std.mem.readInt(u32, TestMem.mem[0xA00..][0..4], .little));
     try testing.expectEqual(Stream.State.running, snd.streams[0].state);
 }
@@ -828,7 +828,7 @@ test "Snd rejects PCM parameters outside advertised host format" {
     };
     @memcpy(TestMem.mem[0x800..][0..@sizeOf(SetParams)], std.mem.asBytes(&params));
     postAvail(0);
-    sound.write(@intFromEnum(mmio.Reg.queue_notify), CONTROLQ);
+    sound.write(@backingInt(mmio.Reg.queue_notify), CONTROLQ);
 
     try testing.expectEqual(
         S_NOT_SUPP,
@@ -903,12 +903,12 @@ test "Snd txq forwards PCM period to the sink and returns OK status" {
         .driver_addr = 0x400,
         .device_addr = 0x600,
     };
-    snd.write(@intFromEnum(mmio.Reg.status), 0x0C);
+    snd.write(@backingInt(mmio.Reg.status), 0x0C);
     // Avail: idx 1, ring[0] = head 0.
     std.mem.writeInt(u16, TestMem.mem[0x400..][2..4], 1, .little);
     std.mem.writeInt(u16, TestMem.mem[0x400..][4..6], 0, .little);
 
-    snd.write(@intFromEnum(mmio.Reg.queue_notify), TXQ);
+    snd.write(@backingInt(mmio.Reg.queue_notify), TXQ);
 
     // The PCM bytes (header stripped) reached the sink.
     try testing.expectEqual(pcm.len, Cap.len);

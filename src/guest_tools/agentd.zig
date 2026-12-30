@@ -151,7 +151,7 @@ const Broker = struct {
         const fd = std.c.accept(self.listener, null, null);
         if (fd < 0) return error.AcceptFailed;
         if (self.authentication.fd() >= 0) {
-            const failed = [_]u8{@intFromEnum(protocol.AuthenticationResult.failed)};
+            const failed = [_]u8{@backingInt(protocol.AuthenticationResult.failed)};
             _ = std.c.write(fd, &failed, failed.len);
             _ = std.c.close(fd);
             return;
@@ -214,7 +214,7 @@ const SocketAuthenticationFrontend = struct {
         result: protocol.AuthenticationResult,
     ) void {
         if (self.fd < 0) return;
-        const response = [_]u8{@intFromEnum(result)};
+        const response = [_]u8{@backingInt(result)};
         _ = std.c.write(self.fd, &response, response.len);
         self.close();
     }
@@ -461,7 +461,7 @@ fn expectFileAcknowledgement(fd: std.posix.fd_t, request_id: u64, offset: u64) !
         std.mem.readInt(u32, encoded[0..4], .little),
     );
     try std.testing.expectEqual(
-        @intFromEnum(protocol.MessageKind.file_accept),
+        @backingInt(protocol.MessageKind.file_accept),
         std.mem.readInt(u16, encoded[6..8], .little),
     );
     try std.testing.expectEqual(request_id, std.mem.readInt(u64, encoded[12..20], .little));
@@ -591,19 +591,19 @@ test "guest authentication bridge returns the correlated host result" {
     client.finish(.{
         .kind = .authentication_result,
         .request_id = 16,
-        .payload = &.{@intFromEnum(protocol.AuthenticationResult.failed)},
+        .payload = &.{@backingInt(protocol.AuthenticationResult.failed)},
     });
     try std.testing.expectEqual(@as(std.posix.fd_t, response_fds[1]), client.fd());
     client.finish(.{
         .kind = .authentication_result,
         .request_id = 17,
-        .payload = &.{@intFromEnum(protocol.AuthenticationResult.success)},
+        .payload = &.{@backingInt(protocol.AuthenticationResult.success)},
     });
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), client.fd());
 
     var result: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 1), try std.posix.read(response_fds[0], &result));
-    try std.testing.expectEqual(@intFromEnum(protocol.AuthenticationResult.success), result[0]);
+    try std.testing.expectEqual(@backingInt(protocol.AuthenticationResult.success), result[0]);
 }
 
 test "guest authentication disconnect cancels the matching host request" {
@@ -631,7 +631,7 @@ test "guest authentication disconnect cancels the matching host request" {
         read_len += count;
     }
     try std.testing.expectEqual(
-        @intFromEnum(protocol.MessageKind.authentication_cancel),
+        @backingInt(protocol.MessageKind.authentication_cancel),
         std.mem.readInt(u16, encoded[6..8], .little),
     );
     try std.testing.expectEqual(@as(u64, 23), std.mem.readInt(u64, encoded[12..20], .little));

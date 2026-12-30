@@ -494,16 +494,16 @@ pub const Block = struct {
 
     /// Handle MMIO read.
     pub fn read(self: *Block, offset: u12) u32 {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            return self.readConfig(offset - @intFromEnum(mmio.Reg.config));
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            return self.readConfig(offset - @backingInt(mmio.Reg.config));
         }
         return self.transport.read(offset);
     }
 
     /// Handle MMIO write.
     pub fn write(self: *Block, offset: u12, value: u32) void {
-        if (offset >= @intFromEnum(mmio.Reg.config)) {
-            self.writeConfig(offset - @intFromEnum(mmio.Reg.config), value);
+        if (offset >= @backingInt(mmio.Reg.config)) {
+            self.writeConfig(offset - @backingInt(mmio.Reg.config), value);
             return;
         }
         self.transport.write(offset, value);
@@ -696,7 +696,7 @@ pub const Block = struct {
         }
 
         for (ops) |op| {
-            if (op.status_ptr) |ptr| ptr.* = @intFromEnum(op.result_status);
+            if (op.status_ptr) |ptr| ptr.* = @backingInt(op.result_status);
             view.pushUsed(op.head, op.result_written);
         }
         return @intCast(op_count);
@@ -740,7 +740,7 @@ pub const Block = struct {
         };
         const header = std.mem.bytesToValue(RequestHeader, hdr_mem[0..@sizeOf(RequestHeader)]);
         const data = descs[1 .. descs.len - 1];
-        const req_type: RequestType = @enumFromInt(header.type);
+        const req_type: RequestType = @fromBackingInt(@intCast(header.type));
 
         switch (req_type) {
             .in, .out => {
@@ -875,7 +875,7 @@ pub const Block = struct {
 
         // Status byte is always written.
         if (memory.get(status_desc.addr, 1)) |status_mem| {
-            status_mem[0] = @intFromEnum(status);
+            status_mem[0] = @backingInt(status);
         }
 
         return data_written + 1;
@@ -888,7 +888,7 @@ pub const Block = struct {
         memory: GuestMemory,
         data_written: *u32,
     ) Status {
-        const req_type: RequestType = @enumFromInt(header.type);
+        const req_type: RequestType = @fromBackingInt(@intCast(header.type));
         switch (req_type) {
             .in => return self.executeRead(header.sector, data, memory, data_written),
             .out => return self.executeWrite(header.sector, data, memory),
@@ -1200,11 +1200,11 @@ test "Block init" {
     defer blk.deinit();
 
     // Check magic value
-    const magic = blk.read(@intFromEnum(mmio.Reg.magic));
+    const magic = blk.read(@backingInt(mmio.Reg.magic));
     try std.testing.expectEqual(mmio.MAGIC, magic);
 
     // Check device ID
-    const device_id = blk.read(@intFromEnum(mmio.Reg.device_id));
+    const device_id = blk.read(@backingInt(mmio.Reg.device_id));
     try std.testing.expectEqual(@as(u32, 2), device_id);
 }
 
@@ -1231,7 +1231,7 @@ test "Block config read" {
     blk.config.capacity = 2048; // 1MB in sectors
 
     // Read capacity low
-    const cap_low = blk.read(@intFromEnum(mmio.Reg.config));
+    const cap_low = blk.read(@backingInt(mmio.Reg.config));
     try std.testing.expectEqual(@as(u32, 2048), cap_low);
 }
 
@@ -1303,7 +1303,7 @@ test "write_zeroes 4 KiB-aligned request succeeds without panicking" {
     @memcpy(mem[0..@sizeOf(DiscardWriteZeroes)], std.mem.asBytes(&seg));
 
     const header = RequestHeader{
-        .type = @intFromEnum(RequestType.write_zeroes),
+        .type = @backingInt(RequestType.write_zeroes),
         .sector = 0,
     };
     const data = [_]Block.GuestDesc{
@@ -1378,7 +1378,7 @@ test "discard request path via executeRequest" {
     const seg = DiscardWriteZeroes{ .sector = 8, .num_sectors = 8 };
     @memcpy(Ctx.mem[0..@sizeOf(DiscardWriteZeroes)], std.mem.asBytes(&seg));
 
-    const header = RequestHeader{ .type = @intFromEnum(RequestType.discard), .sector = 0 };
+    const header = RequestHeader{ .type = @backingInt(RequestType.discard), .sector = 0 };
     const data = [_]Block.GuestDesc{
         .{ .addr = 0x1000, .len = @sizeOf(DiscardWriteZeroes), .flags = 0, .next = 0 },
     };
@@ -1453,7 +1453,7 @@ test "block rejects overflowing sector offsets" {
         },
     };
     const header = RequestHeader{
-        .type = @intFromEnum(RequestType.in),
+        .type = @backingInt(RequestType.in),
         .sector = std.math.maxInt(u64),
     };
     var written: u32 = 0;
@@ -1493,7 +1493,7 @@ test "size_max applies only when negotiated" {
         .flags = Block.GuestDesc.F_WRITE,
         .next = 0,
     }};
-    const header = RequestHeader{ .type = @intFromEnum(RequestType.in), .sector = 0 };
+    const header = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 0 };
     const memory = GuestMemory.bindGlobal(Ctx.get);
     var written: u32 = 0;
 
@@ -1540,7 +1540,7 @@ test "vectored block reads and writes preserve descriptor order" {
         .{ .addr = 0x1400, .len = 512, .flags = Block.GuestDesc.F_WRITE, .next = 0 },
     };
     var written: u32 = 0;
-    const read_header = RequestHeader{ .type = @intFromEnum(RequestType.in), .sector = 2 };
+    const read_header = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 2 };
     const memory = GuestMemory.bindGlobal(Ctx.get);
     try std.testing.expectEqual(
         Status.ok,
@@ -1556,7 +1556,7 @@ test "vectored block reads and writes preserve descriptor order" {
         .{ .addr = 0x1000, .len = 512, .flags = 0, .next = 0 },
         .{ .addr = 0x1400, .len = 512, .flags = 0, .next = 0 },
     };
-    const write_header = RequestHeader{ .type = @intFromEnum(RequestType.out), .sector = 4 };
+    const write_header = RequestHeader{ .type = @backingInt(RequestType.out), .sector = 4 };
     try std.testing.expectEqual(
         Status.ok,
         blk.executeRequest(write_header, &write_data, memory, &written),
@@ -1635,7 +1635,7 @@ test "block coalesces contiguous descriptors and handles >8 iovecs via direct pr
     const sc = blk.collectCoalescedIovecs(&scattered, true, memory, &iovs).?;
     try std.testing.expectEqual(@as(usize, 12), sc.count);
     var written: u32 = 0;
-    const hdr = RequestHeader{ .type = @intFromEnum(RequestType.in), .sector = 0 };
+    const hdr = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 0 };
     try std.testing.expectEqual(Status.ok, blk.executeRequest(hdr, &scattered, memory, &written));
     try std.testing.expectEqual(@as(u32, 12 * 512), written);
     for (0..12) |i| {
@@ -1698,11 +1698,11 @@ test "block worker pool executes parallel batches and honors flush barrier order
     @memset(Ctx.mem[0x3000..0x4000], 0x22);
 
     const reqs = [_]struct { hdr: RequestHeader, buf: u64, len: u32, writable: bool }{
-        .{ .hdr = .{ .type = @intFromEnum(RequestType.out), .sector = 0 }, .buf = 0x2000, .len = 4096, .writable = false },
-        .{ .hdr = .{ .type = @intFromEnum(RequestType.out), .sector = 8 }, .buf = 0x3000, .len = 4096, .writable = false },
-        .{ .hdr = .{ .type = @intFromEnum(RequestType.flush), .sector = 0 }, .buf = 0, .len = 0, .writable = false },
-        .{ .hdr = .{ .type = @intFromEnum(RequestType.in), .sector = 0 }, .buf = 0x4000, .len = 4096, .writable = true },
-        .{ .hdr = .{ .type = @intFromEnum(RequestType.in), .sector = 8 }, .buf = 0x5000, .len = 4096, .writable = true },
+        .{ .hdr = .{ .type = @backingInt(RequestType.out), .sector = 0 }, .buf = 0x2000, .len = 4096, .writable = false },
+        .{ .hdr = .{ .type = @backingInt(RequestType.out), .sector = 8 }, .buf = 0x3000, .len = 4096, .writable = false },
+        .{ .hdr = .{ .type = @backingInt(RequestType.flush), .sector = 0 }, .buf = 0, .len = 0, .writable = false },
+        .{ .hdr = .{ .type = @backingInt(RequestType.in), .sector = 0 }, .buf = 0x4000, .len = 4096, .writable = true },
+        .{ .hdr = .{ .type = @backingInt(RequestType.in), .sector = 8 }, .buf = 0x5000, .len = 4096, .writable = true },
     };
 
     var desc_cursor: usize = 0;
@@ -1738,7 +1738,7 @@ test "block worker pool executes parallel batches and honors flush barrier order
     try std.testing.expectEqual(@as(u16, reqs.len), blk.request_last_avail);
     try std.testing.expectEqual(@as(u16, reqs.len), std.mem.readInt(u16, Ctx.mem[0x0602..0x0604], .little));
     for (0..reqs.len) |i| {
-        try std.testing.expectEqual(@as(u8, @intFromEnum(Status.ok)), Ctx.mem[0x1000 + i * 32 + 16]);
+        try std.testing.expectEqual(@as(u8, @backingInt(Status.ok)), Ctx.mem[0x1000 + i * 32 + 16]);
     }
     try std.testing.expect(std.mem.allEqual(u8, Ctx.mem[0x4000..0x5000], 0x11));
     try std.testing.expect(std.mem.allEqual(u8, Ctx.mem[0x5000..0x6000], 0x22));
@@ -1885,7 +1885,7 @@ test "Block 131-descriptor read without SEG_MAX fills all sectors and writes rea
     }.write;
 
     // Header: read starting at sector 0.
-    const hdr = RequestHeader{ .type = @intFromEnum(RequestType.in), .sector = 0 };
+    const hdr = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 0 };
     @memcpy(mem[@intCast(hdr_addr)..][0..@sizeOf(RequestHeader)], std.mem.asBytes(&hdr));
     mem[@intCast(status_addr)] = 0xFF;
 
@@ -1911,7 +1911,7 @@ test "Block 131-descriptor read without SEG_MAX fills all sectors and writes rea
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, mem[@intCast(used_addr + 2)..][0..2], .little));
     const used_len = std.mem.readInt(u32, mem[@intCast(used_addr + 8)..][0..4], .little);
     try std.testing.expectEqual(@as(u32, num_sectors * Block.SECTOR_SIZE + 1), used_len);
-    try std.testing.expectEqual(@as(u8, @intFromEnum(Status.ok)), mem[@intCast(status_addr)]);
+    try std.testing.expectEqual(@as(u8, @backingInt(Status.ok)), mem[@intCast(status_addr)]);
     for (0..num_sectors) |s| {
         const expected: u8 = @truncate(0x20 + s);
         const buf = mem[@intCast(data_base + @as(u64, s) * Block.SECTOR_SIZE)..][0..Block.SECTOR_SIZE];

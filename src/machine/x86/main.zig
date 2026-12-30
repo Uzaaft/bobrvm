@@ -2337,7 +2337,7 @@ pub const Machine = struct {
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
             if (offset == pci.virtio_pci.BAR_COMMON_CFG_OFFSET +
-                @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
+                @backingInt(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
             {
                 block.reset();
                 irq_desired.* = false;
@@ -2374,7 +2374,7 @@ pub const Machine = struct {
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
             if (offset == pci.virtio_pci.BAR_COMMON_CFG_OFFSET +
-                @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
+                @backingInt(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
             {
                 net.reset();
             }
@@ -2405,12 +2405,12 @@ pub const Machine = struct {
             if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
                 offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
             {
-                gpu.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), result);
+                gpu.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), result);
             }
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
             if (offset == pci.virtio_pci.BAR_COMMON_CFG_OFFSET +
-                @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
+                @backingInt(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
             {
                 gpu.reset();
             }
@@ -2435,7 +2435,7 @@ pub const Machine = struct {
 
         if (access.direction == .read) {
             if (device_config) {
-                _ = input.read(@intFromEnum(virtio.mmio.Reg.config));
+                _ = input.read(@backingInt(virtio.mmio.Reg.config));
                 device.transport.setDeviceConfig(std.mem.asBytes(&input.config));
             }
             const result = device.readBar0(offset, @intCast(access.data.len));
@@ -2443,14 +2443,14 @@ pub const Machine = struct {
             if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
                 offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
             {
-                input.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), result);
+                input.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), result);
             }
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
             if (device_config) {
                 const config = device.transport.device_config;
-                input.write(@intFromEnum(virtio.mmio.Reg.config), config[0]);
-                input.write(@intFromEnum(virtio.mmio.Reg.config) + 1, config[1]);
+                input.write(@backingInt(virtio.mmio.Reg.config), config[0]);
+                input.write(@backingInt(virtio.mmio.Reg.config) + 1, config[1]);
             }
         }
         return true;
@@ -2476,7 +2476,7 @@ pub const Machine = struct {
             if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
                 offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
             {
-                share.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), result);
+                share.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), result);
             }
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
@@ -2503,7 +2503,7 @@ pub const Machine = struct {
             if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
                 offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
             {
-                rng.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), result);
+                rng.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), result);
             }
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
@@ -2533,14 +2533,14 @@ pub const Machine = struct {
                 offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
             {
                 console.transport.write(
-                    @intFromEnum(virtio.mmio.Reg.interrupt_ack),
+                    @backingInt(virtio.mmio.Reg.interrupt_ack),
                     result,
                 );
             }
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
             if (offset == pci.virtio_pci.BAR_COMMON_CFG_OFFSET +
-                @intFromEnum(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
+                @backingInt(pci.virtio_pci.CommonCfgReg.device_status) and value == 0)
             {
                 console.reset();
                 self.console_irq_desired = false;
@@ -2571,7 +2571,7 @@ pub const Machine = struct {
             if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
                 offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
             {
-                sound.transport.write(@intFromEnum(virtio.mmio.Reg.interrupt_ack), result);
+                sound.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), result);
             }
         } else {
             device.writeBar0(offset, @intCast(access.data.len), value);
@@ -2694,7 +2694,7 @@ pub const Machine = struct {
     }
 
     fn initCmosData() [128]u8 {
-        var data = [_]u8{0} ** 128;
+        var data = @as([128]u8, @splat(0));
         data[0x0a] = 0x26;
         data[0x0b] = 0x02;
         data[0x0d] = 0x80;
@@ -3002,7 +3002,7 @@ pub const Machine = struct {
         target.desc_addr = source.desc_addr;
         target.driver_addr = source.driver_addr;
         target.device_addr = source.device_addr;
-        share.write(@intFromEnum(virtio.mmio.Reg.queue_notify), 0);
+        share.write(@backingInt(virtio.mmio.Reg.queue_notify), 0);
     }
 
     fn shareIrq(level: bool, userdata: ?*anyopaque) void {
@@ -3036,7 +3036,7 @@ pub const Machine = struct {
         target.desc_addr = source.desc_addr;
         target.driver_addr = source.driver_addr;
         target.device_addr = source.device_addr;
-        rng.write(@intFromEnum(virtio.mmio.Reg.queue_notify), 0);
+        rng.write(@backingInt(virtio.mmio.Reg.queue_notify), 0);
     }
 
     fn rngIrq(level: bool, userdata: ?*anyopaque) void {
@@ -3064,7 +3064,7 @@ pub const Machine = struct {
         if (queue_index >= device.transport.queues.len or
             queue_index >= console.transport.queues.len) return;
         syncConsoleQueues(device, console);
-        console.write(@intFromEnum(virtio.mmio.Reg.queue_notify), queue_index);
+        console.write(@backingInt(virtio.mmio.Reg.queue_notify), queue_index);
     }
 
     fn processConsole(self: *Machine) void {
@@ -3122,7 +3122,7 @@ pub const Machine = struct {
         target.desc_addr = source.desc_addr;
         target.driver_addr = source.driver_addr;
         target.device_addr = source.device_addr;
-        sound.write(@intFromEnum(virtio.mmio.Reg.queue_notify), queue_index);
+        sound.write(@backingInt(virtio.mmio.Reg.queue_notify), queue_index);
     }
 
     fn soundIrq(level: bool, userdata: ?*anyopaque) void {
@@ -3714,7 +3714,7 @@ fn readSnapshotBytes(file: std.Io.File, destination: []u8, base: u64) !void {
 }
 
 test "x86 machine GDT contains flat code and data segments" {
-    var memory = [_]u8{0} ** 4096;
+    var memory = @as([4096]u8, @splat(0));
     Machine.writeGdt(&memory);
     try std.testing.expectEqual(
         @as(u64, 0x00cf_9b00_0000_ffff),

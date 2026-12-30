@@ -243,7 +243,7 @@ pub const Decoder = struct {
         var cmd = DrawCommand{
             .start = try self.readU32(),
             .count = try self.readU32(),
-            .mode = @enumFromInt(@as(u8, @truncate(try self.readU32()))),
+            .mode = @fromBackingInt(@intCast(@as(u8, @truncate(try self.readU32())))),
             .indexed = (try self.readU32()) != 0,
             .instance_count = try self.readU32(),
             .index_bias = try self.readI32(),
@@ -319,7 +319,7 @@ pub const Decoder = struct {
         var state = FramebufferState{
             .nr_cbufs = nr_cbufs,
             .zsurf_handle = zsurf_handle,
-            .surf_handles = .{0} ** 8,
+            .surf_handles = @splat(0),
         };
 
         const cbufs_to_read = @min(nr_cbufs, 8);

@@ -96,9 +96,9 @@ test "authentication capabilities retain the negotiated feature set" {
 
 test "authentication wire identifiers remain backward compatible" {
     const testing = std.testing;
-    try testing.expectEqual(@as(u16, 48), @intFromEnum(MessageKind.authentication_request));
-    try testing.expectEqual(@as(u16, 49), @intFromEnum(MessageKind.authentication_cancel));
-    try testing.expectEqual(@as(u16, 50), @intFromEnum(MessageKind.authentication_result));
+    try testing.expectEqual(@as(u16, 48), @backingInt(MessageKind.authentication_request));
+    try testing.expectEqual(@as(u16, 49), @backingInt(MessageKind.authentication_cancel));
+    try testing.expectEqual(@as(u16, 50), @backingInt(MessageKind.authentication_result));
     try testing.expectEqual(@as(u64, 1 << 2), Capability.host_authentication);
 }
 
@@ -199,7 +199,7 @@ pub fn encodeHeader(
     if (output.len < Header.bytes) return error.BufferTooSmall;
     std.mem.writeInt(u32, output[0..4], Header.magic, .little);
     std.mem.writeInt(u16, output[4..6], protocol_version, .little);
-    std.mem.writeInt(u16, output[6..8], @intFromEnum(frame.kind), .little);
+    std.mem.writeInt(u16, output[6..8], @backingInt(frame.kind), .little);
     std.mem.writeInt(u16, output[8..10], frame.flags, .little);
     std.mem.writeInt(u16, output[10..12], 0, .little);
     std.mem.writeInt(u64, output[12..20], frame.request_id, .little);
@@ -251,7 +251,7 @@ pub const Decoder = struct {
             self.input.items[Header.bytes..frame_len],
         );
         const frame = Frame{
-            .kind = @enumFromInt(std.mem.readInt(u16, header[6..8], .little)),
+            .kind = @fromBackingInt(@intCast(std.mem.readInt(u16, header[6..8], .little))),
             .flags = std.mem.readInt(u16, header[8..10], .little),
             .request_id = std.mem.readInt(u64, header[12..20], .little),
             .payload = self.decoded_payload.items,
