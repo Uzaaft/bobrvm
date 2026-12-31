@@ -158,6 +158,11 @@ static void test_disk_operations(void) {
 
 static void test_null_handles(void) {
     bobrvm_guest_tools_status_s status = bobrvm_vm_guest_tools_status(NULL);
+    bobrvm_gpu_capabilities_s gpu_caps = bobrvm_gpu_capabilities();
+
+    assert((gpu_caps.capabilities & BOBRVM_GPU_CAP_2D) != 0);
+    assert((gpu_caps.capabilities & BOBRVM_GPU_CAP_VIRGL) != 0);
+    assert(bobrvm_vm_state(NULL) == BOBRVM_VM_STATE_STOPPED);
 
     assert(bobrvm_app_new(NULL) == NULL);
     bobrvm_app_destroy(NULL);

@@ -25,6 +25,7 @@ public enum BobrvmError: Error, LocalizedError {
     case alreadyExists
     case cannotShrink
     case unsupportedFormat
+    case hypervisorBusy
     case unknown(Int32)
 
     init(code: Int32) {
@@ -43,6 +44,7 @@ public enum BobrvmError: Error, LocalizedError {
         case 11: self = .cannotShrink
         case 12: self = .unsupportedFormat
         case 13: self = .invalidState
+        case 14: self = .hypervisorBusy
         default: self = .unknown(code)
         }
     }
@@ -62,8 +64,76 @@ public enum BobrvmError: Error, LocalizedError {
         case .alreadyExists: return "The file already exists"
         case .cannotShrink: return "Virtual disks cannot be safely shrunk"
         case .unsupportedFormat: return "The disk format is unsupported"
+        case .hypervisorBusy:
+            return
+                "Only one Bobrvm Hypervisor virtual machine can run at a time on macOS. Stop the other running virtual machine first, or use Apple Virtualization to run multiple VMs simultaneously."
         case .unknown(let code): return "Unknown error (\(code))"
         }
+    }
+}
+
+// MARK: - GPU Capabilities
+
+public struct GPUCapabilities: Equatable, Sendable {
+    public let supports2D: Bool
+    public let supportsVirgl: Bool
+    public let supportsVenus: Bool
+    public let venusAvailable: Bool
+
+    public init(
+        supports2D: Bool,
+        supportsVirgl: Bool,
+        supportsVenus: Bool,
+        venusAvailable: Bool
+    ) {
+        self.supports2D = supports2D
+        self.supportsVirgl = supportsVirgl
+        self.supportsVenus = supportsVenus
+        self.venusAvailable = venusAvailable
+    }
+
+    public static var current: GPUCapabilities {
+        let raw = bobrvm_gpu_capabilities()
+        return GPUCapabilities(
+            supports2D: (raw.capabilities & BOBRVM_GPU_CAP_2D.rawValue) != 0,
+            supportsVirgl: (raw.capabilities & BOBRVM_GPU_CAP_VIRGL.rawValue) != 0,
+            supportsVenus: (raw.capabilities & BOBRVM_GPU_CAP_VENUS.rawValue) != 0,
+            venusAvailable: raw.venus_available
+        )
+    }
+
+    public func displayLabel(gpu3DEnabled: Bool) -> String {
+        guard gpu3DEnabled else {
+            return "Metal · 2D"
+        }
+        if venusAvailable {
+            return "Metal · Venus (OpenGL 4.3 / Vulkan)"
+        }
+        if supportsVirgl {
+            return "Metal · virgl 3D"
+        }
+        return "Metal · 2D"
+    }
+
+    public var toggleTitle: String {
+        if venusAvailable {
+            return "3D acceleration (Venus · OpenGL 4.3 / Vulkan)"
+        }
+        if supportsVirgl {
+            return "3D acceleration (virgl · Metal)"
+        }
+        return "3D acceleration"
+    }
+
+    public var toggleDetail: String {
+        if venusAvailable {
+            return "Enables hardware-accelerated OpenGL 4.3 and Vulkan via Venus on Metal."
+        }
+        if supportsVirgl {
+            return
+                "Enables virgl 3D translation on Metal. Venus (OpenGL 4.3 / Vulkan) is not enabled in this build."
+        }
+        return "Uses 2D Metal scanout presentation."
     }
 }
 
@@ -503,6 +573,17 @@ public final class App {
                 app.delegate?.app(app, vm: vm, didCancelTouchIDRequest: requestID)
             }
         }
+        runtimeConfig.vm_state_changed = { userdata, vmHandle, stateValue, errorMessagePtr in
+            guard let userdata, let vmHandle else { return }
+            let app = Unmanaged<App>.fromOpaque(userdata).takeUnretainedValue()
+            let errorMessage = errorMessagePtr.map { String(cString: $0) }
+            let sendableHandle = SendableVMHandle(value: vmHandle)
+            let rawState = stateValue.rawValue
+            DispatchQueue.main.async {
+                guard let vm = app.vmsByHandle[sendableHandle.value] else { return }
+                vm.handleRuntimeStateChange(rawState: rawState, errorMessage: errorMessage)
+            }
+        }
 
         guard let h = withUnsafePointer(to: &runtimeConfig, { bobrvm_app_new($0) }) else {
             throw BobrvmError.outOfMemory
@@ -585,6 +666,10 @@ public final class App {
             vm.hostClipboardChanged()
         }
     }
+
+    func hasActiveVM(excluding target: VM) -> Bool {
+        vms.contains { $0 !== target && ($0.state != .stopped || $0.isStopping) }
+    }
 }
 
 // MARK: - App Delegate Protocol
@@ -605,6 +690,7 @@ public protocol BobrvmAppDelegate: AnyObject {
     )
     func app(_ app: App, vm: VM, didCancelTouchIDRequest requestID: UInt64)
     func app(_ app: App, didInvalidateTouchIDRequestsFor vm: VM)
+    func app(_ app: App, vm: VM, didFailWithError message: String)
 }
 
 extension BobrvmAppDelegate {
@@ -624,6 +710,7 @@ extension BobrvmAppDelegate {
     }
     public func app(_ app: App, vm: VM, didCancelTouchIDRequest requestID: UInt64) {}
     public func app(_ app: App, didInvalidateTouchIDRequestsFor vm: VM) {}
+    public func app(_ app: App, vm: VM, didFailWithError message: String) {}
 }
 
 // MARK: - VM
@@ -632,6 +719,7 @@ extension BobrvmAppDelegate {
 public final class VM: ObservableObject {
     @Published public private(set) var state: VMState = .stopped
     @Published public private(set) var isStopping = false
+    @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var guestToolsStatus = GuestToolsStatus.disconnected
     @Published public private(set) var guestIPv4: String?
     @Published public private(set) var forwardedPorts: [UInt16]
@@ -708,13 +796,43 @@ public final class VM: ObservableObject {
         }
     }
 
+    public func clearLastError() {
+        lastErrorMessage = nil
+    }
+
+    func handleRuntimeStateChange(rawState: UInt32, errorMessage: String?) {
+        switch rawState {
+        case BOBRVM_VM_STATE_FAILED.rawValue:
+            let resolved =
+                (errorMessage?.isEmpty == false ? errorMessage : nil)
+                ?? "The virtual machine stopped unexpectedly."
+            lastErrorMessage = resolved
+            if let app {
+                app.delegate?.app(app, vm: self, didFailWithError: resolved)
+            }
+            if state != .stopped {
+                stop()
+            }
+        case BOBRVM_VM_STATE_STOPPED.rawValue:
+            if state != .stopped {
+                stop()
+            }
+        default:
+            break
+        }
+    }
+
     public func start() throws {
         guard !isStopping, state == .stopped || state == .paused else {
             return
         }
+        if let app, app.hasActiveVM(excluding: self) {
+            throw BobrvmError.hypervisorBusy
+        }
         guard let h = handle else {
             throw BobrvmError.invalidArgument
         }
+        lastErrorMessage = nil
         let result = bobrvm_vm_start(h)
         if result.rawValue != 0 {
             throw BobrvmError(code: Int32(result.rawValue))
@@ -726,6 +844,10 @@ public final class VM: ObservableObject {
         guard !isStopping, state == .stopped, let handle else {
             throw BobrvmError.invalidState
         }
+        if let app, app.hasActiveVM(excluding: self) {
+            throw BobrvmError.hypervisorBusy
+        }
+        lastErrorMessage = nil
         let code = directory.path.withCString { path in
             bobrvm_vm_restore_snapshot(handle, path)
         }

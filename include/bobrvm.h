@@ -54,7 +54,24 @@ typedef enum {
     BOBRVM_ERROR_CANNOT_SHRINK = 11,
     BOBRVM_ERROR_UNSUPPORTED_FORMAT = 12,
     BOBRVM_ERROR_INVALID_STATE = 13,
+    BOBRVM_ERROR_HYPERVISOR_BUSY = 14,
 } bobrvm_error_e;
+
+typedef enum {
+    BOBRVM_GPU_CAP_2D = 1U << 0,
+    BOBRVM_GPU_CAP_VIRGL = 1U << 1,
+    BOBRVM_GPU_CAP_VENUS = 1U << 2,
+} bobrvm_gpu_capability_e;
+
+typedef struct {
+    /** Bitmask of bobrvm_gpu_capability_e compiled into this library. */
+    uint32_t capabilities;
+    /** True when Venus/Vulkan host acceleration is compiled and available. */
+    bool venus_available;
+} bobrvm_gpu_capabilities_s;
+
+/** Query compiled and host-available GPU acceleration capabilities. */
+bobrvm_gpu_capabilities_s bobrvm_gpu_capabilities(void);
 
 typedef struct {
     const char* id;
@@ -324,6 +341,18 @@ typedef struct {
 
     /** Cancel a native authentication request that is no longer needed by the guest. */
     void (*cancel_authentication)(void* userdata, bobrvm_vm_t vm, uint64_t request_id);
+
+    /**
+     * Called when a VM changes state asynchronously (guest poweroff or startup/
+     * runtime failure on the vCPU thread). `error_message` is NULL for normal
+     * transitions and a borrowed UTF-8 string on failure; copy before returning.
+     */
+    void (*vm_state_changed)(
+        void* userdata,
+        bobrvm_vm_t vm,
+        bobrvm_vm_state_e state,
+        const char* error_message
+    );
 } bobrvm_runtime_config_s;
 
 /* Library lifecycle. */
@@ -363,6 +392,8 @@ void bobrvm_vm_finish_stop(bobrvm_vm_t vm);
 void bobrvm_vm_pause(bobrvm_vm_t vm);
 
 void bobrvm_vm_resume(bobrvm_vm_t vm);
+
+bobrvm_vm_state_e bobrvm_vm_state(bobrvm_vm_t vm);
 
 /** Send raw terminal bytes to the guest console. */
 bobrvm_error_e bobrvm_vm_console_write(

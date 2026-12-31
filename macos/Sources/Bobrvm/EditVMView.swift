@@ -463,9 +463,13 @@ struct EditVMView: View {
 
             Section {
                 if backend == .hypervisor {
-                    Toggle("3D acceleration (OpenGL 4.3 / Vulkan)", isOn: $gpu3DEnabled)
+                    let gpuCaps = GPUCapabilities.current
+                    Toggle(gpuCaps.toggleTitle, isOn: $gpu3DEnabled)
                         .disabled(isRunning)
                         .onChange(of: gpu3DEnabled) { hasChanges = true }
+                    Text(gpuCaps.toggleDetail)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 graphicsMemoryRow
             } header: {

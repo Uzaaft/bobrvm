@@ -668,11 +668,15 @@ struct VMDetailView: View {
                     GuestSystemIcon(system: vmInstance.guestSystem, size: 52)
                 }
             } description: {
-                Text(
-                    vmInstance.isDiskMissing
-                        ? "The configured disk image could not be found."
-                        : "Start this virtual machine to open its display."
-                )
+                if let failureMessage = vmInstance.runtimeVM?.lastErrorMessage, !failureMessage.isEmpty {
+                    Text(failureMessage)
+                } else {
+                    Text(
+                        vmInstance.isDiskMissing
+                            ? "The configured disk image could not be found."
+                            : "Start this virtual machine to open its display."
+                    )
+                }
             } actions: {
                 Button(action: start) {
                     Label("Start", systemImage: "play.fill")
@@ -736,7 +740,9 @@ struct VMDetailView: View {
                         .foregroundStyle(vmInstance.backend == .hypervisor ? .green : .secondary)
                         Text(
                             vmInstance.backend == .hypervisor
-                                ? "Metal · OpenGL 4.3 / Vulkan"
+                                ? GPUCapabilities.current.displayLabel(
+                                    gpu3DEnabled: vmInstance.config.gpu3DEnabled
+                                )
                                 : "Apple Virtualization"
                         )
                         .font(.caption)

@@ -20,6 +20,9 @@ pub const KeyEvent = embedded.KeyEvent;
 pub const MouseButton = embedded.MouseButton;
 pub const ContentScale = embedded.ContentScale;
 pub const contentScaleValid = embedded.contentScaleValid;
+pub const GpuCapability = embedded.GpuCapability;
+pub const GpuCapabilities = embedded.GpuCapabilities;
+pub const VMStateCode = embedded.VMStateCode;
 
 test {
     _ = embedded;

@@ -128,6 +128,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, BobrvmAppDelegate {
         }
     }
 
+    func app(_: App, vm: VM, didFailWithError message: String) {
+        let vmName =
+            vmManager.vms.first(where: { $0.runtimeVM === vm })?.name
+            ?? "Virtual Machine"
+        let runtimeError = NSError(
+            domain: Bundle.main.bundleIdentifier ?? "com.bobrvm.app",
+            code: Int(BOBRVM_ERROR_HYPERVISOR.rawValue),
+            userInfo: [NSLocalizedDescriptionKey: message]
+        )
+        presentNativeError(runtimeError, title: "\(vmName) Stopped Unexpectedly")
+    }
+
     private static func touchIDResult(for error: Error?) -> TouchIDResult {
         guard let error else { return .failed }
         let value = error as NSError

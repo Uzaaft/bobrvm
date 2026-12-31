@@ -33,6 +33,10 @@ pub export fn bobrvm_network_helper_status() c_int {
     return @backingInt(@import("net/shared.zig").helperStatus());
 }
 
+pub export fn bobrvm_gpu_capabilities() apprt.GpuCapabilities {
+    return apprt.GpuCapabilities.query();
+}
+
 pub export fn bobrvm_version() [*:0]const u8 {
     return lib.version;
 }
@@ -189,8 +193,17 @@ pub export fn bobrvm_vm_destroy(vm: ?*apprt.VM) void {
 
 pub export fn bobrvm_vm_start(vm: ?*apprt.VM) c_int {
     const v = vm orelse return 1;
-    v.start() catch return 3;
+    v.start() catch |err| return switch (err) {
+        error.InvalidState => 13,
+        error.HypervisorBusy => 14,
+        else => 3,
+    };
     return 0;
+}
+
+pub export fn bobrvm_vm_state(vm: ?*apprt.VM) VMState {
+    const v = vm orelse return .stopped;
+    return @fromBackingInt(@intCast(@backingInt(v.stateCode())));
 }
 
 pub export fn bobrvm_vm_stop(vm: ?*apprt.VM) void {

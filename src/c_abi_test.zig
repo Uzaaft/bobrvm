@@ -26,6 +26,7 @@ test "C ABI shared struct layouts match Zig" {
     try expectStructLayout(apprt.VMConfig, c.bobrvm_vm_config_s);
     try expectStructLayout(apprt.KeyEvent, c.bobrvm_key_event_s);
     try expectStructLayout(apprt.ContentScale, c.bobrvm_point_s);
+    try expectStructLayout(apprt.GpuCapabilities, c.bobrvm_gpu_capabilities_s);
     try expectStructLayout(macos_runtime.MacOSConfig, c.bobrvm_macos_vm_config_s);
 }
 
@@ -46,6 +47,10 @@ test "C ABI enum values match Zig" {
     try std.testing.expectEqual(@as(c_int, 3), c.BOBRVM_BUILD_MODE_RELEASE_SMALL);
     try std.testing.expectEqual(@as(c_int, 0), c.BOBRVM_OK);
     try std.testing.expectEqual(@as(c_int, 13), c.BOBRVM_ERROR_INVALID_STATE);
+    try std.testing.expectEqual(@as(c_int, 14), c.BOBRVM_ERROR_HYPERVISOR_BUSY);
+    try std.testing.expectEqual(@as(c_uint, apprt.GpuCapability.two_d), c.BOBRVM_GPU_CAP_2D);
+    try std.testing.expectEqual(@as(c_uint, apprt.GpuCapability.virgl), c.BOBRVM_GPU_CAP_VIRGL);
+    try std.testing.expectEqual(@as(c_uint, apprt.GpuCapability.venus), c.BOBRVM_GPU_CAP_VENUS);
     try std.testing.expectEqual(@as(c_int, 0), c.BOBRVM_VM_STATE_STOPPED);
     try std.testing.expectEqual(@as(c_int, 6), c.BOBRVM_VM_STATE_FAILED);
     try std.testing.expectEqual(

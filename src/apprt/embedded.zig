@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
 const callback_binding = @import("../callback.zig");
@@ -80,6 +81,65 @@ pub const RuntimeConfig = extern struct {
 
     /// Cancel a pending native authentication request.
     cancel_authentication: ?*const fn (?*anyopaque, *anyopaque, u64) callconv(.c) void = null,
+
+    /// Asynchronous VM state transition or runtime failure notification.
+    /// `error_message` is borrowed for the duration of the callback.
+    vm_state_changed: ?*const fn (
+        ?*anyopaque,
+        *anyopaque,
+        c_int,
+        ?[*:0]const u8,
+    ) callconv(.c) void = null,
+};
+
+/// C ABI VM state codes matching `bobrvm_vm_state_e`.
+pub const VMStateCode = enum(c_int) {
+    stopped = 0,
+    starting = 1,
+    running = 2,
+    pausing = 3,
+    paused = 4,
+    stopping = 5,
+    failed = 6,
+};
+
+/// GPU capability bit flags matching `bobrvm_gpu_capability_e`.
+pub const GpuCapability = struct {
+    pub const two_d: u32 = 1 << 0;
+    pub const virgl: u32 = 1 << 1;
+    pub const venus: u32 = 1 << 2;
+};
+
+/// GPU capabilities struct matching `bobrvm_gpu_capabilities_s`.
+pub const GpuCapabilities = extern struct {
+    capabilities: u32,
+    venus_available: bool,
+
+    pub fn query() GpuCapabilities {
+        var caps: u32 = GpuCapability.two_d | GpuCapability.virgl;
+        if (comptime build_options.gpu_venus) {
+            caps |= GpuCapability.venus;
+        }
+        return .{
+            .capabilities = caps,
+            .venus_available = venusHostAvailable(),
+        };
+    }
+
+    fn venusHostAvailable() bool {
+        if (comptime !build_options.gpu_venus) return false;
+        if (std.c.getenv("RENDER_SERVER_EXEC_PATH")) |env_path| {
+            return std.c.access(env_path, 1) == 0;
+        }
+        var buf: [512]u8 = undefined;
+        const path = std.mem.printSentinel(
+            &buf,
+            "{s}/libexec/virgl_render_server",
+            .{build_options.virgl_prefix},
+            0,
+        ) catch return false;
+        return std.c.access(path.ptr, 1) == 0;
+    }
 };
 
 /// VM configuration (C API struct - pointers are temporary).
@@ -498,6 +558,30 @@ pub const App = struct {
             cb(self.runtime.userdata, vm, data.ptr, data.len);
         }
     }
+
+    /// Notify Swift when a VM changes state or fails asynchronously.
+    pub fn notifyVMStateChanged(
+        self: *App,
+        vm: *VM,
+        state: VMStateCode,
+        error_message: ?[*:0]const u8,
+    ) void {
+        if (self.runtime.vm_state_changed) |cb| {
+            cb(self.runtime.userdata, vm, @backingInt(state), error_message);
+        }
+    }
+
+    /// Return true when another Hypervisor VM in this process is already active.
+    pub fn hasActiveHypervisorVM(self: *const App, excluding: ?*const VM) bool {
+        var current = self.vms_head;
+        while (current) |vm| {
+            if (vm != excluding and vm.state != .stopped) {
+                return true;
+            }
+            current = vm.app_next;
+        }
+        return false;
+    }
 };
 
 /// Bounded ring buffer coalescing guest console output bytes (e.g. 1-byte
@@ -621,6 +705,7 @@ pub const VM = struct {
     /// Stop spans the UI thread (request) and a worker thread (join/deinit).
     stopping: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     stop_mutex: std.Io.Mutex = .init,
+    last_error_buf: [256]u8 = @splat(0),
 
     pub const State = enum {
         stopped,
@@ -628,6 +713,15 @@ pub const VM = struct {
         paused,
         stopping,
     };
+
+    pub fn stateCode(self: *const VM) VMStateCode {
+        return switch (self.state) {
+            .stopped => .stopped,
+            .running => .running,
+            .paused => .paused,
+            .stopping => .stopping,
+        };
+    }
 
     pub const CreateError = Allocator.Error;
 
@@ -763,6 +857,12 @@ pub const VM = struct {
         if (self.state != .stopped and self.state != .paused) {
             return error.InvalidState;
         }
+        // macOS Hypervisor.framework permits only one active VM per process.
+        if (comptime builtin.os.tag == .macos) {
+            if (self.app.hasActiveHypervisorVM(self)) {
+                return error.HypervisorBusy;
+            }
+        }
 
         // Create and start the machine
         if (self.hw_machine == null) {
@@ -861,7 +961,7 @@ pub const VM = struct {
 
         // Run the same vCPU loop as the CLI on a dedicated thread.
         self.hw_machine.?.prepareStart();
-        self.vcpu_thread = std.Thread.spawn(.{}, vcpuThreadMain, .{self.hw_machine.?}) catch |err| {
+        self.vcpu_thread = std.Thread.spawn(.{}, vcpuThreadMain, .{self}) catch |err| {
             log.warn("failed to spawn vCPU thread: {}", .{err});
             self.console_session.detach();
             self.hw_machine.?.deinit();
@@ -882,16 +982,25 @@ pub const VM = struct {
         log.info("VM started", .{});
     }
 
-    fn vcpuThreadMain(hw: *machine.Machine) void {
+    fn vcpuThreadMain(self: *VM) void {
+        const hw = self.hw_machine orelse return;
         assert(hw.config.vcpu_count > 0);
         assert(hw.cpu_states.len == hw.config.vcpu_count);
-        hw.startSyncPrepared() catch |err| {
-            if (err == error.StartCancelled) {
+        if (hw.startSyncPrepared()) |_| {
+            if (!self.stopping.load(.acquire)) {
+                self.flushConsoleOutput();
+                self.app.notifyVMStateChanged(self, .stopped, null);
+            }
+        } else |err| {
+            if (err == error.StartCancelled or self.stopping.load(.acquire)) {
                 log.debug("VM startup cancelled", .{});
                 return;
             }
             log.warn("vCPU loop failed: {}", .{err});
-        };
+            self.flushConsoleOutput();
+            const message = formatMachineError(err, &self.last_error_buf);
+            self.app.notifyVMStateChanged(self, .failed, message.ptr);
+        }
     }
 
     pub fn stop(self: *VM) void {
@@ -1563,6 +1672,31 @@ fn scrollDelta(value: f64) ?i32 {
     const min: f64 = @floatFromInt(std.math.minInt(i32));
     const max: f64 = @floatFromInt(std.math.maxInt(i32));
     return @intFromFloat(std.math.clamp(value, min, max));
+}
+
+/// Format a machine startup or runtime error into an actionable null-terminated
+/// message without heap allocation.
+pub fn formatMachineError(err: anyerror, buffer: *[256]u8) [:0]const u8 {
+    const text: []const u8 = switch (err) {
+        error.Busy => "Only one Bobrvm Hypervisor virtual machine can run at a time on macOS. " ++
+            "Stop the other running virtual machine first.",
+        error.HelperUnavailable => "Shared networking requires the Bobrvm network helper, " ++
+            "which is not installed or running. Install it in Settings or switch to User NAT.",
+        error.FileNotFound => "A required virtual disk, ISO, firmware, or kernel file could not be found.",
+        error.AccessDenied => "Permission denied while opening a VM disk, firmware, or network resource.",
+        error.NoEntitled, error.Denied => "macOS Hypervisor.framework entitlement is missing or denied.",
+        error.OutOfMemory, error.NoMemory => "Not enough host memory to start the virtual machine.",
+        error.RestoreFailed => "Failed to restore the virtual machine snapshot.",
+        error.Unsupported => "The requested virtual machine configuration is not supported on this Mac.",
+        else => return std.mem.printSentinel(
+            buffer,
+            "Virtual machine stopped with error: {s}.",
+            .{@errorName(err)},
+            0,
+        ) catch "Virtual machine stopped unexpectedly.",
+    };
+    return std.mem.printSentinel(buffer, "{s}", .{text}, 0) catch
+        "Virtual machine stopped unexpectedly.";
 }
 
 // =============================================================================
@@ -2346,4 +2480,87 @@ test "copyScanoutRgba prefers direct IOSurface over stale scanout3d_data" {
     };
     try std.testing.expect(Surface.copyScanoutViewRgba(fallback_view, &dst, dst.len, &out_w, &out_h));
     try std.testing.expectEqualSlices(u8, &.{ 0xEE, 0xEE, 0xEE, 0xFF }, dst[0..4]);
+}
+
+test "VM state callback and HV_BUSY single-VM guard" {
+    const CallbackState = struct {
+        calls: usize = 0,
+        last_vm: ?*anyopaque = null,
+        last_state: c_int = -1,
+        last_msg_len: usize = 0,
+        last_msg_buf: [256]u8 = @splat(0),
+
+        fn onStateChanged(
+            userdata: ?*anyopaque,
+            vm_ptr: *anyopaque,
+            state: c_int,
+            err_msg: ?[*:0]const u8,
+        ) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata orelse return));
+            self.calls += 1;
+            self.last_vm = vm_ptr;
+            self.last_state = state;
+            if (err_msg) |ptr| {
+                const slice = std.mem.span(ptr);
+                const len = @min(slice.len, self.last_msg_buf.len);
+                @memcpy(self.last_msg_buf[0..len], slice[0..len]);
+                self.last_msg_len = len;
+            } else {
+                self.last_msg_len = 0;
+            }
+        }
+    };
+
+    var cb_state = CallbackState{};
+    var runtime = RuntimeConfig{
+        .userdata = &cb_state,
+        .vm_state_changed = CallbackState.onStateChanged,
+    };
+    const app = try App.create(&runtime);
+    defer app.destroy();
+
+    const cfg = VMConfig{ .memory_bytes = 1024, .vcpu_count = 1 };
+    const vm1 = try app.createVM(&cfg);
+    const vm2 = try app.createVM(&cfg);
+
+    // Simulate vm1 running; vm2 must be rejected with HypervisorBusy on macOS.
+    vm1.state = .running;
+    try std.testing.expect(app.hasActiveHypervisorVM(vm2));
+    try std.testing.expect(!app.hasActiveHypervisorVM(vm1));
+    if (comptime builtin.os.tag == .macos) {
+        try std.testing.expectError(error.HypervisorBusy, vm2.start());
+    }
+    vm1.state = .stopped;
+
+    // Clean stop notification passes null error message.
+    app.notifyVMStateChanged(vm1, .stopped, null);
+    try std.testing.expectEqual(@as(usize, 1), cb_state.calls);
+    try std.testing.expectEqual(@as(?*anyopaque, vm1), cb_state.last_vm);
+    try std.testing.expectEqual(@as(c_int, @backingInt(VMStateCode.stopped)), cb_state.last_state);
+    try std.testing.expectEqual(@as(usize, 0), cb_state.last_msg_len);
+
+    // Failure notification delivers actionable message.
+    var err_buf: [256]u8 = @splat(0);
+    const msg = formatMachineError(error.Busy, &err_buf);
+    app.notifyVMStateChanged(vm2, .failed, msg.ptr);
+    try std.testing.expectEqual(@as(usize, 2), cb_state.calls);
+    try std.testing.expectEqual(@as(c_int, @backingInt(VMStateCode.failed)), cb_state.last_state);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        cb_state.last_msg_buf[0..cb_state.last_msg_len],
+        "Hypervisor",
+    ) != null);
+
+    // Helper unavailable message points users to Settings or User NAT.
+    const helper_msg = formatMachineError(error.HelperUnavailable, &err_buf);
+    try std.testing.expect(std.mem.indexOf(u8, helper_msg, "network helper") != null);
+
+    // GPU capabilities always include 2D and virgl.
+    const caps = GpuCapabilities.query();
+    try std.testing.expect((caps.capabilities & GpuCapability.two_d) != 0);
+    try std.testing.expect((caps.capabilities & GpuCapability.virgl) != 0);
+    try std.testing.expectEqual(
+        build_options.gpu_venus,
+        (caps.capabilities & GpuCapability.venus) != 0,
+    );
 }
