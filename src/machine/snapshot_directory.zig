@@ -94,6 +94,21 @@ fn readExact(file: std.Io.File, bytes: []u8, offset: u64) !void {
     }
 }
 
+pub const SUSPEND_RAM_ALIGN: u64 = 16 * 1024;
+
+pub fn suspendRamOffset(version: u32, state_bytes: u64) error{ BadVersion, BadImage }!u64 {
+    const state_end = std.math.add(u64, 28, state_bytes) catch return error.BadImage;
+    return switch (version) {
+        1 => state_end,
+        2 => blk: {
+            const padded = std.math.add(u64, state_end, SUSPEND_RAM_ALIGN - 1) catch
+                return error.BadImage;
+            break :blk padded & ~(SUSPEND_RAM_ALIGN - 1);
+        },
+        else => error.BadVersion,
+    };
+}
+
 fn validateState(path: []const u8, config: Config) !void {
     const io = global.io();
     const file = try std.Io.Dir.cwd().openFile(io, path, .{});
@@ -101,12 +116,13 @@ fn validateState(path: []const u8, config: Config) !void {
     var header: [28]u8 = undefined;
     try readExact(file, &header, 0);
     if (!std.mem.eql(u8, header[0..8], "BBRVSUSP")) return error.BadImage;
-    if (std.mem.readInt(u32, header[8..12], .little) != 1) return error.BadVersion;
+    const version = std.mem.readInt(u32, header[8..12], .little);
     const state_bytes = std.mem.readInt(u64, header[12..20], .little);
     const ram_bytes = std.mem.readInt(u64, header[20..28], .little);
-    if (ram_bytes != config.ram_bytes) return error.RamSizeMismatch;
     const state_end = std.math.add(u64, 28, state_bytes) catch return error.BadImage;
-    const end = std.math.add(u64, state_end, ram_bytes) catch return error.BadImage;
+    const ram_base = try suspendRamOffset(version, state_bytes);
+    if (ram_bytes != config.ram_bytes) return error.RamSizeMismatch;
+    const end = std.math.add(u64, ram_base, ram_bytes) catch return error.BadImage;
     if ((try file.stat(io)).size != end or state_bytes < 12) return error.BadImage;
     var container: [12]u8 = undefined;
     try readExact(file, &container, 28);
@@ -160,7 +176,7 @@ fn validateSections(file: std.Io.File, end: u64, config: Config) !void {
     if (!std.mem.eql(bool, &devices, &expected)) return error.DeviceMismatch;
 }
 
-fn writeFixture(directory: std.Io.Dir, config: Config) !void {
+fn writeFixtureVersion(directory: std.Io.Dir, config: Config, version: u32) !void {
     const alloc = std.testing.allocator;
     var builder = try snapshot.Builder.init(alloc);
     defer builder.deinit();
@@ -177,14 +193,19 @@ fn writeFixture(directory: std.Io.Dir, config: Config) !void {
     defer file.close(io);
     var header: [28]u8 = undefined;
     @memcpy(header[0..8], "BBRVSUSP");
-    std.mem.writeInt(u32, header[8..12], 1, .little);
+    std.mem.writeInt(u32, header[8..12], version, .little);
     std.mem.writeInt(u64, header[12..20], state.len, .little);
     std.mem.writeInt(u64, header[20..28], config.ram_bytes, .little);
     try file.writePositionalAll(io, &header, 0);
     try file.writePositionalAll(io, state, 28);
-    if (std.c.ftruncate(file.handle, @intCast(28 + state.len + config.ram_bytes)) != 0) {
+    const ram_base = try suspendRamOffset(version, state.len);
+    if (std.c.ftruncate(file.handle, @intCast(ram_base + config.ram_bytes)) != 0) {
         return error.Truncate;
     }
+}
+
+fn writeFixture(directory: std.Io.Dir, config: Config) !void {
+    try writeFixtureVersion(directory, config, 1);
 }
 
 fn writeTestFile(directory: std.Io.Dir, path: []const u8, bytes: []const u8) !void {
@@ -278,4 +299,34 @@ test "snapshot directory rejects manifest destinations and stages all clones" {
     try std.testing.expectError(error.CloneFailed, restore(alloc, root, config));
     try expectTestFile(tmp.dir, "first.raw", "first original");
     try expectTestFile(tmp.dir, "second.raw", "second original");
+}
+
+test "snapshot directory accepts v2 16 KiB-aligned state images" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(global.io(), &buffer)];
+    const disk = try std.fs.path.join(alloc, &.{ root, "original.raw" });
+    defer alloc.free(disk);
+    const config = Config{
+        .disks = .{ disk, null },
+        .ram_bytes = 16 * 1024,
+        .vcpu_count = 1,
+        .block_present = .{ true, false },
+    };
+    try writeFixtureVersion(tmp.dir, config, 2);
+    try writeTestFile(tmp.dir, "original.raw", "original");
+    try writeTestFile(tmp.dir, "disk0.raw", "snapshot-v2");
+    const metadata = try std.fmt.allocPrint(
+        alloc,
+        "{{\"disks\":[{{\"orig\":\"{s}\",\"copy\":\"disk0.raw\"}}]}}",
+        .{disk},
+    );
+    defer alloc.free(metadata);
+    try writeTestFile(tmp.dir, "meta.json", metadata);
+
+    const path = try restore(alloc, root, config);
+    defer alloc.free(path);
+    try expectTestFile(tmp.dir, "original.raw", "snapshot-v2");
 }

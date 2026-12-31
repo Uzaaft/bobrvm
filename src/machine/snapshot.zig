@@ -28,6 +28,7 @@ const gic_mod = @import("../gic/main.zig");
 const icc_mod = @import("../gic/icc.zig");
 const mmio = @import("../virtio/mmio.zig");
 const pci = @import("../pci/main.zig");
+const global = @import("../global.zig");
 const snapshot_container = @import("snapshot_container.zig");
 
 const log = std.log.scoped(.snapshot);
@@ -832,7 +833,7 @@ pub fn deserializeIcc(_: Allocator, handler: *icc_mod.IccHandler, data: []const 
 fn pciTransportSerializedBytes(device: *const pci.VirtioPciDevice) usize {
     const transport = device.transport;
     const queue_bytes = 2 * @sizeOf(u16) + @sizeOf(u8) + 3 * @sizeOf(u64);
-    return device.config.len + 5 * @sizeOf(u32) + 2 * @sizeOf(u64) +
+    return device.config.len + 5 * @sizeOf(u32) + 3 * @sizeOf(u64) +
         2 * @sizeOf(u16) + 3 * @sizeOf(u8) +
         transport.queues.len * queue_bytes + transport.device_config.len;
 }
@@ -868,6 +869,7 @@ pub fn serializePciDevice(alloc: Allocator, device: *const pci.VirtioPciDevice) 
     }
     try out.int(u32, @intCast(transport.device_config.len));
     try out.bytes(transport.device_config);
+    try out.int(u64, device.bar4_addr);
     assert(out.buf.items.len == serialized_bytes);
     const result = out.buf.items;
     out.buf = .empty;
@@ -922,7 +924,234 @@ pub fn deserializePciDevice(
     const config_len = try cur.int(u32);
     if (config_len != transport.device_config.len) return error.Mismatch;
     @memcpy(transport.device_config, try cur.bytes(config_len));
+    if (cur.off < cur.buf.len) {
+        const bar4_addr = try cur.int(u64);
+        if (device.bar4_size == 0) {
+            if (bar4_addr != 0) return error.Mismatch;
+        } else {
+            device.bar4_addr = bar4_addr;
+            if (bar4_addr != 0) {
+                if (device.bar4_callback) |cb| cb(bar4_addr, device.bar4_userdata);
+            }
+        }
+    }
     if (cur.off != cur.buf.len) return error.Mismatch;
+}
+
+pub fn serializeEcamHost(alloc: Allocator, ecam: *const pci.EcamHost) ![]u8 {
+    var count: u16 = 0;
+    for (ecam.slots) |slot| {
+        if (slot != null) count += 1;
+    }
+    const entry_bytes = 2 * @sizeOf(u8) + pci.ecam.CONFIG_SPACE_SIZE;
+    const serialized_bytes = @sizeOf(u16) + @as(usize, count) * entry_bytes;
+    var out = Out{ .alloc = alloc };
+    errdefer out.buf.deinit(alloc);
+    try out.buf.ensureTotalCapacityPrecise(alloc, serialized_bytes);
+    try out.int(u16, count);
+    for (ecam.slots, 0..) |maybe_dev, idx| {
+        const dev = maybe_dev orelse continue;
+        try out.int(u8, @intCast(idx));
+        try out.int(u8, @intFromBool(dev.present));
+        try out.bytes(&dev.config);
+    }
+    assert(out.buf.items.len == serialized_bytes);
+    const result = out.buf.items;
+    out.buf = .empty;
+    return result;
+}
+
+pub fn appendEcamHostSection(
+    builder: *Builder,
+    alloc: Allocator,
+    name: []const u8,
+    ecam: *const pci.EcamHost,
+) !void {
+    const data = try serializeEcamHost(alloc, ecam);
+    defer alloc.free(data);
+    try builder.section(name, data);
+}
+
+pub fn deserializeEcamHost(_: Allocator, ecam: *pci.EcamHost, data: []const u8) !void {
+    var cur = Cursor{ .buf = data };
+    const count = try cur.int(u16);
+    var i: u16 = 0;
+    while (i < count) : (i += 1) {
+        const idx = try cur.int(u8);
+        const present = try cur.int(u8) != 0;
+        const cfg = try cur.bytes(pci.ecam.CONFIG_SPACE_SIZE);
+        const dev = ecam.slots[idx] orelse return error.Mismatch;
+        dev.present = present;
+        @memcpy(&dev.config, cfg);
+    }
+    if (cur.off != cur.buf.len) return error.Mismatch;
+}
+
+fn validFsInodeName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    for (name) |byte| {
+        if (byte == '/' or byte == 0) return false;
+    }
+    return true;
+}
+
+pub fn serializeFs(alloc: Allocator, dev: *const virtio.Fs) ![]u8 {
+    var non_root_count: u32 = 0;
+    const inode_fixed_bytes = 5 * @sizeOf(u64) + @sizeOf(u8) + @sizeOf(u64);
+    var serialized_bytes = transportSerializedBytes(&dev.transport) +
+        dev.last_avail.len * @sizeOf(u16) +
+        @sizeOf(u8) + 2 * @sizeOf(u64) + @sizeOf(u32);
+    var size_it = dev.server.inodes.valueIterator();
+    while (size_it.next()) |inode| {
+        if (inode.nodeid == 1) continue;
+        non_root_count += 1;
+        serialized_bytes += inode_fixed_bytes + inode.name.len;
+    }
+    var out = Out{ .alloc = alloc };
+    errdefer out.buf.deinit(alloc);
+    try out.buf.ensureTotalCapacityPrecise(alloc, serialized_bytes);
+    try serializeTransport(&out, &dev.transport);
+    for (dev.last_avail) |cursor| try out.int(u16, cursor);
+    try out.int(u8, @intFromBool(dev.server.initialized));
+    try out.int(u64, dev.server.next_nodeid);
+    try out.int(u64, dev.server.next_fh);
+    try out.int(u32, non_root_count);
+    var it = dev.server.inodes.valueIterator();
+    while (it.next()) |inode| {
+        if (inode.nodeid == 1) continue;
+        try out.int(u64, inode.nodeid);
+        try out.int(u64, inode.key.dev);
+        try out.int(u64, inode.key.ino);
+        try out.int(u64, inode.parent_id);
+        try out.int(u64, inode.nlookup);
+        const flags: u8 = @as(u8, @intFromBool(inode.is_dir)) |
+            (@as(u8, @intFromBool(inode.is_symlink)) << 1);
+        try out.int(u8, flags);
+        try out.blob(inode.name);
+    }
+    assert(out.buf.items.len == serialized_bytes);
+    const result = out.buf.items;
+    out.buf = .empty;
+    return result;
+}
+
+pub fn appendFsSection(
+    builder: *Builder,
+    alloc: Allocator,
+    name: []const u8,
+    dev: *const virtio.Fs,
+) !void {
+    const data = try serializeFs(alloc, dev);
+    defer alloc.free(data);
+    try builder.section(name, data);
+}
+
+pub fn deserializeFs(_: Allocator, dev: *virtio.Fs, data: []const u8) !void {
+    var cur = Cursor{ .buf = data };
+    dev.server.resetState();
+    try deserializeTransport(&cur, &dev.transport);
+    for (&dev.last_avail) |*cursor| cursor.* = try cur.int(u16);
+    dev.server.initialized = (try cur.int(u8)) != 0;
+    dev.server.next_nodeid = try cur.int(u64);
+    dev.server.next_fh = try cur.int(u64);
+    const inode_count = try cur.int(u32);
+    var i: u32 = 0;
+    while (i < inode_count) : (i += 1) {
+        const nodeid = try cur.int(u64);
+        const key_dev = try cur.int(u64);
+        const key_ino = try cur.int(u64);
+        const parent_id = try cur.int(u64);
+        const nlookup = try cur.int(u64);
+        const flags = try cur.int(u8);
+        const name = try cur.blob();
+        if (!dev.server.access_enabled) continue;
+        if (nodeid <= 1 or !validFsInodeName(name)) return error.Mismatch;
+        const owned_name = try dev.server.alloc.dupe(u8, name);
+        errdefer dev.server.alloc.free(owned_name);
+        try dev.server.inodes.put(nodeid, .{
+            .nodeid = nodeid,
+            .key = .{ .dev = key_dev, .ino = key_ino },
+            .parent_id = parent_id,
+            .name = owned_name,
+            .nlookup = nlookup,
+            .dir_fd = null,
+            .dir_fd_owned = false,
+            .is_dir = flags & 1 != 0,
+            .is_symlink = flags & 2 != 0,
+        });
+        try dev.server.ino_to_id.put(.{ .dev = key_dev, .ino = key_ino }, nodeid);
+    }
+    if (cur.off != cur.buf.len) return error.Mismatch;
+}
+
+pub fn serializeUart(alloc: Allocator, uart: *virtio.Uart) ![]u8 {
+    var rx_copy: [virtio.Uart.RX_FIFO_SIZE]u8 = undefined;
+    var rx_len: usize = 0;
+    uart.rx_mutex.lockUncancelable(global.io());
+    rx_len = @min(uart.rx_len, virtio.Uart.RX_FIFO_SIZE);
+    for (0..rx_len) |i| {
+        rx_copy[i] = uart.rx_fifo[(uart.rx_head + i) % virtio.Uart.RX_FIFO_SIZE];
+    }
+    uart.rx_mutex.unlock(global.io());
+
+    const serialized_bytes = 6 * @sizeOf(u32) + @sizeOf(u8) + @sizeOf(u64) + rx_len;
+    var out = Out{ .alloc = alloc };
+    errdefer out.buf.deinit(alloc);
+    try out.buf.ensureTotalCapacityPrecise(alloc, serialized_bytes);
+    try out.int(u32, uart.cr);
+    try out.int(u32, uart.lcr_h);
+    try out.int(u32, uart.ibrd);
+    try out.int(u32, uart.fbrd);
+    try out.int(u32, uart.imsc);
+    try out.int(u32, uart.ifls);
+    try out.int(u8, @intFromBool(uart.irq_level));
+    try out.blob(rx_copy[0..rx_len]);
+    assert(out.buf.items.len == serialized_bytes);
+    const result = out.buf.items;
+    out.buf = .empty;
+    return result;
+}
+
+pub fn appendUartSection(
+    builder: *Builder,
+    alloc: Allocator,
+    name: []const u8,
+    uart: *virtio.Uart,
+) !void {
+    const data = try serializeUart(alloc, uart);
+    defer alloc.free(data);
+    try builder.section(name, data);
+}
+
+pub fn deserializeUart(_: Allocator, uart: *virtio.Uart, data: []const u8) !void {
+    var cur = Cursor{ .buf = data };
+    const cr = try cur.int(u32);
+    const lcr_h = try cur.int(u32);
+    const ibrd = try cur.int(u32);
+    const fbrd = try cur.int(u32);
+    const imsc = try cur.int(u32);
+    const ifls = try cur.int(u32);
+    const irq_level = (try cur.int(u8)) != 0;
+    const rx_bytes = try cur.blob();
+    if (rx_bytes.len > virtio.Uart.RX_FIFO_SIZE) return error.Mismatch;
+    if (cur.off != cur.buf.len) return error.Mismatch;
+
+    uart.cr = cr;
+    uart.lcr_h = lcr_h;
+    uart.ibrd = ibrd;
+    uart.fbrd = fbrd;
+    uart.imsc = imsc;
+    uart.ifls = ifls;
+    uart.irq_level = irq_level;
+    uart.rx_irq_enabled.store((imsc & (virtio.uart.INT.RX | virtio.uart.INT.RT)) != 0, .release);
+
+    uart.rx_mutex.lockUncancelable(global.io());
+    @memcpy(uart.rx_fifo[0..rx_bytes.len], rx_bytes);
+    uart.rx_head = 0;
+    uart.rx_len = rx_bytes.len;
+    uart.rx_has_data.store(rx_bytes.len > 0, .release);
+    uart.rx_mutex.unlock(global.io());
 }
 
 pub fn serializeSnd(alloc: Allocator, snd: *const virtio.Snd) ![]u8 {
@@ -983,6 +1212,8 @@ pub const PciDeviceCodec = DeviceCodec(
     appendPciDeviceSection,
     deserializePciDevice,
 );
+pub const EcamHostCodec = DeviceCodec(pci.EcamHost, appendEcamHostSection, deserializeEcamHost);
+pub const FsCodec = DeviceCodec(virtio.Fs, appendFsSection, deserializeFs);
 pub const ConsoleCodec = DeviceCodec(virtio.Console, appendConsoleSection, deserializeConsole);
 pub const BlockCodec = DeviceCodec(virtio.Block, appendBlockSection, deserializeBlock);
 pub const RngCodec = DeviceCodec(virtio.Rng, appendRngSection, deserializeRng);
@@ -1590,4 +1821,125 @@ test "snapshot: isolated P9 restore retains queues without reopening host fids" 
     var content: [32]u8 = undefined;
     const len = try file.readPositionalAll(io, &content, 0);
     try testing.expectEqualStrings("host content", content[0..len]);
+}
+
+test "snapshot: PCI device BAR4/5 SHM address roundtrip invokes callback" {
+    const dev = try pci.VirtioPciDevice.init(testing.allocator, 16, 0, 2, 16);
+    defer dev.deinit();
+    dev.setShmRegion(1, 256 * 1024 * 1024, 0x1_0000_0000);
+    dev.writeConfig(pci.virtio_pci.BAR4_CONFIG_OFFSET, 4, 0x8000_0000);
+    dev.writeConfig(pci.virtio_pci.BAR5_CONFIG_OFFSET, 4, 0x0000_0002);
+    try testing.expectEqual(@as(u64, 0x2_8000_0000), dev.getBar4Addr());
+
+    const data = try serializePciDevice(testing.allocator, dev);
+    defer testing.allocator.free(data);
+
+    const CbCtx = struct {
+        assigned: u64 = 0,
+        fn onBar4(addr: u64, ud: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ud));
+            self.assigned = addr;
+        }
+    };
+    var cb_ctx = CbCtx{};
+    const restored = try pci.VirtioPciDevice.init(testing.allocator, 16, 0, 2, 16);
+    defer restored.deinit();
+    restored.setShmRegion(1, 256 * 1024 * 1024, 0x1_0000_0000);
+    restored.setBar4Callback(CbCtx.onBar4, &cb_ctx);
+    try deserializePciDevice(testing.allocator, restored, data);
+
+    try testing.expectEqual(@as(u64, 0x2_8000_0000), restored.getBar4Addr());
+    try testing.expectEqual(@as(u64, 0x2_8000_0000), cb_ctx.assigned);
+}
+
+test "snapshot: ECAM host config spaces roundtrip" {
+    const host = try pci.EcamHost.init(testing.allocator, true);
+    defer host.deinit();
+    try host.addDevice(0, 0, pci.PciDevice.initVirtioBlock(0x1000_0000));
+    try host.addDevice(2, 0, pci.PciDevice.initVirtioConsole(0x1002_0000));
+    host.write(pci.ecam.ECAM_BASE + 0x10, 4, 0x1008_0000);
+
+    const data = try serializeEcamHost(testing.allocator, host);
+    defer testing.allocator.free(data);
+
+    const restored = try pci.EcamHost.init(testing.allocator, true);
+    defer restored.deinit();
+    try restored.addDevice(0, 0, pci.PciDevice.initVirtioBlock(0x1000_0000));
+    try restored.addDevice(2, 0, pci.PciDevice.initVirtioConsole(0x1002_0000));
+    try deserializeEcamHost(testing.allocator, restored, data);
+
+    try testing.expectEqual(@as(u64, 0x1008_0000), restored.read(pci.ecam.ECAM_BASE + 0x10, 4));
+}
+
+test "snapshot: virtio-fs device roundtrip preserves inodes and honors isolation" {
+    const dev = try virtio.Fs.init(testing.allocator, "host", ".", false);
+    defer dev.deinit();
+    dev.transport.status = @bitCast(@as(u8, 0x0F));
+    dev.transport.queues[1].ready = true;
+    dev.last_avail = .{ 3, 19 };
+    dev.server.initialized = true;
+    dev.server.next_nodeid = 5;
+    dev.server.next_fh = 11;
+    const owned = try dev.server.alloc.dupe(u8, "readme.txt");
+    try dev.server.inodes.put(2, .{
+        .nodeid = 2,
+        .key = .{ .dev = 7, .ino = 99 },
+        .parent_id = 1,
+        .name = owned,
+        .nlookup = 2,
+        .is_dir = false,
+        .is_symlink = false,
+    });
+
+    const data = try serializeFs(testing.allocator, dev);
+    defer testing.allocator.free(data);
+
+    const restored = try virtio.Fs.init(testing.allocator, "host", ".", false);
+    defer restored.deinit();
+    try deserializeFs(testing.allocator, restored, data);
+    try testing.expectEqual(@as(u16, 3), restored.last_avail[0]);
+    try testing.expectEqual(@as(u16, 19), restored.last_avail[1]);
+    try testing.expect(restored.server.initialized);
+    try testing.expectEqual(@as(u64, 5), restored.server.next_nodeid);
+    try testing.expectEqual(@as(u64, 11), restored.server.next_fh);
+    const node = restored.server.inodes.get(2).?;
+    try testing.expectEqualStrings("readme.txt", node.name);
+    try testing.expectEqual(@as(u64, 1), node.parent_id);
+
+    // Isolated host skips restoring host inodes while preserving queues.
+    const isolated = try virtio.Fs.init(testing.allocator, "host", ".", false);
+    defer isolated.deinit();
+    isolated.server.access_enabled = false;
+    try deserializeFs(testing.allocator, isolated, data);
+    try testing.expectEqual(@as(u16, 19), isolated.last_avail[1]);
+    try testing.expectEqual(@as(usize, 0), isolated.server.inodes.count());
+}
+
+test "snapshot: PL011 UART registers and wrapped RX FIFO roundtrip" {
+    var uart = virtio.Uart.init();
+    uart.cr = 0x0301;
+    uart.lcr_h = 0x70;
+    uart.ibrd = 12;
+    uart.fbrd = 34;
+    uart.imsc = virtio.uart.INT.RX;
+    uart.ifls = 0x12;
+    uart.irq_level = true;
+    uart.rx_head = virtio.Uart.RX_FIFO_SIZE - 3;
+    uart.queueInput("hello!");
+
+    const data = try serializeUart(testing.allocator, &uart);
+    defer testing.allocator.free(data);
+
+    var restored = virtio.Uart.init();
+    try deserializeUart(testing.allocator, &restored, data);
+    try testing.expectEqual(@as(u32, 0x0301), restored.cr);
+    try testing.expectEqual(@as(u32, 0x70), restored.lcr_h);
+    try testing.expectEqual(@as(u32, 12), restored.ibrd);
+    try testing.expectEqual(@as(u32, 34), restored.fbrd);
+    try testing.expectEqual(virtio.uart.INT.RX, restored.imsc);
+    try testing.expect(restored.irq_level);
+    try testing.expect(restored.rx_irq_enabled.load(.acquire));
+    var out: [6]u8 = undefined;
+    for (&out) |*b| b.* = @truncate(restored.read(virtio.uart.Reg.UARTDR));
+    try testing.expectEqualStrings("hello!", &out);
 }

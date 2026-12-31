@@ -52,6 +52,8 @@ pub const FileOverlay = struct {
     fd: std.posix.fd_t,
     memory_offset: usize,
     size: usize,
+    /// Byte offset into `fd` (must be host page-aligned).
+    file_offset: u64 = 0,
 };
 
 /// Virtual Machine instance.
@@ -172,9 +174,11 @@ pub const VM = struct {
         // MAP_PRIVATE makes immutable boot files directly guest-readable while
         // preserving guest writes as copy-on-write pages. This removes the
         // eager host copy without adding an allocator or changing RAM layout.
+        const page_size = std.heap.pageSize();
         for (overlays) |overlay| {
             assert(overlay.size > 0);
-            assert(overlay.memory_offset % std.heap.pageSize() == 0);
+            assert(overlay.memory_offset % page_size == 0);
+            assert(overlay.file_offset % page_size == 0);
             assert(overlay.memory_offset <= size);
             assert(overlay.size <= size - overlay.memory_offset);
 
@@ -187,7 +191,7 @@ pub const VM = struct {
                 .{ .READ = true, .WRITE = true },
                 .{ .TYPE = .PRIVATE, .FIXED = true },
                 overlay.fd,
-                0,
+                @intCast(overlay.file_offset),
             );
             assert(mapped.ptr == target);
         }

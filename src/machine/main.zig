@@ -35,6 +35,7 @@ const dtb = @import("dtb.zig");
 const agent = @import("../agent/main.zig");
 const CoreAudio = @import("../audio/coreaudio.zig");
 pub const snapshot = @import("snapshot.zig");
+const snapshot_directory = @import("snapshot_directory.zig");
 pub const GuestToolsStatus = agent.native.Status;
 pub const KeyAction = virtio.input.KeyAction;
 
@@ -401,7 +402,7 @@ fn SnapshotSection(
 }
 
 /// The single source of truth for machine components persisted in snapshots.
-/// Balloon and sound state intentionally reset on restore and therefore have no
+/// Balloon state intentionally resets on restore and therefore has no
 /// descriptor here.
 const snapshot_sections = .{
     SnapshotSection("gic", "gic_device", snapshot.GicCodec),
@@ -414,7 +415,17 @@ const snapshot_sections = .{
     SnapshotSection("kbd", "keyboard", snapshot.InputCodec),
     SnapshotSection("mouse", "mouse", snapshot.InputCodec),
     SnapshotSection("p9", "p9", snapshot.P9Codec),
+    SnapshotSection("fs", "fs", snapshot.FsCodec),
+    SnapshotSection("snd", "snd", snapshot.SndCodec),
     SnapshotSection("gpu", "gpu", snapshot.GpuCodec),
+    SnapshotSection("ecam_host", "ecam_host", snapshot.EcamHostCodec),
+    SnapshotSection("pci_blk1", "pci_block", snapshot.PciDeviceCodec),
+    SnapshotSection("pci_blk2", "pci_block2", snapshot.PciDeviceCodec),
+    SnapshotSection("pci_gpu", "pci_gpu", snapshot.PciDeviceCodec),
+    SnapshotSection("pci_kbd", "pci_keyboard", snapshot.PciDeviceCodec),
+    SnapshotSection("pci_mouse", "pci_mouse", snapshot.PciDeviceCodec),
+    SnapshotSection("pci_net", "pci_net", snapshot.PciDeviceCodec),
+    SnapshotSection("pci_fs", "pci_fs", snapshot.PciDeviceCodec),
 };
 
 /// Console multiport ids for the agent ports (order matches the names
@@ -483,11 +494,14 @@ pub const Machine = struct {
     /// Guest RAM (host-mapped).
     ram: ?[]align(4096) u8 = null,
 
-    /// Byte ranges in `ram` backed by private file overlays (kernel/initrd).
-    /// Clean non-resident overlay pages report zero in `mincore(2)` and must
-    /// not be skipped when writing sparse suspend images.
+    /// Byte ranges in `ram` backed by private file overlays (kernel/initrd or
+    /// demand-paged snapshot RAM). Clean non-resident overlay pages report zero
+    /// in `mincore(2)` and must not be skipped when writing sparse suspend images.
     ram_overlay_ranges: [2]RamOverlayRange = undefined,
     ram_overlay_count: u8 = 0,
+    /// True when guest RAM was demand-paged directly from `restore_path` via
+    /// MAP_PRIVATE FileOverlay, allowing `restoreFromFileInner` to skip pread.
+    ram_restored_via_overlay: bool = false,
 
     /// Pflash CODE region (UEFI firmware, host-mapped active prefix).
     pflash_code: ?[]align(4096) u8 = null,
@@ -1544,6 +1558,8 @@ pub const Machine = struct {
         self.pflash_vars_mapped_len = 0;
         self.vars_flash = null;
         self.ram = null;
+        self.ram_overlay_count = 0;
+        self.ram_restored_via_overlay = false;
     }
 
     /// Stop the machine.
@@ -1714,6 +1730,7 @@ pub const Machine = struct {
         inline for (snapshot_sections) |Section| {
             try Section.capture(self, alloc, &builder);
         }
+        try self.captureExtraSections(alloc, &builder);
 
         // Guest virtual counter at capture, so restore can resume the
         // guest's monotonic clock exactly where it stopped.
@@ -1779,6 +1796,21 @@ pub const Machine = struct {
         return len;
     }
 
+    fn captureExtraSections(self: *Machine, alloc: Allocator, builder: *snapshot.Builder) !void {
+        try snapshot.appendUartSection(builder, alloc, "uart", &self.uart);
+        try builder.section("pci_intx", &self.pci_intx_asserted);
+    }
+
+    fn restoreExtraSections(self: *Machine, alloc: Allocator, reader: *const snapshot.Reader) !void {
+        if (reader.section("uart")) |data| {
+            try snapshot.deserializeUart(alloc, &self.uart, data);
+        }
+        if (reader.section("pci_intx")) |data| {
+            if (data.len != self.pci_intx_asserted.len) return error.BadImage;
+            @memcpy(&self.pci_intx_asserted, data);
+        }
+    }
+
     /// Apply a captured state to a freshly-initialized, paused machine
     /// whose vCPU threads are parked at the gate (RAM is restored
     /// separately by the suspend layer before this).
@@ -1801,6 +1833,7 @@ pub const Machine = struct {
         inline for (snapshot_sections) |Section| {
             try Section.restore(self, self.alloc, &reader);
         }
+        try self.restoreExtraSections(self.alloc, &reader);
         _ = alloc;
     }
 
@@ -1904,8 +1937,11 @@ pub const Machine = struct {
     }
 
     /// Suspend-to-disk image magic.
+    /// v1: RAM begins immediately at `28 + state_len` (unaligned).
+    /// v2: RAM begins at `alignForward(28 + state_len, 16 KiB)` so restore maps
+    /// guest RAM directly via MAP_PRIVATE FileOverlay (zero-copy demand paging).
     const SUSPEND_MAGIC = "BBRVSUSP";
-    const SUSPEND_VERSION: u32 = 1;
+    const SUSPEND_VERSION: u32 = 2;
     const RAM_CHUNK: usize = 64 * 1024;
 
     /// Write the paused machine (device/vCPU state + RAM) to a file.
@@ -1933,10 +1969,9 @@ pub const Machine = struct {
         try file.writePositionalAll(io, &header, 0);
         try file.writePositionalAll(io, state, header.len);
 
-        // RAM: skip untouched pages via mincore(2) without faulting them, skip
-        // all-zero resident chunks, and coalesce contiguous non-zero chunks up
-        // to 8 MiB into single pwrite calls.
-        const ram_base: u64 = header.len + state.len;
+        // RAM: 16 KiB-aligned for MAP_PRIVATE demand-paged restore; skip
+        // untouched pages via mincore(2) and coalesce non-zero runs up to 8 MiB.
+        const ram_base = try snapshot_directory.suspendRamOffset(SUSPEND_VERSION, state.len);
         const written_bytes = try writeSparseRam(
             io,
             file,
@@ -2072,11 +2107,10 @@ pub const Machine = struct {
         if (got != header.len or !std.mem.eql(u8, header[0..8], SUSPEND_MAGIC)) {
             return error.BadImage;
         }
-        if (std.mem.readInt(u32, header[8..12], .little) != SUSPEND_VERSION) {
-            return error.BadVersion;
-        }
+        const version = std.mem.readInt(u32, header[8..12], .little);
         const state_len = std.mem.readInt(u64, header[12..20], .little);
         const ram_len = std.mem.readInt(u64, header[20..28], .little);
+        const ram_base = try snapshot_directory.suspendRamOffset(version, state_len);
         const ram = self.ram orelse return error.NoRam;
         if (ram_len != ram.len) return error.RamSizeMismatch;
 
@@ -2086,19 +2120,17 @@ pub const Machine = struct {
             return error.BadImage;
         }
 
-        // RAM. The guest mapping is freshly created (all zeros) and
-        // suspendToDisk writes zero chunks as file holes, so only the
-        // image's data regions need to be read: restore cost then scales
-        // with the guest's written working set, not with configured RAM.
-        // Fall back to reading the full logical size when the filesystem
-        // can't enumerate holes.
-        const ram_base: u64 = header.len + state_len;
-        if (!readRamDataRegions(file, ram, ram_base)) {
-            var off: usize = 0;
-            while (off < ram.len) : (off += RAM_CHUNK) {
-                const chunk = ram[off..@min(off + RAM_CHUNK, ram.len)];
-                const n = try file.readPositionalAll(io, chunk, ram_base + off);
-                if (n < chunk.len) @memset(chunk[n..], 0);
+        // RAM: v2 images are demand-paged via MAP_PRIVATE FileOverlay during
+        // `mapGuestRam`, so no eager pread is needed. Legacy v1 images (or
+        // fallback mode) stream only non-hole data regions via SEEK_DATA.
+        if (!self.ram_restored_via_overlay) {
+            if (!readRamDataRegions(file, ram, ram_base)) {
+                var off: usize = 0;
+                while (off < ram.len) : (off += RAM_CHUNK) {
+                    const chunk = ram[off..@min(off + RAM_CHUNK, ram.len)];
+                    const n = try file.readPositionalAll(io, chunk, ram_base + off);
+                    if (n < chunk.len) @memset(chunk[n..], 0);
+                }
             }
         }
 
@@ -2163,6 +2195,7 @@ pub const Machine = struct {
         inline for (snapshot_sections) |Section| {
             try Section.restore(self, self.alloc, &reader);
         }
+        try self.restoreExtraSections(self.alloc, &reader);
 
         // vCPU 0 registers — we are its owning thread.
         const vdata = reader.section("vcpu0") orelse return error.BadImage;
@@ -2481,6 +2514,7 @@ pub const Machine = struct {
                 self.joinSecondaryVcpus();
                 return err;
             };
+            self.syncGuestTime();
         }
         try self.checkStartupCancelled();
         if (profile) |value| {
@@ -3406,7 +3440,14 @@ pub const Machine = struct {
 
         var overlays: [2]hypervisor.FileOverlay = undefined;
         var overlays_len: u8 = 0;
-        if (self.config.restore_path == null and !self.config.isFirmwareBoot()) {
+        self.ram_restored_via_overlay = false;
+        if (self.config.restore_path) |restore_path| {
+            if (self.openRestoreRamOverlay(restore_path, &files, &files_len)) |overlay| {
+                overlays[overlays_len] = overlay;
+                overlays_len += 1;
+                self.ram_restored_via_overlay = true;
+            }
+        } else if (!self.config.isFirmwareBoot()) {
             if (self.config.kernel_path) |path| {
                 overlays[overlays_len] = try self.openBootOverlay(
                     path,
@@ -3443,6 +3484,51 @@ pub const Machine = struct {
             };
         }
         self.ram_overlay_count = overlays_len;
+    }
+
+    /// Open a suspend image for zero-copy MAP_PRIVATE demand-paged RAM restore.
+    /// Returns null on unaligned (v1) or invalid images so `restoreFromFile`
+    /// handles fallback streaming or reports `RestoreFailed` uniformly.
+    fn openRestoreRamOverlay(
+        self: *const Machine,
+        path: []const u8,
+        files: *[2]std.Io.File,
+        files_len: *u8,
+    ) ?hypervisor.FileOverlay {
+        if (std.c.getenv("BOBRVM_NO_MMAP_RESTORE") != null) return null;
+        assert(files_len.* < files.len);
+
+        const io = global.io();
+        const file = std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_only }) catch return null;
+        var kept = false;
+        defer if (!kept) file.close(io);
+
+        var header: [28]u8 = undefined;
+        const got = file.readPositionalAll(io, &header, 0) catch return null;
+        if (got != header.len or !std.mem.eql(u8, header[0..8], SUSPEND_MAGIC)) return null;
+        const version = std.mem.readInt(u32, header[8..12], .little);
+        const state_len = std.mem.readInt(u64, header[12..20], .little);
+        const ram_len = std.mem.readInt(u64, header[20..28], .little);
+        if (ram_len != self.config.ram_size or ram_len == 0) return null;
+        const ram_base = snapshot_directory.suspendRamOffset(version, state_len) catch return null;
+        if (ram_base % std.heap.pageSize() != 0) return null;
+        const stat = file.stat(io) catch return null;
+        const expected_size = std.math.add(u64, ram_base, ram_len) catch return null;
+        if (stat.size != expected_size) return null;
+
+        files[files_len.*] = file;
+        files_len.* += 1;
+        kept = true;
+        log.info("demand-paging snapshot RAM: {} MiB at file offset 0x{x}", .{
+            ram_len / (1024 * 1024),
+            ram_base,
+        });
+        return .{
+            .fd = file.handle,
+            .memory_offset = 0,
+            .size = @intCast(ram_len),
+            .file_offset = ram_base,
+        };
     }
 
     const BootOverlayKind = enum { kernel, initrd };
@@ -6932,4 +7018,97 @@ test "persistVars trims erased tail and avoids scanning beyond active_len" {
     try testing.expectEqualStrings("UEFIVARS", &read_back);
     // Untouched tail beyond active_len was never modified.
     try testing.expectEqual(@as(u8, 0x00), bank[2 * Pflash.SECTOR_SIZE]);
+}
+
+test "openRestoreRamOverlay demand-pages v2 aligned images and skips unaligned v1" {
+    const testing = std.testing;
+    const io = global.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+
+    const ram_bytes: usize = 64 * 1024;
+    const state_bytes = "BBRSNAP1\x01\x00\x00\x00";
+
+    // v2: 16 KiB aligned ram_base -> returns a FileOverlay with file_offset == 16 KiB.
+    const v2_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "v2.img" });
+    defer testing.allocator.free(v2_path);
+    {
+        const f = try tmp.dir.createFile(io, "v2.img", .{});
+        defer f.close(io);
+        var hdr: [28]u8 = undefined;
+        @memcpy(hdr[0..8], Machine.SUSPEND_MAGIC);
+        std.mem.writeInt(u32, hdr[8..12], 2, .little);
+        std.mem.writeInt(u64, hdr[12..20], state_bytes.len, .little);
+        std.mem.writeInt(u64, hdr[20..28], ram_bytes, .little);
+        try f.writePositionalAll(io, &hdr, 0);
+        try f.writePositionalAll(io, state_bytes, 28);
+        const ram_base = try snapshot_directory.suspendRamOffset(2, state_bytes.len);
+        try testing.expectEqual(snapshot_directory.SUSPEND_RAM_ALIGN, ram_base);
+        if (std.c.ftruncate(f.handle, @intCast(ram_base + ram_bytes)) != 0) return error.Truncate;
+    }
+
+    // v1: unaligned ram_base (40 bytes) -> returns null so restore streams via fallback.
+    const v1_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "v1.img" });
+    defer testing.allocator.free(v1_path);
+    {
+        const f = try tmp.dir.createFile(io, "v1.img", .{});
+        defer f.close(io);
+        var hdr: [28]u8 = undefined;
+        @memcpy(hdr[0..8], Machine.SUSPEND_MAGIC);
+        std.mem.writeInt(u32, hdr[8..12], 1, .little);
+        std.mem.writeInt(u64, hdr[12..20], state_bytes.len, .little);
+        std.mem.writeInt(u64, hdr[20..28], ram_bytes, .little);
+        try f.writePositionalAll(io, &hdr, 0);
+        try f.writePositionalAll(io, state_bytes, 28);
+        if (std.c.ftruncate(f.handle, @intCast(28 + state_bytes.len + ram_bytes)) != 0) {
+            return error.Truncate;
+        }
+    }
+
+    const hw = try Machine.init(testing.allocator, .{ .ram_size = ram_bytes });
+    defer hw.deinit();
+
+    var files: [2]std.Io.File = undefined;
+    var files_len: u8 = 0;
+    defer for (files[0..files_len]) |f| f.close(io);
+
+    const overlay = hw.openRestoreRamOverlay(v2_path, &files, &files_len).?;
+    try testing.expectEqual(@as(usize, 0), overlay.memory_offset);
+    try testing.expectEqual(ram_bytes, overlay.size);
+    try testing.expectEqual(snapshot_directory.SUSPEND_RAM_ALIGN, overlay.file_offset);
+    try testing.expectEqual(@as(u8, 1), files_len);
+
+    try testing.expect(hw.openRestoreRamOverlay(v1_path, &files, &files_len) == null);
+    try testing.expectEqual(@as(u8, 1), files_len);
+}
+
+test "captureExtraSections and restoreExtraSections preserve UART and PCI INTx state" {
+    const testing = std.testing;
+    const src = try Machine.init(testing.allocator, .{});
+    defer src.deinit();
+    src.uart.cr = 0x0305;
+    src.uart.imsc = virtio.uart.INT.RX;
+    src.uart.queueInput("abc");
+    src.pci_intx_asserted = .{ 0x01, 0x02, 0x04, 0x08 };
+
+    var builder = try snapshot.Builder.init(testing.allocator);
+    defer builder.deinit();
+    try src.captureExtraSections(testing.allocator, &builder);
+    const bytes = try builder.finish();
+    defer testing.allocator.free(bytes);
+
+    const dst = try Machine.init(testing.allocator, .{});
+    defer dst.deinit();
+    const reader = try snapshot.Reader.init(bytes);
+    try dst.restoreExtraSections(testing.allocator, &reader);
+
+    try testing.expectEqual(@as(u32, 0x0305), dst.uart.cr);
+    try testing.expectEqual(virtio.uart.INT.RX, dst.uart.imsc);
+    try testing.expectEqualSlices(u8, &.{ 0x01, 0x02, 0x04, 0x08 }, &dst.pci_intx_asserted);
+    var out: [3]u8 = undefined;
+    for (&out) |*b| b.* = @truncate(dst.uart.read(virtio.uart.Reg.UARTDR));
+    try testing.expectEqualStrings("abc", &out);
 }
