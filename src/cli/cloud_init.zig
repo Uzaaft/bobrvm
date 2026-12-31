@@ -56,6 +56,7 @@ pub const Error = error{
     FileTooLarge,
     InvalidUsername,
     InvalidHostname,
+    InvalidMountPoint,
 } || Allocator.Error || std.Io.File.OpenError || std.Io.File.WritePositionalError ||
     std.Io.File.SyncError;
 
@@ -159,6 +160,9 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
     }
 
     try out.appendSlice(alloc, "runcmd:\n");
+    if (cfg.enable_shared_folder and cfg.shared_mount_point.len > 0) {
+        try validateMountPoint(cfg.shared_mount_point);
+    }
     if (cfg.install_guest_tools) {
         try out.appendSlice(alloc, "  - [sh, /usr/local/bin/bobrvm-setup-guest-tools.sh");
         if (cfg.enable_venus_shim) {
@@ -175,10 +179,10 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
         try out.appendSlice(alloc, "]\n");
         try out.appendSlice(
             alloc,
-            "  - [sh, -c, 'mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host ",
+            "  - [sh, -c, 'mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \"$1\" || true', _, ",
         );
-        try appendShellQuoted(&out, alloc, cfg.shared_mount_point);
-        try out.appendSlice(alloc, " || true']\n");
+        try appendYamlSingleQuoted(&out, alloc, cfg.shared_mount_point);
+        try out.appendSlice(alloc, "]\n");
     }
 
     return out.toOwnedSlice(alloc);
@@ -239,12 +243,16 @@ pub fn buildIsoBytes(
         try validateIsoFilename(file.name);
         if (file.contents.len > std.math.maxInt(u32)) return error.FileTooLarge;
         file_lbas[idx] = next_lba;
-        const sectors: u32 = @intCast(sectorsForLen(file.contents.len));
-        next_lba += sectors;
+        const sectors_usize = sectorsForLen(file.contents.len);
+        if (sectors_usize > std.math.maxInt(u32)) return error.FileTooLarge;
+        next_lba = std.math.add(u32, next_lba, @intCast(sectors_usize)) catch
+            return error.FileTooLarge;
     }
 
     const total_sectors: u32 = next_lba;
-    const image = try alloc.alloc(u8, @as(usize, total_sectors) * SECTOR_SIZE);
+    const total_bytes = std.math.mul(usize, @as(usize, total_sectors), SECTOR_SIZE) catch
+        return error.FileTooLarge;
+    const image = try alloc.alloc(u8, total_bytes);
     errdefer alloc.free(image);
     @memset(image, 0);
 
@@ -589,6 +597,18 @@ fn validateHostname(hostname: []const u8) Error!void {
     }
 }
 
+fn validateMountPoint(path: []const u8) Error!void {
+    if (path.len == 0 or path.len > 255 or path[0] != '/') return error.InvalidMountPoint;
+    if (std.mem.indexOf(u8, path, "..") != null) return error.InvalidMountPoint;
+    for (path) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or
+            (ch >= 'A' and ch <= 'Z') or
+            (ch >= '0' and ch <= '9') or
+            ch == '/' or ch == '_' or ch == '-' or ch == '.';
+        if (!ok) return error.InvalidMountPoint;
+    }
+}
+
 fn appendYamlSingleQuoted(out: *std.ArrayList(u8), alloc: Allocator, raw: []const u8) Allocator.Error!void {
     try out.append(alloc, '\'');
     for (raw) |ch| {
@@ -600,13 +620,6 @@ fn appendYamlSingleQuoted(out: *std.ArrayList(u8), alloc: Allocator, raw: []cons
         }
     }
     try out.append(alloc, '\'');
-}
-
-fn appendShellQuoted(out: *std.ArrayList(u8), alloc: Allocator, raw: []const u8) Allocator.Error!void {
-    for (raw) |ch| {
-        if (ch == '\r' or ch == '\n' or ch == 0 or ch == '\'' or ch == ';') continue;
-        try out.append(alloc, ch);
-    }
 }
 
 // ============================================================================
@@ -661,6 +674,39 @@ test "cloud_init: rejects invalid usernames and hostnames" {
         error.InvalidHostname,
         generateMetaData(alloc, .{ .instance_id = "id", .hostname = "bad.host!", .username = "bob" }),
     );
+    // Reject shell metacharacters / traversal in shared_mount_point.
+    const bad_mounts = [_][]const u8{
+        "relative/path",
+        "/mnt/$(id)",
+        "/mnt/`id`",
+        "/mnt/a;rm",
+        "/mnt/a b",
+        "/mnt/../etc",
+    };
+    for (bad_mounts) |mp| {
+        try std.testing.expectError(
+            error.InvalidMountPoint,
+            generateUserData(alloc, .{
+                .instance_id = "id",
+                .hostname = "box",
+                .username = "bob",
+                .enable_shared_folder = true,
+                .shared_mount_point = mp,
+                .install_guest_tools = false,
+            }),
+        );
+    }
+    // Safe custom mount point passes via positional $1 (not interpolated into shell string).
+    const safe_user = try generateUserData(alloc, .{
+        .instance_id = "id",
+        .hostname = "box",
+        .username = "bob",
+        .enable_shared_folder = true,
+        .shared_mount_point = "/mnt/host-share",
+        .install_guest_tools = false,
+    });
+    defer alloc.free(safe_user);
+    try std.testing.expect(std.mem.indexOf(u8, safe_user, "\"$1\" || true', _, '/mnt/host-share'") != null);
 }
 
 test "cloud_init: buildCloudInitIsoBytes produces valid ISO9660 + Joliet + Rock Ridge cidata image" {

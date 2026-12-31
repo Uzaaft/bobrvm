@@ -192,7 +192,7 @@ mesa_supports_venus() {
         ver="$(pacman -Q mesa 2>/dev/null | awk '{print $2}' || true)"
     fi
     [ -n "$ver" ] || return 1
-    major="$(printf '%s' "$ver" | sed -E 's/^([0-9]+):?//; s/^([0-9]+)\..*/\1/')"
+    major="$(printf '%s' "$ver" | sed -E 's/^[0-9]+://; s/^([0-9]+)\..*/\1/')"
     minor="$(printf '%s' "$ver" | sed -E 's/^[0-9]+://; s/^[0-9]+\.([0-9]+).*/\1/')"
     case "$major" in ''|*[!0-9]*) return 1 ;; esac
     case "$minor" in ''|*[!0-9]*) return 1 ;; esac

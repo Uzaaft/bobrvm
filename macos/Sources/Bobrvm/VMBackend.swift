@@ -1680,13 +1680,12 @@ public enum BaseOSStore {
         var expectedDigest: String?
         if let checksumURL, checksumAlgo != .none {
             await statusUpdate?("Fetching checksum manifest…")
-            if let manifest = try? await fetchHTTPSString(from: checksumURL) {
-                expectedDigest = ChecksumManifestParser.parse(
-                    manifest: manifest,
-                    filename: upstreamFilename,
-                    algorithm: checksumAlgo
-                )
-            }
+            let manifest = try await fetchHTTPSString(from: checksumURL)
+            expectedDigest = try resolveExpectedChecksum(
+                manifest: manifest,
+                filename: upstreamFilename,
+                algorithm: checksumAlgo
+            )
         }
 
         let resuming = FileManager.default.fileExists(atPath: resumeFileURL.path)
@@ -1701,10 +1700,25 @@ public enum BaseOSStore {
             to: destination,
             resumeDataURL: resumeFileURL,
             expectedChecksum: expectedDigest,
-            checksumAlgorithm: expectedDigest != nil ? checksumAlgo : .none,
+            checksumAlgorithm: checksumURL != nil ? checksumAlgo : .none,
             statusUpdate: statusUpdate,
             progress: progress
         )
+    }
+
+    public static func resolveExpectedChecksum(
+        manifest: String,
+        filename: String,
+        algorithm: ChecksumAlgorithm
+    ) throws -> String {
+        guard let digest = ChecksumManifestParser.parse(
+            manifest: manifest,
+            filename: filename,
+            algorithm: algorithm
+        ) else {
+            throw BaseOSStoreError.checksumNotFound(filename)
+        }
+        return digest
     }
 
     private static func fetchHTTPSString(from url: URL) async throws -> String {
@@ -2658,6 +2672,18 @@ public enum LinuxCloudInitBuilder {
         return out.isEmpty ? "bobrvm" : out
     }
 
+    public static func sanitizeMountPoint(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"), trimmed.count <= 255, !trimmed.contains("..") else {
+            return "/mnt/shared"
+        }
+        let valid = trimmed.utf8.allSatisfy { b in
+            (0x61...0x7A).contains(b) || (0x41...0x5A).contains(b)
+                || (0x30...0x39).contains(b) || b == 0x2F || b == 0x5F || b == 0x2D || b == 0x2E
+        }
+        return valid ? trimmed : "/mnt/shared"
+    }
+
     public static func generateMetaData(config: LinuxCloudInitConfig) -> String {
         let host = sanitizeHostname(config.hostname)
         return """
@@ -2741,19 +2767,20 @@ public enum LinuxCloudInitBuilder {
         }
 
         lines.append("runcmd:")
+        let safeMountPoint = sanitizeMountPoint(config.sharedMountPoint)
         if config.installGuestTools {
             var cmd = "[sh, /usr/local/bin/bobrvm-setup-guest-tools.sh"
             if config.enableVenusShim { cmd += ", --venus-shim" }
             if config.enableSharedFolder && !config.sharedMountPoint.isEmpty {
-                cmd += ", --shared-mount, \(yamlSingleQuoted(config.sharedMountPoint))"
+                cmd += ", --shared-mount, \(yamlSingleQuoted(safeMountPoint))"
             }
             cmd += "]"
             lines.append("  - \(cmd)")
         } else if config.enableSharedFolder && !config.sharedMountPoint.isEmpty {
-            let mp = yamlSingleQuoted(config.sharedMountPoint)
+            let mp = yamlSingleQuoted(safeMountPoint)
             lines.append("  - [mkdir, -p, \(mp)]")
             lines.append(
-                "  - [sh, -c, 'mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \(config.sharedMountPoint) || true']"
+                "  - [sh, -c, 'mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \"$1\" || true', _, \(mp)]"
             )
         }
 

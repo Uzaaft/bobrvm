@@ -609,7 +609,7 @@ pub fn findLatestIsoHref(html: []const u8) ?[]const u8 {
 fn runCurlDownload(alloc: Allocator, url: []const u8, output_path: []const u8) !void {
     _ = alloc;
     const argv = [_][]const u8{
-        "/usr/bin/curl",
+        "curl",
         "--fail",
         "--location",
         "--proto",
@@ -640,7 +640,7 @@ fn fetchHttpsText(alloc: Allocator, url: []const u8) ![]u8 {
     if (!std.mem.startsWith(u8, url, "https://")) return error.InsecureUrl;
     const result = try std.process.run(alloc, global.io(), .{
         .argv = &.{
-            "/usr/bin/curl",
+            "curl",
             "--silent",
             "--show-error",
             "--fail",

@@ -938,6 +938,18 @@ final class BobrvmKitTests: XCTestCase {
         XCTAssertThrowsError(
             try ChecksumManifestParser.verifyFile(at: tmpURL, expectedHex: digestA, algorithm: .sha256)
         )
+        XCTAssertThrowsError(
+            try BaseOSStore.resolveExpectedChecksum(
+                manifest: gnu,
+                filename: "missing-image.img",
+                algorithm: .sha256
+            )
+        ) { error in
+            guard case BaseOSStoreError.checksumNotFound("missing-image.img") = error else {
+                XCTFail("Expected checksumNotFound, got \(error)")
+                return
+            }
+        }
     }
 
     func testQCOW2ConverterHandlesUncompressedSparseAndCompressedClusters() throws {
@@ -1050,6 +1062,19 @@ final class BobrvmKitTests: XCTestCase {
         let label = String(decoding: iso[(pvdStart + 40)..<(pvdStart + 72)], as: UTF8.self)
             .trimmingCharacters(in: .whitespaces)
         XCTAssertEqual(label, "cidata")
+
+        // Unsafe sharedMountPoint falls back to /mnt/shared and passes via positional $1.
+        let unsafeCfg = LinuxCloudInitConfig(
+            instanceID: "bobrvm-test",
+            hostname: "box",
+            username: "bob",
+            enableSharedFolder: true,
+            sharedMountPoint: "/mnt/$(id);rm -rf /",
+            installGuestTools: false
+        )
+        let unsafeUserData = LinuxCloudInitBuilder.generateUserData(config: unsafeCfg)
+        XCTAssertFalse(unsafeUserData.contains("$(id)"))
+        XCTAssertTrue(unsafeUserData.contains("\"$1\" || true', _, '/mnt/shared'"))
     }
 
     func testSmartNetworkingDefaultAndTerminalWindowRouting() {
