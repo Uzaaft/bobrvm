@@ -9,12 +9,16 @@
 #     running Mesa >= 25.2 on Apple Silicon hosts
 #
 # Usage:
-#   sudo sh install-guest-tools.sh [--venus-shim] [--shared-mount /mnt/shared]
+#   sudo sh install-guest-tools.sh [--background] [--headless|--desktop]
+#       [--venus-shim] [--shared-mount /mnt/shared]
 set -eu
 
 SHARED_MOUNT="${BOBRVM_SHARED_MOUNT:-/mnt/shared}"
 INSTALL_VENUS_SHIM="${BOBRVM_VENUS_SHIM:-0}"
 INSTALL_DESKTOP="${BOBRVM_DESKTOP:-auto}"
+RUN_BACKGROUND="${BOBRVM_BACKGROUND:-0}"
+PACKAGES_ONLY=0
+LOG_FILE="${BOBRVM_GUEST_TOOLS_LOG:-/var/log/bobrvm-guest-tools.log}"
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -27,6 +31,18 @@ while [ "$#" -gt 0 ]; do
         --headless)
             INSTALL_DESKTOP=0
             ;;
+        --background)
+            RUN_BACKGROUND=1
+            ;;
+        --packages-only)
+            PACKAGES_ONLY=1
+            ;;
+        --log-file)
+            shift
+            if [ "$#" -gt 0 ]; then
+                LOG_FILE="$1"
+            fi
+            ;;
         --shared-mount)
             shift
             if [ "$#" -gt 0 ]; then
@@ -36,6 +52,9 @@ while [ "$#" -gt 0 ]; do
         --help|-h)
             cat <<'EOF'
 Usage: install-guest-tools.sh [options]
+  --background           Run local setup synchronously, detach package & shim installs
+  --packages-only        Run only package installs and optional Venus shim build
+  --log-file <path>      Log file for detached setup (default: /var/log/bobrvm-guest-tools.log)
   --venus-shim           Build and install 16 KiB Venus alignment shim (4K-page guests)
   --desktop              Install graphical session tools (spice-vdagent)
   --headless             Skip desktop-only packages
@@ -72,10 +91,31 @@ is_desktop_guest() {
 enable_service() {
     svc="$1"
     if has_cmd systemctl && [ -d /run/systemd/system ]; then
-        systemctl enable --now "$svc" >/dev/null 2>&1 || true
+        if [ ! -e "/usr/lib/systemd/system/${svc}.service" ] &&
+            [ ! -e "/lib/systemd/system/${svc}.service" ] &&
+            [ ! -e "/etc/systemd/system/${svc}.service" ]; then
+            return 1
+        fi
+        # Never block on the active boot transaction (avoids 90s cloud-final deadlock).
+        systemctl enable "$svc" >/dev/null 2>&1 || true
+        systemctl start --no-block "$svc" >/dev/null 2>&1 || true
+        return 0
     elif has_cmd rc-update; then
+        if [ ! -x "/etc/init.d/${svc}" ]; then
+            return 1
+        fi
         rc-update add "$svc" default >/dev/null 2>&1 || true
         rc-service "$svc" start >/dev/null 2>&1 || true
+        return 0
+    fi
+    return 0
+}
+
+configure_alpine_doas() {
+    if has_cmd doas || [ -d /etc/doas.d ]; then
+        mkdir -p /etc/doas.d
+        printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
+        chmod 0640 /etc/doas.d/bobrvm.conf || true
     fi
 }
 
@@ -98,10 +138,10 @@ install_packages() {
         if [ "$desktop_wanted" = "1" ]; then
             pkgs="$pkgs spice-vdagent"
         fi
-        apt-get install -y -qq $pkgs || true
-        enable_service qemu-guest-agent
+        apt-get install -y -qq $pkgs || apt-get install -y -qq qemu-guest-agent || true
+        enable_service qemu-guest-agent || true
         if [ "$desktop_wanted" = "1" ]; then
-            enable_service spice-vdagentd || enable_service spice-vdagent
+            enable_service spice-vdagentd || enable_service spice-vdagent || true
         fi
     elif has_cmd dnf; then
         log "Detected dnf package manager"
@@ -109,10 +149,10 @@ install_packages() {
         if [ "$desktop_wanted" = "1" ]; then
             pkgs="$pkgs spice-vdagent"
         fi
-        dnf install -y -q $pkgs || true
-        enable_service qemu-guest-agent
+        dnf install -y -q $pkgs || dnf install -y -q qemu-guest-agent || true
+        enable_service qemu-guest-agent || true
         if [ "$desktop_wanted" = "1" ]; then
-            enable_service spice-vdagentd
+            enable_service spice-vdagentd || true
         fi
     elif has_cmd zypper; then
         log "Detected zypper package manager"
@@ -120,10 +160,11 @@ install_packages() {
         if [ "$desktop_wanted" = "1" ]; then
             pkgs="$pkgs spice-vdagent"
         fi
-        zypper --non-interactive install -y $pkgs || true
-        enable_service qemu-guest-agent
+        zypper --non-interactive install -y $pkgs ||
+            zypper --non-interactive install -y qemu-guest-agent || true
+        enable_service qemu-guest-agent || true
         if [ "$desktop_wanted" = "1" ]; then
-            enable_service spice-vdagentd
+            enable_service spice-vdagentd || true
         fi
     elif has_cmd pacman; then
         log "Detected pacman package manager"
@@ -132,19 +173,14 @@ install_packages() {
             pkgs="$pkgs spice-vdagent"
         fi
         pacman -Sy --noconfirm --needed $pkgs || true
-        enable_service qemu-guest-agent
+        enable_service qemu-guest-agent || true
         if [ "$desktop_wanted" = "1" ]; then
-            enable_service spice-vdagentd
+            enable_service spice-vdagentd || true
         fi
     elif has_cmd apk; then
         log "Detected apk package manager"
-        if has_cmd doas || [ -d /etc/doas.d ]; then
-            mkdir -p /etc/doas.d
-            printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
-            chmod 0640 /etc/doas.d/bobrvm.conf || true
-        fi
         apk add --no-cache qemu-guest-agent sudo || apk add --no-cache qemu-guest-agent || true
-        enable_service qemu-guest-agent
+        enable_service qemu-guest-agent || true
     else
         log "No supported package manager found; skipping package installation"
     fi
@@ -338,7 +374,65 @@ print_summary() {
     log "Guest tools setup complete."
 }
 
-install_packages
-configure_shared_folder
-install_venus_align_shim
-print_summary
+resolve_script_path() {
+    case "$0" in
+        /*) printf '%s\n' "$0" ;;
+        *) printf '%s/%s\n' "$(pwd)" "$0" ;;
+    esac
+}
+
+launch_background_setup() {
+    script_path="$(resolve_script_path)"
+    if [ ! -r "$script_path" ] && [ -r /usr/local/bin/bobrvm-setup-guest-tools.sh ]; then
+        script_path="/usr/local/bin/bobrvm-setup-guest-tools.sh"
+    fi
+
+    set -- /bin/sh "$script_path" --packages-only --log-file "$LOG_FILE"
+    if [ "$INSTALL_VENUS_SHIM" = "1" ]; then
+        set -- "$@" --venus-shim
+    fi
+    if [ "$INSTALL_DESKTOP" = "1" ]; then
+        set -- "$@" --desktop
+    elif [ "$INSTALL_DESKTOP" = "0" ]; then
+        set -- "$@" --headless
+    fi
+
+    if has_cmd systemd-run && [ -d /run/systemd/system ]; then
+        if has_cmd systemctl &&
+            systemctl is-active --quiet bobrvm-guest-tools-setup.service 2>/dev/null; then
+            log "Background guest tools setup already running"
+            return 0
+        fi
+        log "Launching detached guest tools setup via systemd-run (log: $LOG_FILE)"
+        if systemd-run --no-block --collect --unit=bobrvm-guest-tools-setup "$@" >/dev/null 2>&1; then
+            return 0
+        fi
+        log "systemd-run unavailable; falling back to detached background subshell"
+    fi
+
+    log "Launching detached guest tools setup in background (log: $LOG_FILE)"
+    (
+        trap '' HUP
+        exec "$@"
+    ) </dev/null >/dev/null 2>&1 &
+}
+
+if [ "$PACKAGES_ONLY" = "1" ]; then
+    if [ -n "$LOG_FILE" ]; then
+        mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+        exec >>"$LOG_FILE" 2>&1 </dev/null
+    fi
+    install_packages
+    install_venus_align_shim
+    print_summary
+elif [ "$RUN_BACKGROUND" = "1" ]; then
+    configure_alpine_doas
+    configure_shared_folder
+    launch_background_setup
+else
+    configure_alpine_doas
+    configure_shared_folder
+    install_packages
+    install_venus_align_shim
+    print_summary
+fi
