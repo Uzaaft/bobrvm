@@ -20,6 +20,9 @@ const assert = @import("../quirks.zig").inlineAssert;
 
 /// Guest-visible contents. Programs and erases modify it in place.
 storage: []u8,
+/// Sector-aligned initialized prefix of `storage`; bytes at or beyond
+/// `active_len` logically read back as erased (`0xFF`) without faulting them.
+active_len: usize,
 /// Erase granularity in bytes; the guest advertises the same in its CFI table.
 sector_size: u32 = SECTOR_SIZE,
 /// Command that decides what reads return (0 = array mode).
@@ -60,9 +63,45 @@ const STATUS_ERASE_ERROR: u8 = 0x20;
 const STATUS_PROGRAM_ERROR: u8 = 0x10;
 
 pub fn init(storage: []u8) Pflash {
+    return initLazy(storage, storage.len);
+}
+
+/// Initialize a flash bank where only `[0..active_len)` has been materialized
+/// in `storage`. Reads past `active_len` return erased `0xFF` bytes without
+/// touching the tail, and writes lazily erase up to the addressed sector.
+pub fn initLazy(storage: []u8, active_len: usize) Pflash {
     assert(storage.len % SECTOR_SIZE == 0);
     assert(storage.len > 0);
-    return .{ .storage = storage };
+    assert(active_len <= storage.len);
+    assert(active_len % SECTOR_SIZE == 0);
+    return .{ .storage = storage, .active_len = active_len };
+}
+
+/// Slice of `storage` that has been materialized (never touches lazy erased tail).
+pub fn activeBytes(self: *const Pflash) []const u8 {
+    return self.storage[0..self.active_len];
+}
+
+/// Erased NOR flash word (all 0xFF) for a 1/2/4/8-byte access.
+pub fn erasedWord(size: u8) u64 {
+    assert(size == 1 or size == 2 or size == 4 or size == 8);
+    return switch (size) {
+        1 => 0xFF,
+        2 => 0xFFFF,
+        4 => 0xFFFF_FFFF,
+        8 => 0xFFFF_FFFF_FFFF_FFFF,
+        else => unreachable,
+    };
+}
+
+/// Materialize `[active_len..end_offset)` (rounded up to a sector boundary)
+/// with erased `0xFF` bytes before modifying storage beyond `active_len`.
+pub fn ensureActive(self: *Pflash, end_offset: usize) void {
+    if (end_offset <= self.active_len) return;
+    const aligned = std.mem.alignForward(usize, end_offset, self.sector_size);
+    const new_active = @min(aligned, self.storage.len);
+    @memset(self.storage[self.active_len..new_active], 0xFF);
+    self.active_len = new_active;
 }
 
 /// True when guest reads must trap because they do not return array data.
@@ -195,6 +234,7 @@ fn program(self: *Pflash, offset: u64, size: u8, value: u64) void {
         return;
     }
     const start: usize = @intCast(offset);
+    self.ensureActive(start + size);
     const bytes = std.mem.asBytes(&std.mem.nativeToLittle(u64, value));
     @memcpy(self.storage[start .. start + size], bytes[0..size]);
     self.dirty = true;
@@ -202,16 +242,34 @@ fn program(self: *Pflash, offset: u64, size: u8, value: u64) void {
 
 fn eraseSector(self: *Pflash, offset: u64) void {
     const sector_start: usize = @intCast(offset - (offset % self.sector_size));
-    assert(sector_start + self.sector_size <= self.storage.len);
-    @memset(self.storage[sector_start .. sector_start + self.sector_size], 0xFF);
+    const sector_end = sector_start + self.sector_size;
+    assert(sector_end <= self.storage.len);
+    if (sector_end > self.active_len) {
+        const prev_active = self.active_len;
+        self.ensureActive(sector_end);
+        if (sector_start < prev_active) {
+            @memset(self.storage[sector_start..prev_active], 0xFF);
+        }
+    } else {
+        @memset(self.storage[sector_start..sector_end], 0xFF);
+    }
     self.dirty = true;
 }
 
 fn arrayRead(self: *const Pflash, offset: u64, size: u8) u64 {
     if (offset + size > self.storage.len) return 0;
     const start: usize = @intCast(offset);
+    if (start >= self.active_len) return erasedWord(size);
     var value: u64 = 0;
-    @memcpy(std.mem.asBytes(&value)[0..size], self.storage[start .. start + size]);
+    if (start + size <= self.active_len) {
+        @memcpy(std.mem.asBytes(&value)[0..size], self.storage[start .. start + size]);
+    } else {
+        const dest = std.mem.asBytes(&value);
+        for (0..size) |i| {
+            const idx = start + i;
+            dest[i] = if (idx < self.active_len) self.storage[idx] else 0xFF;
+        }
+    }
     return std.mem.littleToNative(u64, value);
 }
 
@@ -446,4 +504,35 @@ test "writes beyond the bank are ignored" {
     flash.write(bank.len, 4, dual(Cmd.WORD_PROGRAM));
     try testing.expectEqual(@as(u8, 0), flash.wcycle);
     try testing.expectEqual(@as(u64, 0), flash.read(bank.len, 4));
+}
+
+test "initLazy serves erased 0xFF beyond active_len and expands on program" {
+    const bank = try testing.allocator.alloc(u8, 4 * SECTOR_SIZE);
+    defer testing.allocator.free(bank);
+    @memset(bank, 0x00);
+    @memset(bank[0..SECTOR_SIZE], 0xAA);
+
+    var flash = Pflash.initLazy(bank, SECTOR_SIZE);
+    try testing.expectEqual(@as(usize, SECTOR_SIZE), flash.activeBytes().len);
+    // Reading inside active prefix returns stored bytes.
+    try testing.expectEqual(@as(u64, 0xAAAA_AAAA), flash.read(0, 4));
+    // Reading past active_len returns erased 0xFF without touching zeroed tail.
+    try testing.expectEqual(@as(u64, 0xFFFF_FFFF), flash.read(2 * SECTOR_SIZE, 4));
+    try testing.expectEqual(@as(u8, 0x00), bank[2 * SECTOR_SIZE]);
+
+    // CFI still reports the full 4-sector bank geometry.
+    flash.write(0, 4, dual(Cmd.CFI_QUERY));
+    try testing.expectEqual(@as(u64, 0x0003_0003), flash.read(0x2D * 4, 4));
+    flash.write(0, 4, dual(Cmd.READ_ARRAY));
+
+    // Programming in sector 2 expands active_len through sector 2 (leaving sector 3 untouched).
+    const off: u64 = 2 * SECTOR_SIZE + 0x20;
+    flash.write(off, 4, dual(Cmd.WORD_PROGRAM));
+    flash.write(off, 4, 0x1234_5678);
+    flash.write(0, 4, dual(Cmd.READ_ARRAY));
+    try testing.expectEqual(@as(usize, 3 * SECTOR_SIZE), flash.active_len);
+    try testing.expectEqual(@as(u64, 0x1234_5678), flash.read(off, 4));
+    try testing.expectEqual(@as(u8, 0xFF), bank[SECTOR_SIZE]);
+    try testing.expectEqual(@as(u8, 0xFF), bank[2 * SECTOR_SIZE]);
+    try testing.expectEqual(@as(u8, 0x00), bank[3 * SECTOR_SIZE]);
 }

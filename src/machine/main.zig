@@ -489,11 +489,14 @@ pub const Machine = struct {
     ram_overlay_ranges: [2]RamOverlayRange = undefined,
     ram_overlay_count: u8 = 0,
 
-    /// Pflash CODE region (UEFI firmware, host-mapped).
+    /// Pflash CODE region (UEFI firmware, host-mapped active prefix).
     pflash_code: ?[]align(4096) u8 = null,
+    pflash_code_mapped_len: usize = 0,
 
-    /// Pflash VARS region (UEFI variables, host-mapped).
-    pflash_vars: ?[]align(4096) u8 = null,
+    /// Pflash VARS backing store (64 MiB host VA; only `[0..pflash_vars_mapped_len)`
+    /// is faulted and mapped into HVF so untouched tail pages stay zero-cost).
+    pflash_vars: ?[]align(std.heap.page_size_min) u8 = null,
+    pflash_vars_mapped_len: usize = 0,
     /// CFI command interface over `pflash_vars`; the firmware's variable
     /// driver programs the store through it.
     vars_flash: ?Pflash = null,
@@ -1532,7 +1535,14 @@ pub const Machine = struct {
             vm.destroy();
             self.hv_vm = null;
         }
-
+        if (self.pflash_vars) |vars| {
+            std.posix.munmap(vars);
+            self.pflash_vars = null;
+        }
+        self.pflash_code = null;
+        self.pflash_code_mapped_len = 0;
+        self.pflash_vars_mapped_len = 0;
+        self.vars_flash = null;
         self.ram = null;
     }
 
@@ -1713,9 +1723,11 @@ pub const Machine = struct {
 
         // UEFI variable store (firmware boots): the mapping is not part
         // of guest RAM, so vars written since boot would otherwise be
-        // lost on restore. Trailing erased flash (0xFF) is trimmed.
-        if (self.pflash_vars) |vars| {
-            try builder.section("pflash_vars", vars[0..trimErasedFlash(vars)]);
+        // lost on restore. Scan only the materialized prefix so untouched
+        // tail pages are never faulted, and trim trailing erased flash (0xFF).
+        if (self.vars_flash) |*flash| {
+            const active = flash.activeBytes();
+            try builder.section("pflash_vars", active[0..trimErasedFlash(active)]);
         }
 
         return try builder.finish();
@@ -2105,12 +2117,20 @@ pub const Machine = struct {
         }
 
         // UEFI variable store: what the guest programmed since boot,
-        // with the trimmed tail reading back as erased flash.
+        // materializing only the active var-store prefix (tail stays lazy 0xFF).
         if (reader.section("pflash_vars")) |data| {
             const vars = self.pflash_vars orelse return error.BadImage;
             if (data.len > vars.len) return error.BadImage;
+            const target_active = pflashVarsActiveSize(data.len);
             @memcpy(vars[0..data.len], data);
-            @memset(vars[data.len..], 0xFF);
+            if (data.len < target_active) {
+                @memset(vars[data.len..target_active], 0xFF);
+            }
+            if (self.vars_flash) |*flash| {
+                flash.active_len = target_active;
+                flash.dirty = false;
+            }
+            try self.syncPflashVarsMapping(target_active, hypervisor.MEM_READ);
         }
 
         // Secondary vCPUs: each captured CPU gets its own thread (HVF
@@ -2955,6 +2975,16 @@ pub const Machine = struct {
             return;
         }
 
+        // UEFI code flash tail (unmapped erased 0xFF region and RO write ignore)
+        const code_end = MemoryLayout.PFLASH_CODE_BASE + MemoryLayout.PFLASH_CODE_SIZE;
+        if (addr >= MemoryLayout.PFLASH_CODE_BASE and addr < code_end) {
+            if (!is_write and srt != 31) {
+                try vcpu.setReg(@fromBackingInt(@intCast(srt)), Pflash.erasedWord(size));
+            }
+            try advanceMmioPC(vcpu, info, access.pc);
+            return;
+        }
+
         // UEFI variable store flash (CFI command interface)
         const vars_end = MemoryLayout.PFLASH_VARS_BASE + MemoryLayout.PFLASH_VARS_SIZE;
         if (addr >= MemoryLayout.PFLASH_VARS_BASE and addr < vars_end) {
@@ -3453,119 +3483,135 @@ pub const Machine = struct {
         return .{ .fd = file.handle, .memory_offset = offset, .size = size };
     }
 
-    fn mapPflashRegions(self: *Machine, vm: *hypervisor.VM) !void {
-        // Map CODE region (read-execute for firmware). Use a MAP_PRIVATE file
-        // overlay directly over the anonymous bank so full-size firmware images
-        // (e.g. 64 MiB QEMU_EFI.fd) avoid both eager 64 MiB memset(0xFF) and a
-        // 64 MiB host copy; only any trailing tail past firmware_size is erased.
-        var code_filled: usize = 0;
-        if (self.config.firmware_path) |firmware_path| {
-            log.info("loading firmware: {s}", .{firmware_path});
-            const file = try std.Io.Dir.cwd().openFile(global.io(), firmware_path, .{});
-            defer file.close(global.io());
-            const stat = try file.stat(global.io());
-            if (stat.size > MemoryLayout.PFLASH_CODE_SIZE) {
-                log.err("firmware too large: {} bytes (max {})", .{
-                    stat.size, MemoryLayout.PFLASH_CODE_SIZE,
-                });
-                return error.FirmwareTooLarge;
-            }
-            const firmware_size: usize = @intCast(stat.size);
-            if (firmware_size > 0) {
-                const overlays = [_]hypervisor.FileOverlay{.{
-                    .fd = file.handle,
-                    .memory_offset = 0,
-                    .size = firmware_size,
-                }};
-                self.pflash_code = try vm.mapWithFileOverlays(
-                    MemoryLayout.PFLASH_CODE_BASE,
-                    MemoryLayout.PFLASH_CODE_SIZE,
-                    hypervisor.MEM_READ_EXEC,
-                    &overlays,
-                );
-                code_filled = firmware_size;
-            } else {
-                self.pflash_code = try vm.map(
-                    MemoryLayout.PFLASH_CODE_BASE,
-                    MemoryLayout.PFLASH_CODE_SIZE,
-                    hypervisor.MEM_READ_EXEC,
-                );
-            }
-            log.info("mapped firmware: {} bytes at 0x{x}", .{
-                firmware_size, MemoryLayout.PFLASH_CODE_BASE,
-            });
-        } else {
-            self.pflash_code = try vm.map(
-                MemoryLayout.PFLASH_CODE_BASE,
-                MemoryLayout.PFLASH_CODE_SIZE,
-                hypervisor.MEM_READ_EXEC,
-            );
-        }
-        log.debug("mapped pflash CODE: 0x{x} - 0x{x}", .{
-            MemoryLayout.PFLASH_CODE_BASE,
-            MemoryLayout.PFLASH_CODE_BASE + MemoryLayout.PFLASH_CODE_SIZE,
-        });
+    /// Minimum active pflash VARS prefix (768 KiB = 3 sectors: EDK2's variable
+    /// store + FTW working + FTW spare). Avoids faulting 63+ MiB of erased tail.
+    const PFLASH_VARS_MIN_ACTIVE_BYTES: usize = 3 * Pflash.SECTOR_SIZE;
 
-        // Map VARS region read-only: guest reads hit memory directly while
-        // writes trap into the CFI command interface (see pflash.zig).
-        const vars_filled = try self.mapPflashVars(vm);
-        log.debug("mapped pflash VARS: 0x{x} - 0x{x}", .{
-            MemoryLayout.PFLASH_VARS_BASE,
-            MemoryLayout.PFLASH_VARS_BASE + MemoryLayout.PFLASH_VARS_SIZE,
-        });
-
-        erasePflashSlices(
-            self.pflash_code.?[code_filled..],
-            self.pflash_vars.?[vars_filled..],
-        );
-        self.vars_flash = Pflash.init(self.pflash_vars.?);
+    fn pflashVarsActiveSize(loaded_bytes: usize) usize {
+        const wanted = @max(loaded_bytes, PFLASH_VARS_MIN_ACTIVE_BYTES);
+        const aligned = std.mem.alignForward(usize, wanted, Pflash.SECTOR_SIZE);
+        return @min(aligned, MemoryLayout.PFLASH_VARS_SIZE);
     }
 
-    fn mapPflashVars(self: *Machine, vm: *hypervisor.VM) !usize {
-        if (self.config.vars_path) |vars_path| {
-            const existing = std.Io.Dir.cwd().openFile(global.io(), vars_path, .{}) catch |err| {
-                if (err != error.FileNotFound) return err;
-                // No user vars file yet: overlay the read-only bundled template
-                // via MAP_PRIVATE if present (never truncated by persistVars).
-                if (try self.mapBundledVarsTemplate(vm)) |filled| {
-                    log.info("initialized UEFI vars from bundled template", .{});
-                    return filled;
-                }
-                self.pflash_vars = try vm.map(
-                    MemoryLayout.PFLASH_VARS_BASE,
-                    MemoryLayout.PFLASH_VARS_SIZE,
-                    hypervisor.MEM_READ,
-                );
-                log.info("UEFI vars file not found, starting erased: {s}", .{vars_path});
-                return 0;
-            };
-            defer existing.close(global.io());
+    fn mapPflashRegions(self: *Machine, vm: *hypervisor.VM) !void {
+        try self.mapPflashCode(vm);
+        try self.mapPflashVars(vm);
+    }
 
-            // Existing user vars_path may be truncated by persistVars(), so
-            // read into anonymous memory instead of MAP_PRIVATE-mapping it,
-            // while skipping the redundant memset(0xFF) over the loaded prefix.
-            self.pflash_vars = try vm.map(
-                MemoryLayout.PFLASH_VARS_BASE,
-                MemoryLayout.PFLASH_VARS_SIZE,
-                hypervisor.MEM_READ,
-            );
-            const pflash_vars = self.pflash_vars.?;
-            const stat = try existing.stat(global.io());
-            const vars_size: usize = @intCast(@min(stat.size, pflash_vars.len));
-            const bytes_read = try existing.readPositionalAll(global.io(), pflash_vars[0..vars_size], 0);
-            log.info("loaded UEFI vars: {} bytes from {s}", .{ bytes_read, vars_path });
-            return bytes_read;
+    fn mapPflashCode(self: *Machine, vm: *hypervisor.VM) !void {
+        // Map only the populated page-aligned firmware prefix via MAP_PRIVATE
+        // overlay; unmapped tail reads trap and return erased flash (0xFF)
+        // without faulting or memsetting ~61 MiB of unused bank space.
+        self.pflash_code = null;
+        self.pflash_code_mapped_len = 0;
+        const firmware_path = self.config.firmware_path orelse return;
+
+        log.info("loading firmware: {s}", .{firmware_path});
+        const file = try std.Io.Dir.cwd().openFile(global.io(), firmware_path, .{});
+        defer file.close(global.io());
+        const stat = try file.stat(global.io());
+        if (stat.size > MemoryLayout.PFLASH_CODE_SIZE) {
+            log.err("firmware too large: {} bytes (max {})", .{
+                stat.size, MemoryLayout.PFLASH_CODE_SIZE,
+            });
+            return error.FirmwareTooLarge;
+        }
+        const firmware_size: usize = @intCast(stat.size);
+        if (firmware_size == 0) return;
+
+        const mapped_size = @min(
+            std.mem.alignForward(usize, firmware_size, std.heap.pageSize()),
+            MemoryLayout.PFLASH_CODE_SIZE,
+        );
+        const overlays = [_]hypervisor.FileOverlay{.{
+            .fd = file.handle,
+            .memory_offset = 0,
+            .size = firmware_size,
+        }};
+        const code = try vm.mapWithFileOverlays(
+            MemoryLayout.PFLASH_CODE_BASE,
+            mapped_size,
+            hypervisor.MEM_READ_EXEC,
+            &overlays,
+        );
+        if (firmware_size < mapped_size) {
+            @memset(code[firmware_size..mapped_size], 0xFF);
+        }
+        self.pflash_code = code;
+        self.pflash_code_mapped_len = mapped_size;
+        log.info("mapped firmware: {} bytes ({} KiB active) at 0x{x}", .{
+            firmware_size,
+            mapped_size / 1024,
+            MemoryLayout.PFLASH_CODE_BASE,
+        });
+    }
+
+    fn mapPflashVars(self: *Machine, vm: *hypervisor.VM) !void {
+        // Reserve the 64 MiB bank VA anonymously without touching tail pages.
+        // Only the active var-store prefix is mapped into HVF so startup avoids
+        // faulting 63+ MiB and hv_vm_protect only walks the active pages.
+        const vars = try std.posix.mmap(
+            null,
+            MemoryLayout.PFLASH_VARS_SIZE,
+            .{ .READ = true, .WRITE = true },
+            .{ .TYPE = .PRIVATE, .ANONYMOUS = true },
+            -1,
+            0,
+        );
+        self.pflash_vars = vars;
+        self.pflash_vars_mapped_len = 0;
+
+        // Snapshot restore populates pflash_vars from the snapshot image; skip
+        // disk reads and flash erasing here.
+        if (self.config.restore_path != null) {
+            self.vars_flash = Pflash.initLazy(vars, 0);
+            return;
         }
 
-        self.pflash_vars = try vm.map(
+        const vars_filled = try self.loadPflashVarsInitial(vars);
+        const active_len = pflashVarsActiveSize(vars_filled);
+        if (vars_filled < active_len) {
+            erasePflashSlices(&.{}, vars[vars_filled..active_len]);
+        }
+        try vm.mapExisting(
+            vars[0..active_len],
             MemoryLayout.PFLASH_VARS_BASE,
-            MemoryLayout.PFLASH_VARS_SIZE,
             hypervisor.MEM_READ,
         );
-        return 0;
+        self.pflash_vars_mapped_len = active_len;
+        self.vars_flash = Pflash.initLazy(vars, active_len);
+        log.debug("mapped pflash VARS active prefix: 0x{x} + {} KiB", .{
+            MemoryLayout.PFLASH_VARS_BASE,
+            active_len / 1024,
+        });
     }
 
-    fn mapBundledVarsTemplate(self: *Machine, vm: *hypervisor.VM) !?usize {
+    fn loadPflashVarsInitial(self: *Machine, vars: []align(std.heap.page_size_min) u8) !usize {
+        const vars_path = self.config.vars_path orelse return 0;
+        const existing = std.Io.Dir.cwd().openFile(global.io(), vars_path, .{}) catch |err| {
+            if (err != error.FileNotFound) return err;
+            if (try self.overlayBundledVarsTemplate(vars)) |filled| {
+                log.info("initialized UEFI vars from bundled template", .{});
+                return filled;
+            }
+            log.info("UEFI vars file not found, starting erased: {s}", .{vars_path});
+            return 0;
+        };
+        defer existing.close(global.io());
+
+        // User vars_path may be truncated by persistVars(), so read into
+        // anonymous memory instead of MAP_PRIVATE-mapping it.
+        const stat = try existing.stat(global.io());
+        const vars_size: usize = @intCast(@min(stat.size, vars.len));
+        const bytes_read = try existing.readPositionalAll(global.io(), vars[0..vars_size], 0);
+        log.info("loaded UEFI vars: {} bytes from {s}", .{ bytes_read, vars_path });
+        return bytes_read;
+    }
+
+    fn overlayBundledVarsTemplate(
+        self: *Machine,
+        vars: []align(std.heap.page_size_min) u8,
+    ) !?usize {
         assert(self.config.isFirmwareBoot());
         const firmware_path = self.config.firmware_path orelse return null;
         const firmware_dir = std.fs.path.dirname(firmware_path) orelse return null;
@@ -3579,31 +3625,49 @@ pub const Machine = struct {
         defer file.close(global.io());
 
         const stat = try file.stat(global.io());
-        const template_size: usize = @intCast(@min(stat.size, MemoryLayout.PFLASH_VARS_SIZE));
+        const template_size: usize = @intCast(@min(stat.size, vars.len));
         if (template_size > 0) {
-            const overlays = [_]hypervisor.FileOverlay{.{
-                .fd = file.handle,
-                .memory_offset = 0,
-                .size = template_size,
-            }};
-            self.pflash_vars = try vm.mapWithFileOverlays(
-                MemoryLayout.PFLASH_VARS_BASE,
-                MemoryLayout.PFLASH_VARS_SIZE,
-                hypervisor.MEM_READ,
-                &overlays,
+            const mapped = try std.posix.mmap(
+                vars.ptr,
+                template_size,
+                .{ .READ = true, .WRITE = true },
+                .{ .TYPE = .PRIVATE, .FIXED = true },
+                file.handle,
+                0,
             );
-        } else {
-            self.pflash_vars = try vm.map(
-                MemoryLayout.PFLASH_VARS_BASE,
-                MemoryLayout.PFLASH_VARS_SIZE,
-                hypervisor.MEM_READ,
-            );
+            assert(mapped.ptr == vars.ptr);
         }
         return template_size;
     }
 
+    /// Keep the HVF guest mapping of `pflash_vars` in sync with `target_len`.
+    fn syncPflashVarsMapping(
+        self: *Machine,
+        target_len: usize,
+        flags: hypervisor.MemoryFlags,
+    ) !void {
+        const vm = self.hv_vm orelse return;
+        const vars = self.pflash_vars orelse return;
+        assert(target_len <= vars.len);
+        assert(target_len % Pflash.SECTOR_SIZE == 0);
+        if (target_len == self.pflash_vars_mapped_len) {
+            if (target_len > 0) {
+                try vm.protect(MemoryLayout.PFLASH_VARS_BASE, target_len, flags);
+            }
+            return;
+        }
+        if (self.pflash_vars_mapped_len > 0) {
+            try vm.unmap(MemoryLayout.PFLASH_VARS_BASE, self.pflash_vars_mapped_len);
+            self.pflash_vars_mapped_len = 0;
+        }
+        if (target_len > 0) {
+            try vm.mapExisting(vars[0..target_len], MemoryLayout.PFLASH_VARS_BASE, flags);
+            self.pflash_vars_mapped_len = target_len;
+        }
+    }
+
     /// Route a guest access to the VARS flash bank through the CFI device and
-    /// keep the guest mapping in step with its array/command mode.
+    /// keep only the active var-store HVF mapping in step with array/command mode.
     fn handlePflashVarsMmio(
         self: *Machine,
         vcpu: *hypervisor.Vcpu,
@@ -3613,14 +3677,19 @@ pub const Machine = struct {
         const flash = &(self.vars_flash orelse return);
         const offset = addr - MemoryLayout.PFLASH_VARS_BASE;
         if (access.is_write) {
-            const value = if (access.srt == 31) 0 else try vcpu.getReg(@fromBackingInt(@intCast(access.srt)));
+            const value = if (access.srt == 31)
+                0
+            else
+                try vcpu.getReg(@fromBackingInt(@intCast(access.srt)));
             const trapped_reads = flash.readsTrap();
             flash.write(offset, access.size, value);
-            if (flash.readsTrap() != trapped_reads) {
-                const flags: hypervisor.MemoryFlags = if (flash.readsTrap()) .{} else hypervisor.MEM_READ;
+            const flags: hypervisor.MemoryFlags = if (flash.readsTrap()) .{} else hypervisor.MEM_READ;
+            if (flash.active_len > self.pflash_vars_mapped_len) {
+                try self.syncPflashVarsMapping(flash.active_len, flags);
+            } else if (flash.readsTrap() != trapped_reads and self.pflash_vars_mapped_len > 0) {
                 try self.hv_vm.?.protect(
                     MemoryLayout.PFLASH_VARS_BASE,
-                    MemoryLayout.PFLASH_VARS_SIZE,
+                    self.pflash_vars_mapped_len,
                     flags,
                 );
             }
@@ -3630,11 +3699,15 @@ pub const Machine = struct {
         }
     }
 
-    /// Write the variable store back to `vars_path` when the guest changed it.
+    /// Write the trimmed active variable store back to `vars_path` when changed.
     fn persistVars(self: *Machine) void {
         const vars_path = self.config.vars_path orelse return;
         const flash = &(self.vars_flash orelse return);
         if (!flash.dirty) return;
+
+        const active = flash.activeBytes();
+        const trimmed_len = trimErasedFlash(active);
+        const payload = active[0..trimmed_len];
 
         const io = global.io();
         const file = std.Io.Dir.cwd().createFile(io, vars_path, .{}) catch |err| {
@@ -3642,12 +3715,12 @@ pub const Machine = struct {
             return;
         };
         defer file.close(io);
-        file.writePositionalAll(io, flash.storage, 0) catch |err| {
+        file.writePositionalAll(io, payload, 0) catch |err| {
             log.err("cannot write UEFI vars {s}: {}", .{ vars_path, err });
             return;
         };
         flash.dirty = false;
-        log.info("saved UEFI vars: {} bytes to {s}", .{ flash.storage.len, vars_path });
+        log.info("saved UEFI vars: {} bytes to {s}", .{ payload.len, vars_path });
     }
 
     fn erasePflashSlices(code: []u8, vars: []u8) void {
@@ -6819,4 +6892,44 @@ test "publishFirmwareBootConfig publishes zero boot wait, disables net/shell, an
         try testing.expect(hw.fw_cfg.findFile("opt/org.tianocore/IPv4PXESupport") == null);
         try testing.expect(hw.fw_cfg.findFile("bootorder") == null);
     }
+}
+
+test "persistVars trims erased tail and avoids scanning beyond active_len" {
+    const testing = std.testing;
+    const io = global.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const dir_path = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
+    defer testing.allocator.free(dir_path);
+    const vars_path = try std.fs.path.join(testing.allocator, &.{ dir_path, "vars.fd" });
+    defer testing.allocator.free(vars_path);
+
+    const bank = try testing.allocator.alloc(u8, 4 * Pflash.SECTOR_SIZE);
+    defer testing.allocator.free(bank);
+    // Keep sectors 2..3 zeroed (simulating untouched lazy tail); active_len covers sectors 0..1.
+    @memset(bank, 0x00);
+    @memset(bank[0 .. 2 * Pflash.SECTOR_SIZE], 0xFF);
+    @memcpy(bank[0..8], "UEFIVARS");
+
+    const hw = try Machine.init(testing.allocator, .{
+        .firmware_path = "/path/to/QEMU_EFI.fd",
+        .vars_path = vars_path,
+    });
+    defer hw.deinit();
+    hw.vars_flash = Pflash.initLazy(bank, 2 * Pflash.SECTOR_SIZE);
+    hw.vars_flash.?.dirty = true;
+
+    hw.persistVars();
+    try testing.expect(!hw.vars_flash.?.dirty);
+
+    const saved = try tmp.dir.openFile(io, "vars.fd", .{});
+    defer saved.close(io);
+    const stat = try saved.stat(io);
+    try testing.expectEqual(@as(u64, 8), stat.size);
+    var read_back: [8]u8 = undefined;
+    try testing.expectEqual(@as(usize, 8), try saved.readPositionalAll(io, &read_back, 0));
+    try testing.expectEqualStrings("UEFIVARS", &read_back);
+    // Untouched tail beyond active_len was never modified.
+    try testing.expectEqual(@as(u8, 0x00), bank[2 * Pflash.SECTOR_SIZE]);
 }
