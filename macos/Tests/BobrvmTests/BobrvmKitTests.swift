@@ -1075,6 +1075,34 @@ final class BobrvmKitTests: XCTestCase {
         let unsafeUserData = LinuxCloudInitBuilder.generateUserData(config: unsafeCfg)
         XCTAssertFalse(unsafeUserData.contains("$(id)"))
         XCTAssertTrue(unsafeUserData.contains("\"$1\" || true', _, '/mnt/shared'"))
+
+        // Distro-appropriate shell selection: Alpine uses /bin/ash, bash distros use /bin/bash, nil omits shell.
+        XCTAssertEqual(OSProvisionPreset.alpineAgentOS.defaultLoginShell, "/bin/ash")
+        XCTAssertEqual(OSProvisionPreset.ubuntuARM64.defaultLoginShell, "/bin/bash")
+        XCTAssertEqual(OSProvisionPreset.fedoraARM64.defaultLoginShell, "/bin/bash")
+        XCTAssertEqual(OSProvisionPreset.debianTrixieARM64.defaultLoginShell, "/bin/bash")
+
+        let alpineUserData = LinuxCloudInitBuilder.generateUserData(
+            config: LinuxCloudInitConfig(
+                instanceID: "alpine-1",
+                hostname: "qa-alpine",
+                username: "qatest",
+                shell: OSProvisionPreset.alpineAgentOS.defaultLoginShell
+            )
+        )
+        XCTAssertTrue(alpineUserData.contains("    shell: '/bin/ash'\n"))
+        XCTAssertFalse(alpineUserData.contains("/bin/bash"))
+
+        let ubuntuUserData = LinuxCloudInitBuilder.generateUserData(
+            config: LinuxCloudInitConfig(
+                instanceID: "ubuntu-1",
+                hostname: "qa-ubuntu",
+                username: "dev",
+                shell: OSProvisionPreset.ubuntuARM64.defaultLoginShell
+            )
+        )
+        XCTAssertTrue(ubuntuUserData.contains("    shell: '/bin/bash'\n"))
+        XCTAssertFalse(unsafeUserData.contains("    shell:"))
     }
 
     func testSmartNetworkingDefaultAndTerminalWindowRouting() {

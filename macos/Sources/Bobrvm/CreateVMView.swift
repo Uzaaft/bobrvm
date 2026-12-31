@@ -1379,6 +1379,7 @@ struct CreateVMView: View {
                         instanceID: "bobrvm-\(vmID.uuidString.prefix(8).lowercased())",
                         hostname: sanitizedHost,
                         username: sanitizedUser,
+                        shell: selectedPreset.defaultLoginShell,
                         password: linuxPassword.isEmpty ? nil : linuxPassword,
                         sshAuthorizedKeys: sshKeys,
                         enableSharedFolder: backend == .hypervisor && !sharedFolderPath.isEmpty,

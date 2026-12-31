@@ -53,6 +53,7 @@ pub const Distro = struct {
     default_disk_gb: u32,
     mesa_opengl43_ready: bool,
     terminal_only_default: bool,
+    default_shell: ?[]const u8 = "/bin/bash",
     cloud: ?ImageSpec = null,
     iso: ?ImageSpec = null,
 
@@ -254,6 +255,7 @@ pub const catalog = [_]Distro{
         .default_disk_gb = 16,
         .mesa_opengl43_ready = false,
         .terminal_only_default = true,
+        .default_shell = "/bin/ash",
         .cloud = .{
             .kind = .cloud_qcow2,
             .url = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/cloud/alpine-3.21.10-aarch64-uefi-cloudinit-r0.qcow2",
@@ -731,7 +733,11 @@ test "distro: catalog covers all major ARM64 distros and resolves aliases" {
     try std.testing.expectEqualStrings("debian-12", find("bookworm").?.id);
     try std.testing.expectEqualStrings("arch", find("archlinux").?.id);
     try std.testing.expectEqualStrings("nixos", find("nix").?.id);
-    try std.testing.expectEqualStrings("alpine", find("alpine-linux").?.id);
+    const alpine = find("alpine-linux").?;
+    try std.testing.expectEqualStrings("alpine", alpine.id);
+    try std.testing.expectEqualStrings("/bin/ash", alpine.default_shell.?);
+    try std.testing.expectEqualStrings("/bin/bash", ubuntu.default_shell.?);
+    try std.testing.expectEqualStrings("/bin/bash", fedora.default_shell.?);
     try std.testing.expectEqualStrings("opensuse", find("tumbleweed").?.id);
     try std.testing.expectEqual(@as(?*const Distro, null), find("nonexistent-os"));
 

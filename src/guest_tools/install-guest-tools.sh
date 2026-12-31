@@ -138,7 +138,12 @@ install_packages() {
         fi
     elif has_cmd apk; then
         log "Detected apk package manager"
-        apk add --no-cache qemu-guest-agent || true
+        if has_cmd doas || [ -d /etc/doas.d ]; then
+            mkdir -p /etc/doas.d
+            printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
+            chmod 0640 /etc/doas.d/bobrvm.conf || true
+        fi
+        apk add --no-cache qemu-guest-agent sudo || apk add --no-cache qemu-guest-agent || true
         enable_service qemu-guest-agent
     else
         log "No supported package manager found; skipping package installation"

@@ -39,6 +39,8 @@ pub const CloudInitConfig = struct {
     instance_id: []const u8,
     hostname: []const u8,
     username: []const u8,
+    /// Login shell path (e.g. "/bin/bash", "/bin/ash"). When null, cloud-init uses distro default.
+    shell: ?[]const u8 = null,
     /// Plaintext password for initial login; omit for SSH-key-only login.
     password: ?[]const u8 = null,
     ssh_authorized_keys: []const []const u8 = &.{},
@@ -115,7 +117,12 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
     try appendYamlSingleQuoted(&out, alloc, cfg.username);
     try out.appendSlice(alloc, "\n    groups: [sudo, wheel, adm, video, render]\n");
     try out.appendSlice(alloc, "    sudo: ALL=(ALL) NOPASSWD:ALL\n");
-    try out.appendSlice(alloc, "    shell: /bin/bash\n");
+    if (cfg.shell) |shell_path| {
+        try validateMountPoint(shell_path);
+        try out.appendSlice(alloc, "    shell: ");
+        try appendYamlSingleQuoted(&out, alloc, shell_path);
+        try out.append(alloc, '\n');
+    }
     try out.appendSlice(alloc, "    lock_passwd: ");
     try out.appendSlice(alloc, if (cfg.password != null) "false\n" else "true\n");
 
@@ -707,6 +714,38 @@ test "cloud_init: rejects invalid usernames and hostnames" {
     });
     defer alloc.free(safe_user);
     try std.testing.expect(std.mem.indexOf(u8, safe_user, "\"$1\" || true', _, '/mnt/host-share'") != null);
+}
+
+test "cloud_init: selects distro-appropriate shell for Alpine vs bash distros" {
+    const alloc = std.testing.allocator;
+
+    const alpine_user = try generateUserData(alloc, .{
+        .instance_id = "alpine-1",
+        .hostname = "qa-alpine",
+        .username = "qatest",
+        .shell = "/bin/ash",
+    });
+    defer alloc.free(alpine_user);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_user, "shell: '/bin/ash'\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_user, "/bin/bash") == null);
+
+    const ubuntu_user = try generateUserData(alloc, .{
+        .instance_id = "ubuntu-1",
+        .hostname = "qa-ubuntu",
+        .username = "dev",
+        .shell = "/bin/bash",
+    });
+    defer alloc.free(ubuntu_user);
+    try std.testing.expect(std.mem.indexOf(u8, ubuntu_user, "shell: '/bin/bash'\n") != null);
+
+    const default_user = try generateUserData(alloc, .{
+        .instance_id = "default-1",
+        .hostname = "qa-default",
+        .username = "dev",
+        .shell = null,
+    });
+    defer alloc.free(default_user);
+    try std.testing.expect(std.mem.indexOf(u8, default_user, "    shell:") == null);
 }
 
 test "cloud_init: buildCloudInitIsoBytes produces valid ISO9660 + Joliet + Rock Ridge cidata image" {

@@ -977,6 +977,19 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
         self == .alpineAgentOS
     }
 
+    /// Default login shell for cloud-init provisioning (Alpine ships /bin/ash, not /bin/bash).
+    public var defaultLoginShell: String? {
+        switch self {
+        case .alpineAgentOS:
+            return "/bin/ash"
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .debianTrixieARM64,
+            .debianARM64, .archARM64, .nixosARM64, .openSUSETumbleweedARM64:
+            return "/bin/bash"
+        case .customLinux, .windows11ARM64, .macOS:
+            return nil
+        }
+    }
+
     public var supportsDirectDownload: Bool {
         isCatalogLinuxDistro
     }
@@ -2489,6 +2502,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
     public var instanceID: String
     public var hostname: String
     public var username: String
+    public var shell: String?
     public var password: String?
     public var sshAuthorizedKeys: [String]
     public var enableSharedFolder: Bool
@@ -2500,6 +2514,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
         instanceID: String,
         hostname: String,
         username: String,
+        shell: String? = nil,
         password: String? = nil,
         sshAuthorizedKeys: [String] = [],
         enableSharedFolder: Bool = true,
@@ -2510,6 +2525,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
         self.instanceID = instanceID
         self.hostname = hostname
         self.username = username
+        self.shell = shell
         self.password = password
         self.sshAuthorizedKeys = sshAuthorizedKeys
         self.enableSharedFolder = enableSharedFolder
@@ -2569,7 +2585,12 @@ public enum LinuxCloudInitBuilder {
             enable_svc qemu-guest-agent
             enable_svc spice-vdagentd
         elif has_cmd apk; then
-            apk add --no-cache qemu-guest-agent || true
+            if has_cmd doas || [ -d /etc/doas.d ]; then
+                mkdir -p /etc/doas.d
+                printf 'permit nopass :wheel\\n' >/etc/doas.d/bobrvm.conf
+                chmod 0640 /etc/doas.d/bobrvm.conf || true
+            fi
+            apk add --no-cache qemu-guest-agent sudo || apk add --no-cache qemu-guest-agent || true
             enable_svc qemu-guest-agent
         fi
     fi
@@ -2730,9 +2751,21 @@ public enum LinuxCloudInitBuilder {
             "  - name: \(yamlSingleQuoted(user))",
             "    groups: [sudo, wheel, adm, video, render]",
             "    sudo: ALL=(ALL) NOPASSWD:ALL",
-            "    shell: /bin/bash",
-            "    lock_passwd: \(hasPassword ? "false" : "true")",
         ]
+        if let rawShell = config.shell {
+            let trimmedShell = rawShell.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedShell.hasPrefix("/"),
+                !trimmedShell.contains(".."),
+                trimmedShell.utf8.allSatisfy({
+                    (0x61...0x7A).contains($0) || (0x41...0x5A).contains($0)
+                        || (0x30...0x39).contains($0) || $0 == 0x2F || $0 == 0x5F
+                        || $0 == 0x2D || $0 == 0x2E
+                })
+            {
+                lines.append("    shell: \(yamlSingleQuoted(trimmedShell))")
+            }
+        }
+        lines.append("    lock_passwd: \(hasPassword ? "false" : "true")")
 
         let trimmedKeys = config.sshAuthorizedKeys
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }

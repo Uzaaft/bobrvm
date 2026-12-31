@@ -387,6 +387,7 @@ fn provisionDistro(
                 .instance_id = instance_id,
                 .hostname = hostname,
                 .username = username,
+                .shell = d.default_shell,
                 .password = password,
                 .ssh_authorized_keys = ssh_keys,
                 .enable_shared_folder = config.shared_dir != null,
