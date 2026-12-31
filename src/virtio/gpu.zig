@@ -30,6 +30,7 @@ else
 const iosurface = @import("../gpu/iosurface.zig");
 
 pub const FrameReady = callback_binding.Binding0(void);
+pub const FenceWake = callback_binding.Binding0(void);
 
 /// Set by BOBRVM_TRACE_GPU=1 (0 = unchecked, 1 = on, 2 = off).
 var trace_commands = std.atomic.Value(u8).init(0);
@@ -40,6 +41,12 @@ var trace_commands = std.atomic.Value(u8).init(0);
 const gpu_venus = @import("build_options").gpu_venus;
 const venus = if (gpu_venus) @import("../gpu/venus.zig") else struct {
     pub const Host = struct { initialized: bool = false };
+    pub const FenceEvent = struct {
+        ctx_id: u32,
+        ring_idx: u32,
+        fence_id: u64,
+        per_context: bool,
+    };
     pub const CAPSET_VENUS: u32 = 4;
     pub const iovec = extern struct { base: ?[*]u8, len: usize };
     pub const BLOB_MEM_GUEST: u32 = 1;
@@ -132,6 +139,29 @@ pub const CtrlHeader = extern struct {
 /// FLAG_FENCE: the driver requests a fence; the response must carry
 /// the fence_id back with FLAG_FENCE set.
 pub const FLAG_FENCE: u32 = 1 << 0;
+/// FLAG_INFO_RING_IDX: per-context timeline fence identified by (ctx_id, ring_idx).
+pub const FLAG_INFO_RING_IDX: u32 = 1 << 1;
+
+const PendingFence = struct {
+    head: u16,
+    written: u32,
+    fence_id: u64,
+    ctx_id: u32,
+    ring_idx: u32,
+    per_context: bool,
+};
+
+const FenceRequest = struct {
+    fence_id: u64,
+    ctx_id: u32,
+    ring_idx: u32,
+    per_context: bool,
+};
+
+const CommandOutcome = struct {
+    written: u32,
+    venus_fence: ?FenceRequest = null,
+};
 
 /// Rectangle.
 pub const Rect = extern struct {
@@ -752,6 +782,20 @@ pub const Gpu = struct {
     /// Host-only virglrenderer mappings opened on demand for HOST3D scanout blobs.
     venus_scanout_maps: std.AutoHashMap(u32, HostBlobMap),
 
+    /// Async Venus fence retirement: commands with FLAG_FENCE on a Venus
+    /// context defer their used-ring completion until virglrenderer retires
+    /// the fence via write_context_fence / write_fence.
+    venus_fence_slot: ?usize = null,
+    pending_fences: std.ArrayListUnmanaged(PendingFence) = .empty,
+    retired_events_mutex: std.Io.Mutex = .init,
+    retired_events: std.ArrayListUnmanaged(venus.FenceEvent) = .empty,
+    pending_fence_count: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    fence_wake: ?FenceWake = null,
+    fence_thread: ?std.Thread = null,
+    fence_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    fence_poll_mutex: std.Io.Mutex = .init,
+    fence_poll_cond: std.Io.Condition = .init,
+
     /// Hardware cursor state, set via the cursor virtqueue (UPDATE_CURSOR/
     /// MOVE_CURSOR) — separate from the main scanout entirely. The guest
     /// compositor draws the mouse pointer as a cursor plane, not into the
@@ -858,13 +902,14 @@ pub const Gpu = struct {
 
         assert(gpu.transport.device_id == 16);
 
-        // Bring up the Venus host (once) if the backend is compiled in. On
+        // Bring up the Venus host (refcounted) if the backend is compiled in. On
         // failure we simply don't advertise a usable venus capset — the guest
         // falls back to the legacy virgl path.
         if (comptime gpu_venus) {
             if (virgl_active) {
-                if (venus.ensureHost()) |h| {
+                if (venus.acquireHost()) |h| {
                     gpu.venus_host = h.*;
+                    gpu.venus_fence_slot = venus.registerFenceListener(onVenusFenceEvent, gpu);
                     log.info("venus GPU backend active (capset {d})", .{CAPSET_VENUS});
                 } else {
                     gpu.config.num_capsets = 2; // venus unavailable; VIRGL/VIRGL2 only
@@ -877,6 +922,13 @@ pub const Gpu = struct {
     }
 
     pub fn deinit(self: *Gpu) void {
+        self.stopFencePoller();
+        if (comptime gpu_venus) {
+            if (self.venus_fence_slot) |slot| {
+                venus.unregisterFenceListener(slot);
+                self.venus_fence_slot = null;
+            }
+        }
         var iter = self.resources.valueIterator();
         while (iter.next()) |res| {
             res.freePixels(self.alloc);
@@ -890,6 +942,31 @@ pub const Gpu = struct {
         self.resource3d_bytes.deinit();
         if (self.scanout3d_data.len > 0) self.alloc.free(self.scanout3d_data);
         if (self.transfer3d_staging.len > 0) self.alloc.free(self.transfer3d_staging);
+        if (comptime gpu_venus) {
+            if (self.venus_host) |*h| {
+                var sm_it = self.venus_scanout_maps.keyIterator();
+                while (sm_it.next()) |res_id| {
+                    if (!self.venus_mappings.contains(res_id.*)) {
+                        h.unmapResource(res_id.*);
+                    }
+                }
+                var map_it = self.venus_mappings.iterator();
+                while (map_it.next()) |entry| {
+                    if (self.host_visible_unmap) |unmap_fn| {
+                        unmap_fn(self.host_visible_userdata, entry.value_ptr.pa, entry.value_ptr.size);
+                    }
+                    h.unmapResource(entry.key_ptr.*);
+                }
+                var blob_it = self.venus_blobs.keyIterator();
+                while (blob_it.next()) |res_id| {
+                    h.unrefResource(res_id.*);
+                }
+                var ctx_it = self.venus_contexts.keyIterator();
+                while (ctx_it.next()) |ctx_id| {
+                    h.destroyContext(ctx_id.*);
+                }
+            }
+        }
         self.venus_contexts.deinit();
         {
             var it = self.venus_blobs.valueIterator();
@@ -902,21 +979,18 @@ pub const Gpu = struct {
             while (bit.next()) |list| list.deinit(self.alloc);
             self.blob_backing.deinit();
         }
-        if (comptime gpu_venus) {
-            if (self.venus_host) |*h| {
-                var sm_it = self.venus_scanout_maps.keyIterator();
-                while (sm_it.next()) |res_id| {
-                    if (!self.venus_mappings.contains(res_id.*)) {
-                        h.unmapResource(res_id.*);
-                    }
-                }
-            }
-        }
         self.venus_scanout_maps.deinit();
         self.venus_mappings.deinit();
+        self.pending_fences.deinit(self.alloc);
+        self.retired_events.deinit(self.alloc);
         for (&self.scanout_blob_buffers) |*buf| buf.deinit(self.alloc);
         if (self.scanout_blob_row_scratch.len > 0) self.alloc.free(self.scanout_blob_row_scratch);
-        if (comptime gpu_venus) venus.deinitHost();
+        if (comptime gpu_venus) {
+            if (self.venus_host != null) {
+                self.venus_host = null;
+                venus.releaseHost();
+            }
+        }
         self.gpu_device.deinit();
         self.transport.deinit(self.alloc);
         self.alloc.destroy(self);
@@ -1029,6 +1103,11 @@ pub const Gpu = struct {
         self.transport.reset();
         self.ctrl_last_avail = 0;
         self.cursor_last_avail = 0;
+        self.pending_fences.clearRetainingCapacity();
+        self.pending_fence_count.store(0, .release);
+        self.retired_events_mutex.lockUncancelable(global.io());
+        self.retired_events.clearRetainingCapacity();
+        self.retired_events_mutex.unlock(global.io());
     }
 
     /// Wire the host-visible memory window (Venus). `map`/`unmap` bridge host
@@ -1062,6 +1141,12 @@ pub const Gpu = struct {
     /// Set frame ready callback.
     pub fn setFrameCallback(self: *Gpu, frame_ready: FrameReady) void {
         self.frame_ready = frame_ready;
+    }
+
+    /// Set wakeup callback fired when async Venus fences need polling on the
+    /// vCPU thread (under machine_lock) to retire descriptors into the used ring.
+    pub fn setFenceWakeCallback(self: *Gpu, wake: FenceWake) void {
+        self.fence_wake = wake;
     }
 
     /// Retain host-readable pixels even when an IOSurface is available.
@@ -1324,6 +1409,193 @@ pub const Gpu = struct {
         self.processCursorQueue();
     }
 
+    /// Poll virglrenderer for retired Venus fences and complete their deferred
+    /// virtio-gpu controlq descriptors (raising the used-buffer IRQ). Called on
+    /// the vCPU thread under machine_lock via HostPoll.gpu.
+    pub fn pollFences(self: *Gpu) void {
+        if (self.pending_fences.items.len == 0) return;
+        const qc = self.transport.queues[0];
+        const memory = self.guest_memory orelse return;
+        var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
+
+        self.pollVenusHost();
+        self.retirePendingFences(&view);
+
+        if (view.commitUsed()) {
+            self.transport.signalUsedBuffer();
+        }
+        self.syncPendingFenceCount();
+    }
+
+    fn onVenusFenceEvent(userdata: ?*anyopaque, event: venus.FenceEvent) void {
+        const self: *Gpu = @ptrCast(@alignCast(userdata orelse return));
+        self.retired_events_mutex.lockUncancelable(global.io());
+        self.retired_events.append(self.alloc, event) catch {};
+        self.retired_events_mutex.unlock(global.io());
+    }
+
+    fn pollVenusHost(self: *Gpu) void {
+        if (comptime gpu_venus) {
+            if (self.venus_host) |*h| {
+                h.poll();
+                var polled_ctxs: [16]u32 = undefined;
+                var polled_n: usize = 0;
+                for (self.pending_fences.items) |pf| {
+                    if (!pf.per_context) continue;
+                    var seen = false;
+                    for (polled_ctxs[0..polled_n]) |c| {
+                        if (c == pf.ctx_id) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen and polled_n < polled_ctxs.len) {
+                        polled_ctxs[polled_n] = pf.ctx_id;
+                        polled_n += 1;
+                        h.contextPoll(pf.ctx_id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn retirePendingFences(self: *Gpu, view: *ring.QueueView) void {
+        self.retired_events_mutex.lockUncancelable(global.io());
+        if (self.retired_events.items.len == 0) {
+            self.retired_events_mutex.unlock(global.io());
+            return;
+        }
+        var local_buf: [64]venus.FenceEvent = undefined;
+        while (true) {
+            const take = @min(self.retired_events.items.len, local_buf.len);
+            if (take == 0) break;
+            @memcpy(local_buf[0..take], self.retired_events.items[0..take]);
+            const remaining = self.retired_events.items.len - take;
+            if (remaining > 0) {
+                std.mem.copyForwards(
+                    venus.FenceEvent,
+                    self.retired_events.items[0..remaining],
+                    self.retired_events.items[take..],
+                );
+            }
+            self.retired_events.items.len = remaining;
+            self.retired_events_mutex.unlock(global.io());
+
+            for (local_buf[0..take]) |ev| {
+                self.retireMatchingFences(ev, view);
+            }
+
+            self.retired_events_mutex.lockUncancelable(global.io());
+        }
+        self.retired_events_mutex.unlock(global.io());
+    }
+
+    fn retireMatchingFences(self: *Gpu, ev: venus.FenceEvent, view: *ring.QueueView) void {
+        var i: usize = 0;
+        while (i < self.pending_fences.items.len) {
+            const pf = self.pending_fences.items[i];
+            const matches = if (ev.per_context)
+                pf.per_context and pf.ctx_id == ev.ctx_id and pf.ring_idx == ev.ring_idx and pf.fence_id <= ev.fence_id
+            else
+                !pf.per_context and pf.fence_id <= ev.fence_id;
+            if (matches) {
+                view.pushUsed(pf.head, pf.written);
+                _ = self.pending_fences.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn flushContextFences(self: *Gpu, ctx_id: u32, view: ?*ring.QueueView) void {
+        var i: usize = 0;
+        while (i < self.pending_fences.items.len) {
+            const pf = self.pending_fences.items[i];
+            if (pf.ctx_id == ctx_id) {
+                if (view) |v| v.pushUsed(pf.head, pf.written);
+                _ = self.pending_fences.orderedRemove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    fn syncPendingFenceCount(self: *Gpu) void {
+        const count: u32 = @intCast(@min(self.pending_fences.items.len, std.math.maxInt(u32)));
+        self.pending_fence_count.store(count, .release);
+        if (count > 0) {
+            self.ensureFencePollerRunning();
+        }
+    }
+
+    fn ensureFencePollerRunning(self: *Gpu) void {
+        if (self.fence_wake == null) return;
+        if (self.fence_thread == null and !self.fence_stop.load(.acquire)) {
+            self.fence_thread = std.Thread.spawn(.{}, fencePollerMain, .{self}) catch null;
+        }
+        self.fence_poll_mutex.lockUncancelable(global.io());
+        self.fence_poll_cond.signal(global.io());
+        self.fence_poll_mutex.unlock(global.io());
+    }
+
+    fn stopFencePoller(self: *Gpu) void {
+        self.fence_stop.store(true, .release);
+        self.fence_poll_mutex.lockUncancelable(global.io());
+        self.fence_poll_cond.broadcast(global.io());
+        self.fence_poll_mutex.unlock(global.io());
+        if (self.fence_thread) |t| {
+            t.join();
+            self.fence_thread = null;
+        }
+    }
+
+    fn fencePollerMain(self: *Gpu) void {
+        const io = global.io();
+        while (!self.fence_stop.load(.acquire)) {
+            if (self.pending_fence_count.load(.acquire) == 0) {
+                self.fence_poll_mutex.lockUncancelable(io);
+                while (self.pending_fence_count.load(.acquire) == 0 and !self.fence_stop.load(.acquire)) {
+                    self.fence_poll_cond.waitUncancelable(io, &self.fence_poll_mutex);
+                }
+                self.fence_poll_mutex.unlock(io);
+                continue;
+            }
+
+            if (comptime gpu_venus) {
+                if (self.venus_host) |*h| {
+                    if (h.pollFd()) |fd| {
+                        var pfd = [_]std.posix.pollfd{.{
+                            .fd = fd,
+                            .events = std.posix.POLL.IN,
+                            .revents = 0,
+                        }};
+                        _ = std.posix.poll(&pfd, 2) catch {};
+                    } else {
+                        std.Io.Clock.Duration.sleep(.{
+                            .raw = .{ .nanoseconds = std.time.ns_per_ms },
+                            .clock = .awake,
+                        }, io) catch {};
+                    }
+                } else {
+                    std.Io.Clock.Duration.sleep(.{
+                        .raw = .{ .nanoseconds = std.time.ns_per_ms },
+                        .clock = .awake,
+                    }, io) catch {};
+                }
+            } else {
+                std.Io.Clock.Duration.sleep(.{
+                    .raw = .{ .nanoseconds = std.time.ns_per_ms },
+                    .clock = .awake,
+                }, io) catch {};
+            }
+
+            if (self.fence_stop.load(.acquire)) break;
+            if (self.pending_fence_count.load(.acquire) > 0) {
+                if (self.fence_wake) |wake| wake.call();
+            }
+        }
+    }
+
     // =========================================================================
     // Command Processing
     // =========================================================================
@@ -1333,6 +1605,11 @@ pub const Gpu = struct {
         const memory = self.guest_memory orelse return;
         var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
+        if (self.pending_fences.items.len > 0) {
+            self.pollVenusHost();
+            self.retirePendingFences(&view);
+        }
+
         var chain: ring.Chain = .{};
         var last_avail = self.ctrl_last_avail;
         var processed: u32 = 0;
@@ -1341,8 +1618,14 @@ pub const Gpu = struct {
             while (last_avail != view.avail_idx and processed < qc.num) : (processed += 1) {
                 const head = view.availHead(last_avail) orelse break :outer;
                 chain.count = view.collectChain(head, &chain.descs);
-                const written = self.processCommand(&chain, memory);
-                view.pushUsed(head, written);
+                const outcome = self.processCommand(&chain, memory, &view);
+                if (outcome.venus_fence) |freq| {
+                    if (!self.deferVenusFence(head, outcome.written, freq, &view)) {
+                        view.pushUsed(head, outcome.written);
+                    }
+                } else {
+                    view.pushUsed(head, outcome.written);
+                }
                 last_avail +%= 1;
             }
             if (!view.event_idx) break;
@@ -1351,10 +1634,53 @@ pub const Gpu = struct {
             if (view.refreshAvailIdx() == last_avail) break;
         }
 
+        if (self.pending_fences.items.len > 0) {
+            self.pollVenusHost();
+            self.retirePendingFences(&view);
+        }
+
         self.ctrl_last_avail = last_avail;
         if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
+        self.syncPendingFenceCount();
+    }
+
+    /// Submit an async fence to virglrenderer for a Venus command. Returns true
+    /// if the descriptor has been queued (or already retired into `view`), or
+    /// false if fence creation failed and the caller must complete synchronously.
+    fn deferVenusFence(
+        self: *Gpu,
+        head: u16,
+        written: u32,
+        freq: FenceRequest,
+        view: *ring.QueueView,
+    ) bool {
+        if (comptime gpu_venus) {
+            const vh = if (self.venus_host) |*h| h else return false;
+            self.pending_fences.append(self.alloc, .{
+                .head = head,
+                .written = written,
+                .fence_id = freq.fence_id,
+                .ctx_id = freq.ctx_id,
+                .ring_idx = freq.ring_idx,
+                .per_context = freq.per_context,
+            }) catch return false;
+
+            const created = if (freq.per_context)
+                vh.createContextFence(freq.ctx_id, 0, freq.ring_idx, freq.fence_id)
+            else
+                vh.createFence(@intCast(@as(u32, @truncate(freq.fence_id))), freq.ctx_id);
+
+            created catch {
+                _ = self.pending_fences.pop();
+                return false;
+            };
+            self.pollVenusHost();
+            self.retirePendingFences(view);
+            return true;
+        }
+        return false;
     }
 
     fn processCursorQueue(self: *Gpu) void {
@@ -1429,11 +1755,17 @@ pub const Gpu = struct {
         }
     }
 
-    /// Execute one command chain; returns bytes written to the response.
-    fn processCommand(self: *Gpu, chain: *const ring.Chain, get_mem: GuestMemory) u32 {
-        const req = chain.request(get_mem) orelse return 0;
-        const resp = chain.response(get_mem) orelse return 0;
-        if (req.len < @sizeOf(CtrlHeader) or resp.len < @sizeOf(CtrlHeader)) return 0;
+    /// Execute one command chain; returns bytes written and optional Venus
+    /// fence metadata when completion should be deferred until host retirement.
+    fn processCommand(
+        self: *Gpu,
+        chain: *const ring.Chain,
+        get_mem: GuestMemory,
+        view: ?*ring.QueueView,
+    ) CommandOutcome {
+        const req = chain.request(get_mem) orelse return .{ .written = 0 };
+        const resp = chain.response(get_mem) orelse return .{ .written = 0 };
+        if (req.len < @sizeOf(CtrlHeader) or resp.len < @sizeOf(CtrlHeader)) return .{ .written = 0 };
 
         const header = std.mem.bytesToValue(CtrlHeader, req[0..@sizeOf(CtrlHeader)]);
         const cmd_type: CmdType = @fromBackingInt(@intCast(header.type));
@@ -1494,7 +1826,13 @@ pub const Gpu = struct {
                     var handled = false;
                     if (comptime gpu_venus) {
                         if (self.venus_contexts.remove(header.ctx_id)) {
-                            if (self.venus_host) |*h| h.destroyContext(header.ctx_id);
+                            if (self.venus_host) |*h| {
+                                h.contextPoll(header.ctx_id);
+                                h.poll();
+                                h.destroyContext(header.ctx_id);
+                            }
+                            if (view) |v| self.retirePendingFences(v);
+                            self.flushContextFences(header.ctx_id, view);
                             handled = true;
                         }
                     }
@@ -1545,12 +1883,36 @@ pub const Gpu = struct {
         // theirs and set resp_len).
         var resp_header = CtrlHeader{ .type = @backingInt(resp_type) };
         if ((header.flags & FLAG_FENCE) != 0) {
-            resp_header.flags = FLAG_FENCE;
+            resp_header.flags = header.flags & (FLAG_FENCE | FLAG_INFO_RING_IDX);
             resp_header.fence_id = header.fence_id;
+            if ((header.flags & FLAG_INFO_RING_IDX) != 0) {
+                resp_header.ctx_id = header.ctx_id;
+                resp_header.ring_idx = header.ring_idx;
+            }
         }
         @memcpy(resp[0..@sizeOf(CtrlHeader)], std.mem.asBytes(&resp_header));
 
-        return @min(resp_len, @as(u32, @intCast(resp.len)));
+        var venus_fence: ?FenceRequest = null;
+        if (comptime gpu_venus) {
+            const is_ok = @backingInt(resp_type) < 0x1200;
+            const has_ring_idx = (header.flags & FLAG_INFO_RING_IDX) != 0;
+            if (is_ok and (header.flags & FLAG_FENCE) != 0 and
+                self.venus_host != null and self.venus_contexts.contains(header.ctx_id) and
+                (has_ring_idx or cmd_type == .submit_3d))
+            {
+                venus_fence = .{
+                    .fence_id = header.fence_id,
+                    .ctx_id = header.ctx_id,
+                    .ring_idx = if (has_ring_idx) header.ring_idx else 0,
+                    .per_context = true,
+                };
+            }
+        }
+
+        return .{
+            .written = @min(resp_len, @as(u32, @intCast(resp.len))),
+            .venus_fence = venus_fence,
+        };
     }
 
     fn cmdGetDisplayInfo(self: *Gpu, resp: []u8, resp_len: *u32) CmdType {
@@ -4171,4 +4533,86 @@ test "SET_SCANOUT_BLOB gathers BLOB_MEM_GUEST pixels across scattered iovecs" {
     const view = gpu.scanout() orelse return error.TestUnexpectedResult;
     try testing.expectEqualSlices(u8, &.{ 0x10, 0x20, 0x30, 0xFF }, view.data[0..4]);
     try testing.expectEqualSlices(u8, &.{ 0x70, 0x80, 0x90, 0xFF }, view.data[28..32]);
+}
+
+test "async Venus fence retirement completes used ring entries and signals IRQ" {
+    const gpu = try Gpu.init(testing.allocator, false);
+    defer gpu.deinit();
+
+    const Harness = struct {
+        var mem: [4096]u8 = @splat(0);
+        var irq_count: usize = 0;
+
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr < 0x1000) return null;
+            const off: usize = @intCast(addr - 0x1000);
+            if (off + len > mem.len) return null;
+            return mem[off..][0..len];
+        }
+
+        fn onIrq(level: bool, _: ?*anyopaque) void {
+            if (level) irq_count += 1;
+        }
+    };
+    @memset(&Harness.mem, 0);
+    Harness.irq_count = 0;
+    gpu.setGuestMemory(Harness.get);
+    gpu.setIrqCallback(mmio.Irq.initRaw(Harness.onIrq, null));
+
+    // Configure controlq ring in guest RAM: desc@0x1000, avail@0x1400, used@0x1800.
+    gpu.transport.queues[0] = .{
+        .num = 8,
+        .ready = true,
+        .desc_addr = 0x1000,
+        .driver_addr = 0x1400,
+        .device_addr = 0x1800,
+    };
+
+    // Enqueue two per-context fences on (ctx=3, ring=1) and one on (ctx=3, ring=2).
+    try gpu.pending_fences.append(gpu.alloc, .{
+        .head = 0,
+        .written = 24,
+        .fence_id = 10,
+        .ctx_id = 3,
+        .ring_idx = 1,
+        .per_context = true,
+    });
+    try gpu.pending_fences.append(gpu.alloc, .{
+        .head = 1,
+        .written = 24,
+        .fence_id = 11,
+        .ctx_id = 3,
+        .ring_idx = 1,
+        .per_context = true,
+    });
+    try gpu.pending_fences.append(gpu.alloc, .{
+        .head = 2,
+        .written = 24,
+        .fence_id = 1,
+        .ctx_id = 3,
+        .ring_idx = 2,
+        .per_context = true,
+    });
+
+    // Retiring fence 11 on (ctx=3, ring=1) must retire both 10 and 11 in order
+    // while leaving ring=2 pending, and must assert the used-buffer IRQ.
+    Gpu.onVenusFenceEvent(gpu, .{
+        .ctx_id = 3,
+        .ring_idx = 1,
+        .fence_id = 11,
+        .per_context = true,
+    });
+    gpu.pollFences();
+
+    try testing.expectEqual(@as(usize, 1), gpu.pending_fences.items.len);
+    try testing.expectEqual(@as(u32, 2), gpu.pending_fences.items[0].ring_idx);
+    try testing.expectEqual(@as(usize, 1), Harness.irq_count);
+
+    // Check used ring idx == 2 and heads 0, 1 written.
+    const used_idx = std.mem.readInt(u16, Harness.mem[0x802..0x804], .little);
+    try testing.expectEqual(@as(u16, 2), used_idx);
+    const id0 = std.mem.readInt(u32, Harness.mem[0x804..0x808], .little);
+    const id1 = std.mem.readInt(u32, Harness.mem[0x80C..0x810], .little);
+    try testing.expectEqual(@as(u32, 0), id0);
+    try testing.expectEqual(@as(u32, 1), id1);
 }

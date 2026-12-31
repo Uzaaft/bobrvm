@@ -13,8 +13,10 @@ pub const RENDERER_VENUS: c_int = 1 << 6;
 pub const RENDERER_NO_VIRGL: c_int = 1 << 7;
 pub const RENDERER_RENDER_SERVER: c_int = 1 << 9;
 
-/// Enable Venus and its render server without the EGL-dependent virgl winsys.
-pub const INIT_FLAGS: c_int = RENDERER_VENUS | RENDERER_NO_VIRGL | RENDERER_RENDER_SERVER;
+/// Enable Venus and its render server without the EGL-dependent virgl winsys,
+/// with threaded sync enabled so per-context Venus fences retire asynchronously
+/// and expose poll fds.
+pub const INIT_FLAGS: c_int = RENDERER_VENUS | RENDERER_NO_VIRGL | RENDERER_RENDER_SERVER | RENDERER_THREAD_SYNC;
 
 /// Point virglrenderer at the `virgl_render_server` binary. Must be called
 /// before init(); virglrenderer reads RENDER_SERVER_EXEC_PATH from the env when
@@ -91,6 +93,11 @@ extern "c" fn virgl_renderer_context_create_with_flags(ctx_id: u32, ctx_flags: u
 extern "c" fn virgl_renderer_context_destroy(handle: u32) callconv(.c) void;
 extern "c" fn virgl_renderer_submit_cmd(buffer: *anyopaque, ctx_id: c_int, ndw: c_int) callconv(.c) c_int;
 extern "c" fn virgl_renderer_create_fence(client_fence_id: c_int, ctx_id: u32) callconv(.c) c_int;
+extern "c" fn virgl_renderer_context_create_fence(ctx_id: u32, flags: u32, ring_idx: u32, fence_id: u64) callconv(.c) c_int;
+extern "c" fn virgl_renderer_context_poll(ctx_id: u32) callconv(.c) void;
+extern "c" fn virgl_renderer_context_get_poll_fd(ctx_id: u32) callconv(.c) c_int;
+extern "c" fn virgl_renderer_get_poll_fd() callconv(.c) c_int;
+extern "c" fn virgl_renderer_reset() callconv(.c) void;
 extern "c" fn virgl_renderer_ctx_attach_resource(ctx_id: c_int, res_handle: c_int) callconv(.c) void;
 extern "c" fn virgl_renderer_ctx_detach_resource(ctx_id: c_int, res_handle: c_int) callconv(.c) void;
 extern "c" fn virgl_renderer_resource_create_blob(args: *const BlobArgs) callconv(.c) c_int;
@@ -109,6 +116,78 @@ pub const Capset = struct {
     }
 };
 
+/// Retired fence notification emitted from virglrenderer's write_fence or
+/// write_context_fence callbacks.
+pub const FenceEvent = struct {
+    ctx_id: u32,
+    ring_idx: u32,
+    fence_id: u64,
+    per_context: bool,
+};
+
+pub const FenceCallback = *const fn (userdata: ?*anyopaque, event: FenceEvent) void;
+
+const FenceListener = struct {
+    cb: ?FenceCallback = null,
+    userdata: ?*anyopaque = null,
+};
+
+const SpinLock = struct {
+    locked: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+
+    fn lock(self: *SpinLock) void {
+        while (self.locked.swap(1, .acquire) != 0) {
+            std.atomic.spinLoopHint();
+        }
+    }
+
+    fn unlock(self: *SpinLock) void {
+        self.locked.store(0, .release);
+    }
+};
+
+const max_fence_listeners = 8;
+var fence_lock: SpinLock = .{};
+var fence_listeners: [max_fence_listeners]FenceListener = @splat(.{});
+
+/// Register a listener to receive retired fence callbacks from virglrenderer.
+/// Returns the listener slot index for later `unregisterFenceListener`.
+pub fn registerFenceListener(cb: FenceCallback, userdata: ?*anyopaque) ?usize {
+    fence_lock.lock();
+    defer fence_lock.unlock();
+    for (&fence_listeners, 0..) |*slot, i| {
+        if (slot.cb == null) {
+            slot.* = .{ .cb = cb, .userdata = userdata };
+            return i;
+        }
+    }
+    return null;
+}
+
+/// Remove a previously registered fence listener.
+pub fn unregisterFenceListener(slot_idx: usize) void {
+    if (slot_idx >= max_fence_listeners) return;
+    fence_lock.lock();
+    defer fence_lock.unlock();
+    fence_listeners[slot_idx] = .{};
+}
+
+fn dispatchFenceEvent(event: FenceEvent) void {
+    var snapshot: [max_fence_listeners]FenceListener = undefined;
+    var count: usize = 0;
+    fence_lock.lock();
+    for (fence_listeners) |slot| {
+        if (slot.cb != null) {
+            snapshot[count] = slot;
+            count += 1;
+        }
+    }
+    fence_lock.unlock();
+    for (snapshot[0..count]) |slot| {
+        if (slot.cb) |cb| cb(slot.userdata, event);
+    }
+}
+
 /// A live virglrenderer instance. virglrenderer keeps global state, so at most
 /// one Host should exist per process.
 pub const Host = struct {
@@ -124,17 +203,22 @@ pub const Host = struct {
 
     fn writeFence(cookie: ?*anyopaque, fence: u32) callconv(.c) void {
         _ = cookie;
-        _ = fence;
-        // Legacy global fence path; unused by Venus (uses write_context_fence).
+        dispatchFenceEvent(.{
+            .ctx_id = 0,
+            .ring_idx = 0,
+            .fence_id = fence,
+            .per_context = false,
+        });
     }
 
     fn writeContextFence(cookie: ?*anyopaque, ctx_id: u32, ring_idx: u32, fence_id: u64) callconv(.c) void {
         _ = cookie;
-        _ = ctx_id;
-        _ = ring_idx;
-        _ = fence_id;
-        // Fence completion is wired into the virtio-gpu used-buffer IRQ in a
-        // later milestone; for now the host stack runs synchronously.
+        dispatchFenceEvent(.{
+            .ctx_id = ctx_id,
+            .ring_idx = ring_idx,
+            .fence_id = fence_id,
+            .per_context = true,
+        });
     }
 
     fn logCallback(level: u32, msg: [*:0]const u8, user_data: ?*anyopaque) callconv(.c) void {
@@ -267,24 +351,68 @@ pub const Host = struct {
         virgl_renderer_resource_unref(res_handle);
     }
 
-    /// Create a host fence tagged with client_fence_id; completion is reported
-    /// through the write_fence callback (later wired to the used-buffer IRQ).
+    /// Create a global host fence tagged with client_fence_id; completion is
+    /// reported through the write_fence callback.
     pub fn createFence(self: *const Host, client_fence_id: c_int, ctx_id: u32) error{VirglFenceFailed}!void {
         std.debug.assert(self.initialized);
         if (virgl_renderer_create_fence(client_fence_id, ctx_id) != 0) return error.VirglFenceFailed;
     }
 
-    /// Force retirement of pending fences (drives the write_fence callback).
+    /// Create a per-context ring fence; completion is reported through the
+    /// write_context_fence callback.
+    pub fn createContextFence(
+        self: *const Host,
+        ctx_id: u32,
+        flags: u32,
+        ring_idx: u32,
+        fence_id: u64,
+    ) error{VirglFenceFailed}!void {
+        std.debug.assert(self.initialized);
+        if (virgl_renderer_context_create_fence(ctx_id, flags, ring_idx, fence_id) != 0) {
+            return error.VirglFenceFailed;
+        }
+    }
+
+    /// Poll a specific context to retire completed per-context fences.
+    pub fn contextPoll(self: *const Host, ctx_id: u32) void {
+        std.debug.assert(self.initialized);
+        virgl_renderer_context_poll(ctx_id);
+    }
+
+    /// Return the per-context poll fd for event-driven fence wakeup, if supported.
+    pub fn contextPollFd(self: *const Host, ctx_id: u32) ?std.posix.fd_t {
+        std.debug.assert(self.initialized);
+        const fd = virgl_renderer_context_get_poll_fd(ctx_id);
+        return if (fd >= 0) @intCast(fd) else null;
+    }
+
+    /// Force retirement of pending fences (drives write_fence / write_context_fence).
     pub fn poll(self: *const Host) void {
         std.debug.assert(self.initialized);
         virgl_renderer_poll();
     }
+
+    /// Return the virglrenderer poll fd if available for event-driven wakeup.
+    pub fn pollFd(self: *const Host) ?std.posix.fd_t {
+        std.debug.assert(self.initialized);
+        const fd = virgl_renderer_get_poll_fd();
+        return if (fd >= 0) @intCast(fd) else null;
+    }
+
+    /// Destroy all virglrenderer contexts and resources without tearing down
+    /// the host instance.
+    pub fn reset(self: *const Host) void {
+        std.debug.assert(self.initialized);
+        virgl_renderer_reset();
+    }
 };
 
-// virglrenderer keeps process-global state, so a single Host per process is the
-// natural model. The virtio-gpu device uses this singleton rather than storing
-// its own instance.
+// virglrenderer keeps process-global state. Reference-count active VM clients
+// under a lock so concurrent VMs share the singleton safely and stopping the
+// last VM cleanly resets and shuts down the render server for later restarts.
+var host_lock: SpinLock = .{};
 var global_host: ?Host = null;
+var active_clients: usize = 0;
 
 /// Configure the render-server binary + KosmicKrisp ICD paths from the build's
 /// virgl install prefix, without clobbering values the user set in the env. The
@@ -310,9 +438,12 @@ fn configureEnv() void {
 }
 extern "c" fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
 
-/// Initialize (once) and return the process Venus host, or null if the host
-/// stack is unavailable (wrong/missing driver, render server can't start, …).
-pub fn ensureHost() ?*Host {
+/// Acquire a reference to the process-global Venus host, initializing it on
+/// the first active client. Safe across repeated VM start/stop cycles and
+/// concurrent VMs inside a long-lived host app.
+pub fn acquireHost() ?*Host {
+    host_lock.lock();
+    defer host_lock.unlock();
     if (global_host == null) {
         configureEnv();
         global_host = Host.init() catch {
@@ -320,12 +451,32 @@ pub fn ensureHost() ?*Host {
             return null;
         };
     }
+    active_clients += 1;
     return &global_host.?;
 }
 
-pub fn deinitHost() void {
-    if (global_host) |*h| {
-        h.deinit();
-        global_host = null;
+/// Release a reference acquired via `acquireHost()`. Tears down virglrenderer
+/// cleanly only once the last active client disconnects.
+pub fn releaseHost() void {
+    host_lock.lock();
+    defer host_lock.unlock();
+    if (active_clients == 0) return;
+    active_clients -= 1;
+    if (active_clients == 0) {
+        if (global_host) |*h| {
+            h.reset();
+            h.deinit();
+            global_host = null;
+        }
     }
+}
+
+/// Compatibility alias for `acquireHost()`.
+pub fn ensureHost() ?*Host {
+    return acquireHost();
+}
+
+/// Compatibility alias for `releaseHost()`.
+pub fn deinitHost() void {
+    releaseHost();
 }

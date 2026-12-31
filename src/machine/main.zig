@@ -69,7 +69,8 @@ const HostPoll = struct {
     const net: u8 = 1 << 4;
     const blk: u8 = 1 << 5;
     const nvme: u8 = 1 << 6;
-    const all: u8 = console | keyboard | mouse | xhci | net | blk | nvme;
+    const gpu: u8 = 1 << 7;
+    const all: u8 = console | keyboard | mouse | xhci | net | blk | nvme | gpu;
 };
 
 threadlocal var current_vcpu_machine: ?*const Machine = null;
@@ -2527,6 +2528,9 @@ pub const Machine = struct {
                 if (maybe_nvme) |nvme| nvme.pollCompletions();
             }
         }
+        if (mask & HostPoll.gpu != 0) {
+            if (self.gpu) |gpu| gpu.pollFences();
+        }
     }
 
     fn runVcpuLoop(self: *Machine, vcpu: *hypervisor.Vcpu, cpu_id: u8) !void {
@@ -4080,6 +4084,9 @@ pub const Machine = struct {
             }
             self.gpu.?.setDisplaySize(self.config.display_width, self.config.display_height);
             self.gpu.?.setCpuScanoutRequired(self.frame_readback_required);
+            self.gpu.?.setFenceWakeCallback(
+                virtio.gpu.FenceWake.initRaw(gpuFenceWakeCallback, self),
+            );
             self.registerVirtioMmioDevice(
                 self.gpu_slot,
                 .{ .gpu = self.gpu.? },
@@ -5384,6 +5391,11 @@ pub const Machine = struct {
         if (self.gic_device) |gic_dev| {
             gic_dev.setSpiPending(64 + @as(u32, self.gpu_slot), level);
         }
+    }
+
+    fn gpuFenceWakeCallback(userdata: ?*anyopaque) void {
+        const self: *Machine = @ptrCast(@alignCast(userdata));
+        self.signalHostPoll(HostPoll.gpu);
     }
 
     /// Map host blob memory into the guest host-visible window (Venus). Returns
