@@ -320,6 +320,7 @@ const ShaderCacheEntry = struct {
 /// includes context ID, active VBO strides, and MRT attachment formats.
 pub const PipelineKey = struct {
     ctx_id: u32,
+    subcontext_id: u32,
     vs_gen: u64,
     fs_gen: u64,
     ve_gen: u64,
@@ -331,9 +332,16 @@ pub const PipelineKey = struct {
     nr_cbufs: u8,
 };
 
+const SubcontextKey = struct {
+    context_id: ContextId,
+    subcontext_id: u32,
+};
+
 pub const GpuDevice = struct {
     alloc: Allocator,
     contexts: std.AutoHashMap(ContextId, *Context),
+    subcontexts: std.AutoHashMap(SubcontextKey, *Context),
+    active_subcontexts: std.AutoHashMap(ContextId, u32),
     resources: std.AutoHashMap(ResourceHandle, Resource),
     next_ctx_id: ContextId,
     next_resource_id: ResourceHandle,
@@ -369,6 +377,8 @@ pub const GpuDevice = struct {
         return .{
             .alloc = alloc,
             .contexts = std.AutoHashMap(ContextId, *Context).init(alloc),
+            .subcontexts = std.AutoHashMap(SubcontextKey, *Context).init(alloc),
+            .active_subcontexts = std.AutoHashMap(ContextId, u32).init(alloc),
             .resources = std.AutoHashMap(ResourceHandle, Resource).init(alloc),
             .next_ctx_id = 1,
             .next_resource_id = 1,
@@ -389,6 +399,12 @@ pub const GpuDevice = struct {
             ctx.*.deinit();
         }
         self.contexts.deinit();
+        var sub_iter = self.subcontexts.valueIterator();
+        while (sub_iter.next()) |ctx| {
+            ctx.*.deinit();
+        }
+        self.subcontexts.deinit();
+        self.active_subcontexts.deinit();
         self.resources.deinit();
         self.clearPipelines();
         self.pipelines.deinit();
@@ -516,6 +532,8 @@ pub const GpuDevice = struct {
         const ctx = try Context.init(self.alloc, id);
         errdefer ctx.deinit();
         try self.contexts.put(id, ctx);
+        errdefer _ = self.contexts.remove(id);
+        try self.active_subcontexts.put(id, 0);
     }
 
     /// Destroy a context by guest id.
@@ -524,6 +542,8 @@ pub const GpuDevice = struct {
             self.evictContextPipelines(id);
             entry.value.deinit();
         }
+        _ = self.active_subcontexts.remove(id);
+        while (self.removeOneSubcontext(id)) {}
     }
 
     pub fn hasContext(self: *const GpuDevice, id: ContextId) bool {
@@ -603,7 +623,7 @@ pub const GpuDevice = struct {
     /// Execute a virgl command buffer for a context, batching all clears and
     /// draws into a single Metal command buffer and minimal render passes.
     pub fn submit(self: *GpuDevice, ctx_id: ContextId, cmd_data: []const u8) Error!void {
-        const ctx = self.contexts.get(ctx_id) orelse return;
+        if (!self.contexts.contains(ctx_id)) return;
         const pool = metal.autoreleasePoolPush();
         defer metal.autoreleasePoolPop(pool);
 
@@ -618,7 +638,7 @@ pub const GpuDevice = struct {
         // command silently swallows every command behind it (that is how ~60
         // object creations — blend/rasterizer/dsa/vertex_elements — went
         // missing while the draws that needed them kept coming). Surface it.
-        self.processCommandBuffer(ctx, cmd_data) catch |err| {
+        self.processCommandBuffer(ctx_id, cmd_data) catch |err| {
             stats.noteSubmitAbort(err, ctx_id, cmd_data.len);
             return err;
         };
@@ -696,7 +716,8 @@ pub const GpuDevice = struct {
     }
 
     /// Process a virgl command buffer.
-    fn processCommandBuffer(self: *GpuDevice, ctx: *Context, data: []const u8) Error!void {
+    fn processCommandBuffer(self: *GpuDevice, context_id: ContextId, data: []const u8) Error!void {
+        var ctx = self.activeContext(context_id) orelse return error.InvalidCommand;
         var dec = Decoder.init(data);
 
         while (dec.hasMore()) {
@@ -901,6 +922,26 @@ pub const GpuDevice = struct {
                     } else dec.skip(header.length);
                 },
 
+                .create_sub_ctx => {
+                    if (header.length != 1) return error.InvalidLength;
+                    const subcontext_id = try dec.readU32();
+                    try self.createSubcontext(context_id, subcontext_id);
+                },
+
+                .set_sub_ctx => {
+                    if (header.length != 1) return error.InvalidLength;
+                    const subcontext_id = try dec.readU32();
+                    ctx = self.setSubcontext(context_id, subcontext_id) orelse
+                        return error.InvalidCommand;
+                },
+
+                .destroy_sub_ctx => {
+                    if (header.length != 1) return error.InvalidLength;
+                    const subcontext_id = try dec.readU32();
+                    self.destroySubcontext(context_id, subcontext_id);
+                    ctx = self.activeContext(context_id) orelse return error.InvalidCommand;
+                },
+
                 .set_index_buffer => {
                     // [handle] or [handle, index_size, offset].
                     const ihandle = try dec.readU32();
@@ -1047,37 +1088,42 @@ pub const GpuDevice = struct {
                                     }
                                 }
                                 opts.vertex_buffers = vb_binds[0..n_vb];
-                                // Scissor: virgl gives GL window coords
-                                // (origin bottom-left); Metal wants top-left,
-                                // so the box is flipped against the target's
-                                // height. Skipped when it already covers
-                                // everything (the default state).
-                                if (r.getTarget(target)) |tgt| {
-                                    const sc = ctx.scissors[0];
-                                    const th: u32 = tgt.height;
-                                    const tw: u32 = tgt.width;
-                                    if (sc.maxx > sc.minx and sc.maxy > sc.miny and
-                                        !(sc.minx == 0 and sc.miny == 0 and sc.maxx >= tw and sc.maxy >= th))
-                                    {
-                                        // Y IS flipped: virgl scissors are GL
-                                        // window coords (origin bottom-left) and
-                                        // the target is top-left. Verified
-                                        // empirically — leaving it unflipped made
-                                        // damage regions land in the wrong band and
-                                        // stale frames accumulated as ghost copies.
-                                        const x = @min(@as(u32, sc.minx), tw);
-                                        const w = @min(@as(u32, sc.maxx), tw) - x;
-                                        const top = if (th > sc.maxy) th - @as(u32, sc.maxy) else 0;
-                                        const h = @min(@as(u32, sc.maxy) - @as(u32, sc.miny), th - top);
-                                        if (w > 0 and h > 0) opts.scissor = .{
-                                            .x = x,
-                                            .y = top,
-                                            .width = w,
-                                            .height = h,
-                                        };
+                                // Scissor rectangles remain live Gallium state
+                                // even while rasterizer scissoring is disabled.
+                                // Only apply when the bound rasterizer enables
+                                // scissoring, preventing stale scissor clipping.
+                                const scissor_enabled = if (ctx.bound.rasterizer) |rast_handle|
+                                    if (ctx.rasterizer_states.get(rast_handle)) |rast|
+                                        rast.scissor
+                                    else
+                                        false
+                                else
+                                    false;
+                                if (scissor_enabled) {
+                                    if (r.getTarget(target)) |tgt| {
+                                        const sc = ctx.scissors[0];
+                                        const th: u32 = tgt.height;
+                                        const tw: u32 = tgt.width;
+                                        if (sc.maxx > sc.minx and sc.maxy > sc.miny and
+                                            !(sc.minx == 0 and sc.miny == 0 and sc.maxx >= tw and sc.maxy >= th))
+                                        {
+                                            // Y IS flipped: virgl scissors are GL
+                                            // window coords (origin bottom-left) and
+                                            // the target is top-left.
+                                            const x = @min(@as(u32, sc.minx), tw);
+                                            const w = @min(@as(u32, sc.maxx), tw) - x;
+                                            const top = if (th > sc.maxy) th - @as(u32, sc.maxy) else 0;
+                                            const h = @min(@as(u32, sc.maxy) - @as(u32, sc.miny), th - top);
+                                            if (w > 0 and h > 0) opts.scissor = .{
+                                                .x = x,
+                                                .y = top,
+                                                .width = w,
+                                                .height = h,
+                                            };
+                                        }
                                     }
                                 }
-                                if (self.getOrBuildPipeline(ctx, r, target, opts.depth != null)) |pso| {
+                                if (self.getOrBuildPipeline(context_id, ctx, r, target, opts.depth != null)) |pso| {
                                     if (!draw_cmd.indexed and virgl.Renderer.needsFanExpansion(draw_cmd.mode)) {
                                         // GL fans/polygons need index expansion
                                         // (Metal has no fan primitive).
@@ -1133,6 +1179,79 @@ pub const GpuDevice = struct {
         }
     }
 
+    fn activeContext(self: *GpuDevice, context_id: ContextId) ?*Context {
+        const subcontext_id = self.active_subcontexts.get(context_id) orelse return null;
+        if (subcontext_id == 0) return self.contexts.get(context_id);
+        return self.subcontexts.get(.{
+            .context_id = context_id,
+            .subcontext_id = subcontext_id,
+        });
+    }
+
+    fn createSubcontext(
+        self: *GpuDevice,
+        context_id: ContextId,
+        subcontext_id: u32,
+    ) Error!void {
+        if (subcontext_id == 0) return;
+        const key = SubcontextKey{
+            .context_id = context_id,
+            .subcontext_id = subcontext_id,
+        };
+        if (self.subcontexts.contains(key)) return;
+
+        const ctx = try Context.init(self.alloc, subcontext_id);
+        errdefer ctx.deinit();
+        try self.subcontexts.put(key, ctx);
+    }
+
+    fn setSubcontext(
+        self: *GpuDevice,
+        context_id: ContextId,
+        subcontext_id: u32,
+    ) ?*Context {
+        const ctx = if (subcontext_id == 0)
+            self.contexts.get(context_id)
+        else
+            self.subcontexts.get(.{
+                .context_id = context_id,
+                .subcontext_id = subcontext_id,
+            });
+        if (ctx == null) return null;
+        const active = self.active_subcontexts.getPtr(context_id) orelse return null;
+        active.* = subcontext_id;
+        return ctx;
+    }
+
+    fn destroySubcontext(
+        self: *GpuDevice,
+        context_id: ContextId,
+        subcontext_id: u32,
+    ) void {
+        if (subcontext_id == 0) return;
+        const key = SubcontextKey{
+            .context_id = context_id,
+            .subcontext_id = subcontext_id,
+        };
+        const removed = self.subcontexts.fetchRemove(key) orelse return;
+        self.evictContextPipelines(context_id);
+        removed.value.deinit();
+        const active = self.active_subcontexts.getPtr(context_id) orelse return;
+        if (active.* == subcontext_id) active.* = 0;
+    }
+
+    fn removeOneSubcontext(self: *GpuDevice, context_id: ContextId) bool {
+        var iterator = self.subcontexts.iterator();
+        while (iterator.next()) |entry| {
+            if (entry.key_ptr.context_id != context_id) continue;
+            const key = entry.key_ptr.*;
+            const removed = self.subcontexts.fetchRemove(key) orelse unreachable;
+            removed.value.deinit();
+            return true;
+        }
+        return false;
+    }
+
     /// Resolve color attachment `index` of the context's bound framebuffer
     /// to the underlying resource handle: framebuffer cbuf → surface object →
     /// surface.resource_handle. Returns null if unbound.
@@ -1177,10 +1296,10 @@ pub const GpuDevice = struct {
             .inv_src_color => 3,
             .src_alpha => 4,
             .inv_src_alpha => 5,
-            .dst_alpha => 6,
-            .inv_dst_alpha => 7,
-            .dst_color => 8,
-            .inv_dst_color => 9,
+            .dst_color => 6,
+            .inv_dst_color => 7,
+            .dst_alpha => 8,
+            .inv_dst_alpha => 9,
             .src_alpha_saturate => 10,
             .const_color => 11,
             .inv_const_color => 12,
@@ -1312,6 +1431,7 @@ pub const GpuDevice = struct {
     /// translation fails, in which case the caller uses the passthrough.
     fn getOrBuildPipeline(
         self: *GpuDevice,
+        context_id: ContextId,
         ctx: *Context,
         r: *virgl.Renderer,
         target_handle: ResourceHandle,
@@ -1339,7 +1459,8 @@ pub const GpuDevice = struct {
         }
 
         const key = PipelineKey{
-            .ctx_id = ctx.id,
+            .ctx_id = context_id,
+            .subcontext_id = ctx.id,
             .vs_gen = ctx.bound_vs_gen,
             .fs_gen = ctx.bound_fs_gen,
             .ve_gen = ctx.bound_ve_gen,
@@ -3576,6 +3697,9 @@ test "GpuDevice clamps scissor rect to smaller depth attachment render pass boun
     b.w(0);
     b.w(0);
     b.w(0);
+    b.cmd(1, 2, 2); // rasterizer 54 with scissor enabled (bit 14)
+    b.w(54);
+    b.w(1 << 14);
     b.cmd(1, 8, 3); // color surface 60 (64x64)
     b.w(60);
     b.w(rt);
@@ -3596,6 +3720,8 @@ test "GpuDevice clamps scissor rect to smaller depth attachment render pass boun
     b.w(52);
     b.cmd(2, 3, 1); // bind dsa
     b.w(53);
+    b.cmd(2, 2, 1); // bind rasterizer (scissor enabled)
+    b.w(54);
     b.cmd(31, 0, 2); // bind vs
     b.w(50);
     b.w(0);
@@ -4079,6 +4205,50 @@ test "GpuDevice validates secondary VBO, UBO alignment/bounds, and VBO stride ta
     const center = (16 * 32 + 16) * 4;
     // BGRA8: green from UBO offset=16 (B < 40, G > 200, R < 40).
     try std.testing.expect(px[center + 0] < 40 and px[center + 1] > 200 and px[center + 2] < 40);
+}
+
+test "virgl subcontexts keep independently selected object state" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var gpu = GpuDevice.init(std.testing.allocator);
+    defer gpu.deinit();
+    try gpu.createContextId(7);
+
+    var words: [12]u32 = undefined;
+    var commands = TestCommandBuilder{ .buf = &words };
+    commands.cmd(@backingInt(virgl.protocol.Command.create_sub_ctx), 0, 1);
+    commands.w(11);
+    commands.cmd(@backingInt(virgl.protocol.Command.set_sub_ctx), 0, 1);
+    commands.w(11);
+    commands.cmd(
+        @backingInt(virgl.protocol.Command.create_object),
+        @backingInt(virgl.protocol.ObjectType.surface),
+        3,
+    );
+    commands.w(41);
+    commands.w(101);
+    commands.w(@backingInt(virgl.protocol.Format.b8g8r8a8_unorm));
+    commands.cmd(@backingInt(virgl.protocol.Command.set_sub_ctx), 0, 1);
+    commands.w(0);
+    try gpu.submit(7, std.mem.sliceAsBytes(words[0..commands.i]));
+
+    const root = gpu.getContext(7) orelse return error.TestUnexpectedResult;
+    const child = gpu.subcontexts.get(.{
+        .context_id = 7,
+        .subcontext_id = 11,
+    }) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), root.surfaces.count());
+    const surface = child.surfaces.get(41) orelse return error.TestUnexpectedResult;
+    const active_subcontext = gpu.active_subcontexts.get(7) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u32, 101), surface.resource_handle);
+    try std.testing.expectEqual(@as(u32, 0), active_subcontext);
+}
+
+test "mapBlendFactor matches Metal MTLBlendFactor values for dst color and alpha" {
+    try std.testing.expectEqual(@as(metal.NSUInteger, 6), GpuDevice.mapBlendFactor(.dst_color));
+    try std.testing.expectEqual(@as(metal.NSUInteger, 7), GpuDevice.mapBlendFactor(.inv_dst_color));
+    try std.testing.expectEqual(@as(metal.NSUInteger, 8), GpuDevice.mapBlendFactor(.dst_alpha));
+    try std.testing.expectEqual(@as(metal.NSUInteger, 9), GpuDevice.mapBlendFactor(.inv_dst_alpha));
 }
 
 test {

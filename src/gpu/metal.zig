@@ -136,6 +136,31 @@ pub const MTLTextureUsage = struct {
     pub const shader_read: NSUInteger = 1;
     pub const shader_write: NSUInteger = 2;
     pub const render_target: NSUInteger = 4;
+    pub const pixel_format_view: NSUInteger = 16;
+};
+
+/// Metal texture swizzle component.
+pub const MTLTextureSwizzle = enum(u8) {
+    zero = 0,
+    one = 1,
+    red = 2,
+    green = 3,
+    blue = 4,
+    alpha = 5,
+};
+
+/// Metal 4-channel texture swizzle descriptor.
+pub const MTLTextureSwizzleChannels = extern struct {
+    red: MTLTextureSwizzle,
+    green: MTLTextureSwizzle,
+    blue: MTLTextureSwizzle,
+    alpha: MTLTextureSwizzle,
+};
+
+/// Foundation NSRange (used by MTLTexture view creation).
+pub const NSRange = extern struct {
+    location: NSUInteger,
+    length: NSUInteger,
 };
 
 /// Metal storage mode.
@@ -267,6 +292,20 @@ pub const Device = struct {
         usage: NSUInteger,
         storage: MTLStorageMode,
     ) ?Texture {
+        return self.newTexture2DWithSwizzle(format, width, height, usage, storage, null);
+    }
+
+    /// Create a 2D texture with optional channel swizzle (e.g. A8/L8/L8A8 glyph
+    /// and alpha textures).
+    pub fn newTexture2DWithSwizzle(
+        self: Device,
+        format: MTLPixelFormat,
+        width: u32,
+        height: u32,
+        usage: NSUInteger,
+        storage: MTLStorageMode,
+        swizzle: ?MTLTextureSwizzleChannels,
+    ) ?Texture {
         if (width == 0 or height == 0 or width > MAX_TEXTURE_DIM or height > MAX_TEXTURE_DIM) {
             return null;
         }
@@ -282,6 +321,11 @@ pub const Device = struct {
         // desc.setStorageMode(storage)
         const set_storage: *const fn (id, SEL, NSUInteger) callconv(.c) void = @ptrCast(&objc_msgSend);
         set_storage(desc, sel("setStorageMode:"), @backingInt(storage));
+        if (swizzle) |channels| {
+            const set_swizzle: *const fn (id, SEL, MTLTextureSwizzleChannels) callconv(.c) void =
+                @ptrCast(&objc_msgSend);
+            set_swizzle(desc, sel("setSwizzle:"), channels);
+        }
 
         const tex = msgSendId1(self.ptr, sel("newTextureWithDescriptor:"), desc) orelse return null;
         return .{ .ptr = tex };
@@ -427,11 +471,12 @@ pub const SamplerState = struct {
 /// MTLVertexFormat (subset used for guest vertex attributes).
 pub const MTLVertexFormat = enum(NSUInteger) {
     invalid = 0,
+    uchar4_normalized = 9,
+    short2 = 16,
     float = 28,
     float2 = 29,
     float3 = 30,
     float4 = 31,
-    uchar4_normalized = 8,
     _,
 };
 
@@ -1016,6 +1061,34 @@ pub const MTLRegion = extern struct {
 /// MTLTexture wrapper.
 pub const Texture = struct {
     ptr: id,
+
+    /// Create a 2D texture view with explicit pixel format and channel swizzle.
+    pub fn newSwizzledView(
+        self: Texture,
+        format: MTLPixelFormat,
+        swizzle: MTLTextureSwizzleChannels,
+    ) ?Texture {
+        const s = sel("newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:");
+        const func: *const fn (
+            id,
+            SEL,
+            NSUInteger,
+            NSUInteger,
+            NSRange,
+            NSRange,
+            MTLTextureSwizzleChannels,
+        ) callconv(.c) ?id = @ptrCast(&objc_msgSend);
+        const view = func(
+            self.ptr,
+            s,
+            @backingInt(format),
+            2, // MTLTextureType2D
+            .{ .location = 0, .length = 1 },
+            .{ .location = 0, .length = 1 },
+            swizzle,
+        ) orelse return null;
+        return .{ .ptr = view };
+    }
 
     /// Upload pixel data into the texture.
     pub fn replaceRegion(

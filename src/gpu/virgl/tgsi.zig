@@ -64,6 +64,7 @@ pub const Op = enum(u8) {
     add,
     sub,
     mul,
+    div,
     mad,
     dp2,
     dp3,
@@ -81,11 +82,16 @@ pub const Op = enum(u8) {
     txl,
     txf,
     cmp,
+    ucmp,
     lrp,
     slt,
     sge,
     seq,
     sne,
+    fslt,
+    fsge,
+    fseq,
+    fsne,
     pow,
     ex2,
     lg2,
@@ -121,6 +127,8 @@ pub const Op = enum(u8) {
     isge,
     uslt,
     usge,
+    useq,
+    usne,
     imax,
     imin,
     umax,
@@ -141,6 +149,7 @@ const op_map = std.StaticStringMap(Op).initComptime(.{
     .{ "ADD", .add },
     .{ "SUB", .sub },
     .{ "MUL", .mul },
+    .{ "DIV", .div },
     .{ "MAD", .mad },
     .{ "DP2", .dp2 },
     .{ "DP3", .dp3 },
@@ -158,11 +167,16 @@ const op_map = std.StaticStringMap(Op).initComptime(.{
     .{ "TXL", .txl },
     .{ "TXF", .txf },
     .{ "CMP", .cmp },
+    .{ "UCMP", .ucmp },
     .{ "LRP", .lrp },
     .{ "SLT", .slt },
     .{ "SGE", .sge },
     .{ "SEQ", .seq },
     .{ "SNE", .sne },
+    .{ "FSLT", .fslt },
+    .{ "FSGE", .fsge },
+    .{ "FSEQ", .fseq },
+    .{ "FSNE", .fsne },
     .{ "POW", .pow },
     .{ "EX2", .ex2 },
     .{ "LG2", .lg2 },
@@ -198,6 +212,8 @@ const op_map = std.StaticStringMap(Op).initComptime(.{
     .{ "ISGE", .isge },
     .{ "USLT", .uslt },
     .{ "USGE", .usge },
+    .{ "USEQ", .useq },
+    .{ "USNE", .usne },
     .{ "IMAX", .imax },
     .{ "IMIN", .imin },
     .{ "UMAX", .umax },
@@ -540,6 +556,13 @@ fn supportsSaturate(tag: Op) bool {
         .isge,
         .uslt,
         .usge,
+        .useq,
+        .usne,
+        .fslt,
+        .fsge,
+        .fseq,
+        .fsne,
+        .ucmp,
         .imax,
         .imin,
         .umax,
@@ -676,7 +699,7 @@ fn appendMask(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, o: Operand) !voi
 fn requiredSourceCount(tag: Op) u8 {
     return switch (tag) {
         .mov, .rcp, .rsq, .frc, .flr, .abs, .sqrt, .ex2, .lg2, .sin, .cos, .trunc, .round, .ssg, .ddx, .ddy, .ceil, .nrm, .lit, .i2f, .u2f, .f2i, .f2u, .ineg, .iabs, .not_op => 1,
-        .mad, .cmp, .lrp, .umad => 3,
+        .mad, .cmp, .ucmp, .lrp, .umad => 3,
         else => 2,
     };
 }
@@ -720,13 +743,34 @@ fn appendRhs(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Prog
             try appendSrc(w, alloc, prog, s[0]);
             try lit(w, alloc, "))");
         },
-        .islt, .isge, .uslt, .usge => |tag| {
+        .islt, .isge, .uslt, .usge, .useq, .usne => |tag| {
             const ty = if (tag == .islt or tag == .isge) "int4" else "uint4";
-            const cmp = if (tag == .islt or tag == .uslt) "<" else ">=";
+            const cmp = switch (tag) {
+                .islt, .uslt => "<",
+                .isge, .usge => ">=",
+                .useq => "==",
+                .usne => "!=",
+                else => unreachable,
+            };
             // true -> 0xFFFFFFFF (int -1), false -> 0, per TGSI integer set-ops.
             try app(w, alloc, "as_type<float4>(-int4(as_type<{s}>(", .{ty});
             try appendSrc(w, alloc, prog, s[0]);
             try app(w, alloc, ") {s} as_type<{s}>(", .{ cmp, ty });
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ")))");
+        },
+        .fslt, .fsge, .fseq, .fsne => |tag| {
+            const cmp = switch (tag) {
+                .fslt => "<",
+                .fsge => ">=",
+                .fseq => "==",
+                .fsne => "!=",
+                else => unreachable,
+            };
+            // Native-integer float comparison: true -> 0xFFFFFFFF, false -> 0.
+            try lit(w, alloc, "as_type<float4>(-int4((");
+            try appendSrc(w, alloc, prog, s[0]);
+            try app(w, alloc, ") {s} (", .{cmp});
             try appendSrc(w, alloc, prog, s[1]);
             try lit(w, alloc, ")))");
         },
@@ -813,6 +857,15 @@ fn appendRhs(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Prog
             try lit(w, alloc, ", (");
             try appendSrc(w, alloc, prog, s[0]);
             try lit(w, alloc, ") < 0.0f)");
+        },
+        .ucmp => {
+            try lit(w, alloc, "select(");
+            try appendSrc(w, alloc, prog, s[2]);
+            try lit(w, alloc, ", ");
+            try appendSrc(w, alloc, prog, s[1]);
+            try lit(w, alloc, ", as_type<uint4>(");
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, ") != uint4(0))");
         },
         .lrp => {
             try lit(w, alloc, "mix(");
@@ -929,6 +982,11 @@ fn appendRhs(w: *std.ArrayListUnmanaged(u8), alloc: Allocator, prog: *const Prog
         .mul => {
             try appendSrc(w, alloc, prog, s[0]);
             try lit(w, alloc, " * ");
+            try appendSrc(w, alloc, prog, s[1]);
+        },
+        .div => {
+            try appendSrc(w, alloc, prog, s[0]);
+            try lit(w, alloc, " / ");
             try appendSrc(w, alloc, prog, s[1]);
         },
         .mad => {
@@ -1449,4 +1507,29 @@ test "parse rejects _SAT on non-arithmetic opcodes and guards long unknown opcod
     try std.testing.expect(std.mem.indexOf(u8, msl.source, "// unsupported: UADD_SAT") != null);
     // Truncated at 16 chars ("VERY_LONG_UNKNOW") must not strip 4 extra bytes.
     try std.testing.expect(std.mem.indexOf(u8, msl.source, "// unsupported: VERY_LONG_UNKNOW\n") != null);
+}
+
+test "emit conditional-select and float/uint comparison TGSI ops" {
+    const src =
+        \\FRAG
+        \\DCL OUT[0], COLOR
+        \\DCL TEMP[0..5]
+        \\IMM[0] UINT32 {1065353216, 0, 0, 0}
+        \\  0: DIV TEMP[0], IMM[0], IMM[0].xxxx
+        \\  1: FSLT TEMP[1], IMM[0].yyyy, TEMP[0]
+        \\  2: FSGE TEMP[2], TEMP[0], IMM[0]
+        \\  3: USEQ TEMP[3], TEMP[1], TEMP[2]
+        \\  4: UCMP TEMP[4], TEMP[3], TEMP[1], TEMP[2]
+        \\  5: UMAD TEMP[5], TEMP[4], IMM[0], TEMP[0]
+        \\  6: MOV OUT[0], TEMP[5]
+        \\  7: END
+    ;
+    const prog = try parse(src);
+    var msl = try emit(std.testing.allocator, &prog);
+    defer msl.deinit(std.testing.allocator);
+
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, " / ") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "as_type<float4>(-int4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "select(") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl.source, "unsupported:") == null);
 }

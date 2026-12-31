@@ -219,9 +219,14 @@ pub fn writeV2(buf: []u8) void {
     // Single/two-channel sampler formats.
     const extra_sampler = [_]u32{ 9, 10, 12, 32 }; // L8, A8, L8A8, R32_FLOAT-ish
     for (extra_sampler) |c| setFmt.f(buf, Off.sampler_mask, c);
-    // Depth/stencil formats.
+    // Mesa tests depth/stencil resources against the sampler mask after
+    // validating their colorspace. Keep these in both masks or DRI exposes
+    // only depthless EGLConfigs, which compositors cannot use for a window.
     const depth = [_]u32{ 16, 18, 19, 20, 21 }; // Z16, Z32F, Z24S8, S8Z24, Z24X8
-    for (depth) |d| setFmt.f(buf, Off.depthstencil_mask, d);
+    for (depth) |d| {
+        setFmt.f(buf, Off.depthstencil_mask, d);
+        setFmt.f(buf, Off.sampler_mask, d);
+    }
     // Vertex attribute formats (float N + common unorm color attrib).
     const vtx = [_]u32{ 28, 29, 30, 31, 67 }; // R32F, RG32F, RGB32F, RGBA32F, RGBA8
     for (vtx) |v| setFmt.f(buf, Off.vertexbuffer_mask, v);
@@ -273,6 +278,8 @@ test "caps v2 declares GL 4.3 at the right offset" {
     // BGRA8 is format 1 → bit 1 of the first mask word.
     const scanout0 = std.mem.readInt(u32, buf[OffV2.scanout..][0..4], .little);
     try testing.expect(scanout0 & (1 << 1) != 0);
+    const sampler0 = std.mem.readInt(u32, buf[Off.sampler_mask..][0..4], .little);
+    try testing.expect(sampler0 & (1 << 19) != 0);
     try testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, buf[Off.max_render_targets..][0..4], .little));
     try testing.expectEqual(@as(u32, 2), std.mem.readInt(u32, buf[Off.max_version..][0..4], .little));
 }

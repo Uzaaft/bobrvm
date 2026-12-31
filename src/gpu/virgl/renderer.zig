@@ -25,6 +25,9 @@ pub const ResourceHandle = u32;
 /// A guest render-target resource backed by an MTLTexture.
 pub const Target = struct {
     tex: metal.Texture,
+    /// Optional swizzled texture view for sampling formats (A8/L8/L8A8/BGRX8)
+    /// that differ from the underlying Metal storage format.
+    sample_view: ?metal.Texture = null,
     width: u32,
     height: u32,
     format: metal.MTLPixelFormat,
@@ -175,8 +178,19 @@ pub fn mapFormat(fmt: proto.Format) metal.MTLPixelFormat {
         .b8g8r8a8_unorm, .b8g8r8x8_unorm => .bgra8Unorm,
         .r8g8b8a8_unorm => .rgba8Unorm,
         .r32g32b32a32_float => .rgba16Float, // narrowing; adequate for scanout
-        .r8_unorm => .r8Unorm,
+        .l8_unorm, .a8_unorm, .r8_unorm => .r8Unorm,
+        .l8a8_unorm, .r8g8_unorm => .rg8Unorm,
         else => .bgra8Unorm,
+    };
+}
+
+fn swizzleForFormat(fmt: proto.Format) ?metal.MTLTextureSwizzleChannels {
+    return switch (fmt) {
+        .a8_unorm => .{ .red = .zero, .green = .zero, .blue = .zero, .alpha = .red },
+        .l8_unorm => .{ .red = .red, .green = .red, .blue = .red, .alpha = .one },
+        .l8a8_unorm => .{ .red = .red, .green = .red, .blue = .red, .alpha = .green },
+        .b8g8r8x8_unorm => .{ .red = .red, .green = .green, .blue = .blue, .alpha = .one },
+        else => null,
     };
 }
 
@@ -353,6 +367,7 @@ pub const Renderer = struct {
         if (self.default_sampler) |s| s.release();
         var it = self.targets.valueIterator();
         while (it.next()) |t| {
+            if (t.sample_view) |view| view.release();
             t.tex.release();
             if (t.surface) |s| s.release();
         }
@@ -699,6 +714,7 @@ pub const Renderer = struct {
             if (old.value.last_use_gen > self.completed_gen) {
                 self.waitForGen(old.value.last_use_gen);
             }
+            if (old.value.sample_view) |view| view.release();
             old.value.tex.release();
             if (old.value.surface) |s| s.release();
         }
@@ -730,7 +746,9 @@ pub const Renderer = struct {
         defer metal.autoreleasePoolPop(pool);
 
         const mtl_fmt = mapFormat(format);
-        const usage = metal.MTLTextureUsage.render_target | metal.MTLTextureUsage.shader_read;
+        const usage = metal.MTLTextureUsage.render_target |
+            metal.MTLTextureUsage.shader_read |
+            metal.MTLTextureUsage.pixel_format_view;
 
         // For a presentable (BGRA8) target, render into a 16-byte-aligned
         // IOSurface (works for arbitrary widths including width % 4 != 0) so
@@ -749,7 +767,12 @@ pub const Renderer = struct {
         }
         const final_tex = tex orelse (self.device.newTexture2D(mtl_fmt, width, height, usage, .shared) orelse
             return Error.TextureCreateFailed);
+        const sample_view = if (swizzleForFormat(format)) |swizzle|
+            final_tex.newSwizzledView(mtl_fmt, swizzle)
+        else
+            null;
         errdefer {
+            if (sample_view) |view| view.release();
             final_tex.release();
             if (surface) |s| s.release();
         }
@@ -757,6 +780,7 @@ pub const Renderer = struct {
         self.destroyResource(handle);
         try self.targets.put(handle, .{
             .tex = final_tex,
+            .sample_view = sample_view,
             .width = width,
             .height = height,
             .format = mtl_fmt,
@@ -1014,7 +1038,14 @@ pub const Renderer = struct {
         const pool = metal.autoreleasePoolPush();
         defer metal.autoreleasePoolPop(pool);
         const px = mapFormat(format);
-        const tex = self.device.newTexture2D(px, width, height, metal.MTLTextureUsage.shader_read, .shared) orelse
+        const tex = self.device.newTexture2DWithSwizzle(
+            px,
+            width,
+            height,
+            metal.MTLTextureUsage.shader_read,
+            .shared,
+            swizzleForFormat(format),
+        ) orelse
             return Error.TextureCreateFailed;
         errdefer tex.release();
         self.destroyResource(handle);
@@ -1232,9 +1263,17 @@ pub const Renderer = struct {
             }
             for (layouts) |l| {
                 const mi = vertexBufferIndex(l.slot);
-                vd.setLayoutStride(mi, l.stride);
-                if (l.instance_divisor > 0) {
-                    vd.setLayoutStep(mi, .per_instance, l.instance_divisor);
+                if (l.stride == 0) {
+                    // Gallium uses a zero stride for a constant vertex attribute.
+                    // Metal requires stepFunction=.constant with non-zero stride;
+                    // leaving per_vertex with stride=0 aborts PSO creation.
+                    vd.setLayoutStride(mi, 1);
+                    vd.setLayoutStep(mi, .constant, 0);
+                } else {
+                    vd.setLayoutStride(mi, l.stride);
+                    if (l.instance_divisor > 0) {
+                        vd.setLayoutStep(mi, .per_instance, l.instance_divisor);
+                    }
                 }
             }
             desc.setVertexDescriptor(vd);
@@ -1321,10 +1360,12 @@ pub const Renderer = struct {
     /// Map a Gallium vertex attribute format to Metal's vertex format.
     pub fn mapVertexFormat(fmt: proto.Format) metal.MTLVertexFormat {
         return switch (fmt) {
+            .r16g16_sscaled => .short2,
             .r32_float => .float,
             .r32g32_float => .float2,
             .r32g32b32_float => .float3,
             .r32g32b32a32_float => .float4,
+            .r8g8b8a8_unorm => .uchar4_normalized,
             else => .float4,
         };
     }
@@ -1745,9 +1786,10 @@ pub const Renderer = struct {
         }
         const t = target.?;
         t.last_use_gen = self.currentBatchGen();
-        if (self.enc_state.frag_tex != t.tex.ptr) {
-            enc.setFragmentTexture(t.tex.ptr, 0);
-            self.enc_state.frag_tex = t.tex.ptr;
+        const sampled = t.sample_view orelse t.tex;
+        if (self.enc_state.frag_tex != sampled.ptr) {
+            enc.setFragmentTexture(sampled.ptr, 0);
+            self.enc_state.frag_tex = sampled.ptr;
         }
         if (!self.enc_state.sampler_bound) {
             enc.setFragmentSamplerState(self.ensureSampler(), 0);
@@ -2948,4 +2990,26 @@ test "drawWithPipeline and drawIndexedWithPipeline validate index and buffer bou
             .ubos = &.{.{ .stage = 1, .index = 1, .handle = 9999, .offset = 0 }},
         }),
     );
+}
+
+test "vertex formats preserve packed colors and scaled coordinates" {
+    try std.testing.expectEqual(@as(NSUInteger, 9), @backingInt(metal.MTLVertexFormat.uchar4_normalized));
+    try std.testing.expectEqual(@as(NSUInteger, 16), @backingInt(metal.MTLVertexFormat.short2));
+    try std.testing.expectEqual(
+        metal.MTLVertexFormat.uchar4_normalized,
+        Renderer.mapVertexFormat(.r8g8b8a8_unorm),
+    );
+    try std.testing.expectEqual(
+        metal.MTLVertexFormat.short2,
+        Renderer.mapVertexFormat(.r16g16_sscaled),
+    );
+}
+
+test "legacy alpha and luminance textures sample through swizzle channels" {
+    try std.testing.expectEqual(metal.MTLPixelFormat.r8Unorm, mapFormat(.a8_unorm));
+    try std.testing.expectEqual(metal.MTLPixelFormat.r8Unorm, mapFormat(.l8_unorm));
+    try std.testing.expectEqual(metal.MTLPixelFormat.rg8Unorm, mapFormat(.l8a8_unorm));
+    const swizzle = swizzleForFormat(.a8_unorm) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(metal.MTLTextureSwizzle.zero, swizzle.red);
+    try std.testing.expectEqual(metal.MTLTextureSwizzle.red, swizzle.alpha);
 }

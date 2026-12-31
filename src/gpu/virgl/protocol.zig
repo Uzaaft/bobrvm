@@ -280,6 +280,7 @@ pub const Format = enum(u32) {
     r16g16_unorm = 49,
     r16g16b16_unorm = 50,
     r16g16b16a16_unorm = 51,
+    r16g16_sscaled = 61,
     r8_unorm = 64,
     r8g8_unorm = 65,
     r8g8b8_unorm = 66,
