@@ -27,7 +27,7 @@ pub const Config = extern struct {
 };
 
 const CONTROL_BUF_SIZE: usize = 64 * 1024;
-const QUEUE_SIZE: u16 = 512;
+pub const QUEUE_SIZE: u16 = 512;
 const MAX_CHAIN: usize = QUEUE_SIZE;
 const NUM_REQUEST_QUEUES: u32 = 1;
 const TOTAL_QUEUES: usize = 1 + NUM_REQUEST_QUEUES; // hiprio (0) + requestq (1)
@@ -106,6 +106,12 @@ pub const Fs = struct {
         self.transport.setIrqCallback(irq);
     }
 
+    pub fn reset(self: *Fs) void {
+        self.transport.reset();
+        self.last_avail = @splat(0);
+        self.server.resetState();
+    }
+
     pub fn read(self: *Fs, offset: u12) u32 {
         if (offset >= @backingInt(mmio.Reg.config)) {
             return self.readConfig(offset - @backingInt(mmio.Reg.config));
@@ -115,6 +121,10 @@ pub const Fs = struct {
 
     pub fn write(self: *Fs, offset: u12, value: u32) void {
         if (offset >= @backingInt(mmio.Reg.config)) return;
+        if (offset == @backingInt(mmio.Reg.status) and value == 0) {
+            self.reset();
+            return;
+        }
         self.transport.write(offset, value);
     }
 
@@ -132,7 +142,7 @@ pub const Fs = struct {
         if (queue_idx < TOTAL_QUEUES) self.processQueue(queue_idx);
     }
 
-    fn processQueue(self: *Fs, queue_idx: u32) void {
+    pub fn processQueue(self: *Fs, queue_idx: u32) void {
         const qc = self.transport.queues[queue_idx];
         const memory = self.guest_memory orelse return;
         var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
@@ -520,4 +530,10 @@ test "Fs device: identity, config space, FUSE_INIT, and zero-copy vectored READ/
         try testing.expect(std.mem.allEqual(u8, mem[@intCast(rbuf1)..][0 .. 40 * 1024], 0x5A));
         try testing.expect(std.mem.allEqual(u8, mem[@intCast(rbuf2)..][0 .. 40 * 1024], 0xA5));
     }
+
+    // 3. MMIO status=0 reset clears ring cursors and FUSE server session state.
+    dev.write(@backingInt(mmio.Reg.status), 0);
+    try testing.expectEqual(@as(u16, 0), dev.last_avail[0]);
+    try testing.expectEqual(@as(u16, 0), dev.last_avail[1]);
+    try testing.expect(!dev.server.initialized);
 }

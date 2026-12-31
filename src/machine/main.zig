@@ -602,6 +602,9 @@ pub const Machine = struct {
     /// virtio-mmio driver; NetKVM binds virtio-net-pci).
     pci_net: ?*pci.VirtioPciDevice = null,
     pci_mouse: ?*pci.VirtioPciDevice = null,
+    /// virtio-fs mirrored onto PCI for firmware (UEFI) boots so guests without
+    /// DTB virtio-mmio discovery can mount shared folders over virtio-fs-pci.
+    pci_fs: ?*pci.VirtioPciDevice = null,
     /// Devices currently asserting each shared INTx line (bit = slot / 4).
     pci_intx_asserted: [4]u8 = .{ 0, 0, 0, 0 },
 
@@ -878,6 +881,10 @@ pub const Machine = struct {
         if (self.pci_net) |device| {
             device.deinit();
             self.pci_net = null;
+        }
+        if (self.pci_fs) |device| {
+            device.deinit();
+            self.pci_fs = null;
         }
 
         if (self.ecam_host) |ecam| {
@@ -1670,9 +1677,12 @@ pub const Machine = struct {
             try builder.section(name, std.mem.asBytes(&vstate));
         }
 
-        // Drain any in-flight asynchronous block I/O before serializing device state.
+        // Drain any in-flight asynchronous block/NVMe I/O before serializing device state.
         if (self.block) |blk| blk.drain();
         if (self.block2) |blk2| blk2.drain();
+        for (self.nvme) |maybe_nvme| {
+            if (maybe_nvme) |nvme| nvme.drain();
+        }
 
         inline for (snapshot_sections) |Section| {
             try Section.capture(self, alloc, &builder);
@@ -3798,6 +3808,14 @@ pub const Machine = struct {
                 (if (self.config.enable_gpu) @as(u8, 3) else 0));
             mask |= @as(u16, 1) << net_slot;
         }
+        if (self.config.shared_dir != null) {
+            const rng_slot: u4 = @intCast(1 + self.config.blockDeviceCount() +
+                (if (self.config.enable_gpu) @as(u8, 3) else 0) +
+                @intFromBool(self.config.enable_net));
+            const balloon_slot: u4 = rng_slot + 2; // rng + p9
+            const fs_slot: u4 = balloon_slot + 1 + @intFromBool(self.config.enable_snd);
+            mask |= @as(u16, 1) << fs_slot;
+        }
         return mask;
     }
 
@@ -4335,12 +4353,16 @@ pub const Machine = struct {
         if (self.net) |net| {
             if (self.config.isFirmwareBoot() and self.pciNetEnabled()) self.pci_net = try self.createPciNet(net);
         }
+        if (self.fs) |fs_dev| {
+            self.pci_fs = try self.createPciFs(fs_dev);
+        }
     }
 
     const PCI_SLOT_KEYBOARD: u5 = 3;
     const PCI_SLOT_MOUSE: u5 = 4;
     const PCI_SLOT_NET: u5 = 5;
     const PCI_SLOT_USB: u5 = 6;
+    const PCI_SLOT_FS: u5 = 7;
 
     /// Firmware guests can use ACPI, which does not describe virtio-mmio
     /// devices. Expose the NIC on PCI regardless of the display backend.
@@ -4422,6 +4444,99 @@ pub const Machine = struct {
             offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
         {
             net.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), value);
+        }
+        return value;
+    }
+
+    /// Expose the virtio-fs device on PCI for UEFI/ACPI boots; the PCI
+    /// transport's queue setup is mirrored into the embedded MMIO transport on
+    /// every kick so both transports share the same FUSE 7.x server.
+    fn createPciFs(self: *Machine, fs_dev: *virtio.Fs) !*pci.VirtioPciDevice {
+        assert(self.ecam_host != null);
+        const device = try pci.VirtioPciDevice.init(
+            self.alloc,
+            26,
+            fs_dev.transport.device_features,
+            2,
+            @sizeOf(virtio.fs.Config),
+        );
+        errdefer device.deinit();
+        device.bar0_addr = @truncate(
+            MemoryLayout.PCI_MMIO_BASE + @as(u64, PCI_SLOT_FS) * pci.virtio_pci.BAR0_SIZE,
+        );
+        for (device.transport.queues) |*queue| {
+            queue.size_max = virtio.fs.QUEUE_SIZE;
+            queue.size = virtio.fs.QUEUE_SIZE;
+        }
+        device.transport.setDeviceConfig(std.mem.asBytes(&fs_dev.config));
+        device.transport.setNotifyCallback(pciFsNotify, self);
+        fs_dev.setIrqCallback(virtio.mmio.Irq.initRaw(pciFsIrq, self));
+        // Class 01h/80h Mass storage controller (other).
+        device.config[0x09] = 0x00;
+        device.config[0x0A] = 0x80;
+        device.config[0x0B] = 0x01;
+        const ecam_device = pci.PciDevice{ .config = device.config, .present = true };
+        try self.ecam_host.?.addDevice(PCI_SLOT_FS, 0, ecam_device);
+        log.info("initialized virtio-pci-fs at PCI 00:0{}.0, BAR0=0x{x}", .{
+            PCI_SLOT_FS,
+            device.bar0_addr,
+        });
+        return device;
+    }
+
+    fn pciFsNotify(queue_idx: u32, userdata: ?*anyopaque) void {
+        const self: *Machine = @ptrCast(@alignCast(userdata));
+        const device = self.pci_fs orelse return;
+        const fs_dev = self.fs orelse return;
+        if (queue_idx >= device.transport.queues.len or queue_idx >= fs_dev.transport.queues.len) {
+            return;
+        }
+        fs_dev.transport.driver_features = device.transport.driver_features;
+        const source = device.transport.queues[queue_idx];
+        const target = &fs_dev.transport.queues[queue_idx];
+        target.num = source.size;
+        target.ready = source.enable;
+        target.desc_addr = source.desc_addr;
+        target.driver_addr = source.driver_addr;
+        target.device_addr = source.device_addr;
+        fs_dev.processQueue(queue_idx);
+    }
+
+    fn pciFsIrq(level: bool, userdata: ?*anyopaque) void {
+        const self: *Machine = @ptrCast(@alignCast(userdata));
+        if (self.pci_fs) |device| {
+            if (self.fs) |fs_dev| {
+                device.transport.isr_status.queue_interrupt =
+                    fs_dev.transport.interrupt_status.used_buffer;
+                device.transport.isr_status.config_change =
+                    fs_dev.transport.interrupt_status.config_change;
+            }
+        }
+        self.setPciIntx(PCI_SLOT_FS, level);
+    }
+
+    fn pciFsBarWrite(
+        pci_fs: *pci.VirtioPciDevice,
+        fs_dev: *virtio.Fs,
+        offset: u32,
+        size: u8,
+        value: u32,
+    ) void {
+        pci_fs.writeBar0(offset, size, value);
+        if (pciDeviceResetWritten(offset, value)) fs_dev.reset();
+    }
+
+    fn pciFsBarRead(
+        pci_fs: *pci.VirtioPciDevice,
+        fs_dev: *virtio.Fs,
+        offset: u32,
+        size: u8,
+    ) u32 {
+        const value = pci_fs.readBar0(offset, size);
+        if (offset >= pci.virtio_pci.BAR_ISR_OFFSET and
+            offset < pci.virtio_pci.BAR_ISR_OFFSET + pci.virtio_pci.BAR_ISR_SIZE)
+        {
+            fs_dev.transport.write(@backingInt(virtio.mmio.Reg.interrupt_ack), value);
         }
         return value;
     }
@@ -4952,6 +5067,7 @@ pub const Machine = struct {
                 PCI_SLOT_KEYBOARD => pciInputBarRead(self.device, m.keyboard.?, offset, size),
                 PCI_SLOT_MOUSE => pciInputBarRead(self.device, m.mouse.?, offset, size),
                 PCI_SLOT_NET => pciNetBarRead(self.device, m.net.?, offset, size),
+                PCI_SLOT_FS => pciFsBarRead(self.device, m.fs.?, offset, size),
                 else => unreachable,
             };
         }
@@ -4966,13 +5082,14 @@ pub const Machine = struct {
                 PCI_SLOT_KEYBOARD => pciInputBarWrite(self.device, m.keyboard.?, offset, size, low),
                 PCI_SLOT_MOUSE => pciInputBarWrite(self.device, m.mouse.?, offset, size, low),
                 PCI_SLOT_NET => pciNetBarWrite(self.device, m.net.?, offset, size, low),
+                PCI_SLOT_FS => pciFsBarWrite(self.device, m.fs.?, offset, size, low),
                 else => unreachable,
             }
         }
     };
 
     fn pciBarReadAt(self: *Machine, addr: u64, size: u8) ?u64 {
-        for (0..PCI_SLOT_USB + 1) |slot| {
+        for (0..PCI_SLOT_FS + 1) |slot| {
             const device = self.pciFunctionAt(@intCast(slot)) orelse continue;
             const offset = device.barOffset(addr) orelse continue;
             return device.readBar(offset, size);
@@ -4981,7 +5098,7 @@ pub const Machine = struct {
     }
 
     fn pciBarWriteAt(self: *Machine, addr: u64, size: u8, value: u64) bool {
-        for (0..PCI_SLOT_USB + 1) |slot| {
+        for (0..PCI_SLOT_FS + 1) |slot| {
             const device = self.pciFunctionAt(@intCast(slot)) orelse continue;
             const offset = device.barOffset(addr) orelse continue;
             device.writeBar(offset, size, value);
@@ -5084,6 +5201,7 @@ pub const Machine = struct {
             PCI_SLOT_KEYBOARD => self.pci_keyboard,
             PCI_SLOT_MOUSE => self.pci_mouse,
             PCI_SLOT_NET => self.pci_net,
+            PCI_SLOT_FS => self.pci_fs,
             else => null,
         } orelse return null;
         return .{ .virtio = .{ .machine = self, .device = device, .slot = slot } };

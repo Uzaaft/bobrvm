@@ -487,7 +487,7 @@ pub const VirtioFsServer = struct {
         }
     }
 
-    fn resetState(self: *VirtioFsServer) void {
+    pub fn resetState(self: *VirtioFsServer) void {
         var h_iter = self.handles.valueIterator();
         while (h_iter.next()) |h| closeOpenHandle(h);
         self.handles.clearRetainingCapacity();
@@ -878,7 +878,8 @@ pub const VirtioFsServer = struct {
             if (fh_fd) |fd| {
                 if (std.c.ftruncate(fd, new_size) != 0) return error.Errno;
             } else {
-                const resolved = try self.resolveNodeParent(nodeid);
+                var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const resolved = try self.resolveNodeParent(nodeid, &name_buf);
                 defer resolved.dir.close();
                 var oflags = std.c.O{};
                 oflags.ACCMODE = .WRONLY;
@@ -898,7 +899,8 @@ pub const VirtioFsServer = struct {
                 const root_fd = try self.ensureRoot();
                 if (std.c.fchmod(root_fd, perms) != 0) return error.Errno;
             } else {
-                const resolved = try self.resolveNodeParent(nodeid);
+                var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const resolved = try self.resolveNodeParent(nodeid, &name_buf);
                 defer resolved.dir.close();
                 if (c.fchmodat(resolved.dir.fd, resolved.name_z.ptr, perms, c.AT_SYMLINK_NOFOLLOW) != 0) {
                     return error.Errno;
@@ -924,7 +926,8 @@ pub const VirtioFsServer = struct {
 
     fn opReadlink(self: *VirtioFsServer, nodeid: u64, out: []u8) Error!usize {
         if (nodeid == FUSE_ROOT_ID) return error.Invalid;
-        const resolved = try self.resolveNodeParent(nodeid);
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved = try self.resolveNodeParent(nodeid, &name_buf);
         defer resolved.dir.close();
         var link_buf: [std.fs.max_path_bytes]u8 = undefined;
         const n = c.readlinkat(resolved.dir.fd, resolved.name_z.ptr, &link_buf, link_buf.len);
@@ -1090,7 +1093,8 @@ pub const VirtioFsServer = struct {
         if (!validName(new_name)) return error.Access;
         if (lin.oldnodeid == FUSE_ROOT_ID) return error.Access;
 
-        const old_resolved = try self.resolveNodeParent(lin.oldnodeid);
+        var old_name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const old_resolved = try self.resolveNodeParent(lin.oldnodeid, &old_name_buf);
         defer old_resolved.dir.close();
         const new_dir = try self.borrowOrOpenDirFd(new_parent_id);
         defer new_dir.close();
@@ -1123,7 +1127,8 @@ pub const VirtioFsServer = struct {
             const root_fd = try self.ensureRoot();
             break :blk std.c.openat(root_fd, ".", oflags);
         } else blk: {
-            const resolved = try self.resolveNodeParent(nodeid);
+            var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const resolved = try self.resolveNodeParent(nodeid, &name_buf);
             defer resolved.dir.close();
             break :blk std.c.openat(resolved.dir.fd, resolved.name_z.ptr, oflags);
         };
@@ -1366,7 +1371,16 @@ pub const VirtioFsServer = struct {
         const h = self.handles.get(lin.fh) orelse return error.BadFd;
         if (h.is_dir) return error.IsDir;
         const off = std.math.cast(std.c.off_t, lin.offset) orelse return error.Invalid;
-        const rc = std.c.lseek(h.fd, off, @intCast(lin.whence));
+        // Linux SEEK_DATA=3, SEEK_HOLE=4; Darwin inverts them (SEEK_HOLE=3, SEEK_DATA=4).
+        const host_whence: c_int = switch (lin.whence) {
+            0 => std.c.SEEK.SET,
+            1 => std.c.SEEK.CUR,
+            2 => std.c.SEEK.END,
+            3 => if (comptime builtin.os.tag == .macos) 4 else 3,
+            4 => if (comptime builtin.os.tag == .macos) 3 else 4,
+            else => return error.Invalid,
+        };
+        const rc = std.c.lseek(h.fd, off, host_whence);
         if (rc < 0) return error.Errno;
         const reply = FuseLseekOut{ .offset = @intCast(rc) };
         @memcpy(out[0..@sizeOf(FuseLseekOut)], std.mem.asBytes(&reply));
@@ -1416,10 +1430,9 @@ pub const VirtioFsServer = struct {
         }
     };
 
-    const ResolvedNode = struct {
+    const ResolvedParent = struct {
         dir: DirHandle,
-        name_buf: [std.fs.max_path_bytes]u8 = undefined,
-        name_z: [:0]const u8 = "",
+        name_z: [:0]const u8,
     };
 
     fn registerLookup(
@@ -1538,13 +1551,15 @@ pub const VirtioFsServer = struct {
         return cur_handle;
     }
 
-    fn resolveNodeParent(self: *VirtioFsServer, nodeid: u64) Error!ResolvedNode {
+    fn resolveNodeParent(
+        self: *VirtioFsServer,
+        nodeid: u64,
+        name_storage: []u8,
+    ) Error!ResolvedParent {
         const inode = self.inodes.get(nodeid) orelse return error.NoEnt;
+        const name_z = try nameZInto(inode.name, name_storage);
         const parent_dir = try self.borrowOrOpenDirFd(inode.parent_id);
-        errdefer parent_dir.close();
-        var res = ResolvedNode{ .dir = parent_dir };
-        res.name_z = try nameZInto(inode.name, &res.name_buf);
-        return res;
+        return .{ .dir = parent_dir, .name_z = name_z };
     }
 
     fn statNode(self: *VirtioFsServer, nodeid: u64) Error!HostStat {
@@ -1559,7 +1574,8 @@ pub const VirtioFsServer = struct {
             if (c.fstat(dfd, &st) != 0 or st.st_nlink == 0) return error.NoEnt;
             return st;
         }
-        const resolved = try self.resolveNodeParent(nodeid);
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const resolved = try self.resolveNodeParent(nodeid, &name_buf);
         defer resolved.dir.close();
         if (c.fstatat(resolved.dir.fd, resolved.name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
             return error.Errno;
@@ -1917,5 +1933,40 @@ test "virtio_fs: full FUSE 7.x lifecycle (init, mkdir, create, write, read, read
         const rn = srv.handle(ro, &resp_buf);
         try testing.expectEqual(@as(usize, 16), rn);
         try testing.expectEqual(-L_EROFS, std.mem.bytesToValue(FuseOutHeader, resp_buf[0..16]).err);
+        srv.read_only = false;
+    }
+
+    // 7. FUSE_LSEEK Linux SEEK_DATA (3) vs SEEK_HOLE (4) translation and invalid whence rejection.
+    {
+        // Re-open moved.txt via resolveNodeParent + opOpen, setattr size, and test lseek.
+        const open_in = FuseOpenIn{ .flags = L_O_RDWR, .open_flags = 0 };
+        const open_req = buildFuseReq(&req_buf, FUSE_OPEN, 11, file_id, std.mem.asBytes(&open_in));
+        const open_n = srv.handle(open_req, &resp_buf);
+        try testing.expectEqual(@as(usize, 32), open_n);
+        try testing.expectEqual(@as(i32, 0), std.mem.bytesToValue(FuseOutHeader, resp_buf[0..16]).err);
+        const seek_fh = std.mem.bytesToValue(FuseOpenOut, resp_buf[16..32]).fh;
+
+        // Linux SEEK_DATA (3) at offset 0 on non-empty file returns 0 (start of data).
+        const data_in = FuseLseekIn{ .fh = seek_fh, .offset = 0, .whence = 3, .padding = 0 };
+        const data_req = buildFuseReq(&req_buf, FUSE_LSEEK, 12, file_id, std.mem.asBytes(&data_in));
+        const data_n = srv.handle(data_req, &resp_buf);
+        try testing.expectEqual(@as(usize, 24), data_n);
+        try testing.expectEqual(@as(i32, 0), std.mem.bytesToValue(FuseOutHeader, resp_buf[0..16]).err);
+        try testing.expectEqual(@as(u64, 0), std.mem.bytesToValue(FuseLseekOut, resp_buf[16..24]).offset);
+
+        // Linux SEEK_HOLE (4) at offset 0 returns EOF (16 = len("hello virtio-fs!")).
+        const hole_in = FuseLseekIn{ .fh = seek_fh, .offset = 0, .whence = 4, .padding = 0 };
+        const hole_req = buildFuseReq(&req_buf, FUSE_LSEEK, 13, file_id, std.mem.asBytes(&hole_in));
+        const hole_n = srv.handle(hole_req, &resp_buf);
+        try testing.expectEqual(@as(usize, 24), hole_n);
+        try testing.expectEqual(@as(i32, 0), std.mem.bytesToValue(FuseOutHeader, resp_buf[0..16]).err);
+        try testing.expectEqual(@as(u64, 16), std.mem.bytesToValue(FuseLseekOut, resp_buf[16..24]).offset);
+
+        // Invalid whence must return -EINVAL.
+        const bad_in = FuseLseekIn{ .fh = seek_fh, .offset = 0, .whence = 99, .padding = 0 };
+        const bad_req = buildFuseReq(&req_buf, FUSE_LSEEK, 14, file_id, std.mem.asBytes(&bad_in));
+        const bad_n = srv.handle(bad_req, &resp_buf);
+        try testing.expectEqual(@as(usize, 16), bad_n);
+        try testing.expectEqual(-L_EINVAL, std.mem.bytesToValue(FuseOutHeader, resp_buf[0..16]).err);
     }
 }

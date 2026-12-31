@@ -655,6 +655,10 @@ pub const Block = struct {
             self.writeConfig(offset - @backingInt(mmio.Reg.config), value);
             return;
         }
+        if (offset == @backingInt(mmio.Reg.status) and value == 0) {
+            self.reset();
+            return;
+        }
         self.transport.write(offset, value);
     }
 
@@ -2312,4 +2316,10 @@ test "Block multi-queue (VIRTIO_BLK_F_MQ) processes multiple request queues" {
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
     try std.testing.expect(std.mem.allEqual(u8, mem[0x2000..0x3000], 0x1A));
     try std.testing.expect(std.mem.allEqual(u8, mem[0x3000..0x4000], 0x2B));
+
+    // MMIO status=0 reset drains async I/O and resets all queue ring cursors.
+    blk.write(@backingInt(mmio.Reg.status), 0);
+    try std.testing.expectEqual(@as(u16, 0), blk.request_last_avail);
+    try std.testing.expectEqual(@as(u16, 0), blk.extra_last_avail[0]);
+    try std.testing.expectEqual(@as(u8, 0), blk.backpressured_queues);
 }
