@@ -35,8 +35,8 @@ stack.
 Use the repository scripts to install compatible components:
 
 ```sh
-tools/build-virglrenderer-macos.sh
-tools/build-kosmickrisp.sh
+third_party/sync.sh
+third_party/build.sh
 zig build -Dgpu-venus
 ```
 

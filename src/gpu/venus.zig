@@ -4,6 +4,7 @@
 //! driver backed by Metal. See `docs/gpu-venus-moltenvk.md`.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const log = std.log.scoped(.venus);
 
@@ -21,11 +22,19 @@ pub const INIT_FLAGS: c_int = RENDERER_VENUS | RENDERER_NO_VIRGL | RENDERER_REND
 /// Point virglrenderer at the `virgl_render_server` binary. Must be called
 /// before init(); virglrenderer reads RENDER_SERVER_EXEC_PATH from the env when
 /// it forks the Venus render server. Requires the macOS-patched virglrenderer
-/// (SOCK_STREAM proxy + kqueue fix; tools/build-virglrenderer-macos.sh).
+/// (SOCK_STREAM proxy + kqueue fix; see `third_party/build.sh`).
 pub fn setRenderServerPath(path: [:0]const u8) void {
     _ = setenv("RENDER_SERVER_EXEC_PATH", path.ptr, 1);
 }
 extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) callconv(.c) c_int;
+extern "c" fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
+extern "c" fn access(path: [*:0]const u8, mode: c_int) callconv(.c) c_int;
+extern "c" fn realpath(file_name: [*:0]const u8, resolved_name: [*]u8) callconv(.c) ?[*:0]u8;
+const F_OK: c_int = 0;
+
+const dyld = if (builtin.os.tag == .macos) struct {
+    extern "c" fn _NSGetExecutablePath(buf: [*]u8, bufsize: *u32) callconv(.c) c_int;
+} else struct {};
 
 /// Venus capset ID from virglrenderer.
 pub const CAPSET_VIRGL: u32 = 1;
@@ -414,29 +423,229 @@ var host_lock: SpinLock = .{};
 var global_host: ?Host = null;
 var active_clients: usize = 0;
 
-/// Configure the render-server binary + KosmicKrisp ICD paths from the build's
-/// virgl install prefix, without clobbering values the user set in the env. The
-/// render server (RENDER_SERVER_EXEC_PATH) and ICD (VK_ICD_FILENAMES) can be set
-/// after launch since virglrenderer reads them at init; DYLD_LIBRARY_PATH cannot
-/// (dyld reads it at exec) so the vulkan-loader path still comes from the env.
+pub const ExistsFn = *const fn (path: [:0]const u8) bool;
+
+fn pathExists(path: [:0]const u8) bool {
+    return access(path.ptr, F_OK) == 0;
+}
+
+fn currentExePath(buf: []u8) ?[]const u8 {
+    if (comptime builtin.os.tag != .macos) return null;
+    var raw: [std.fs.max_path_bytes:0]u8 = @splat(0);
+    var size: u32 = @intCast(raw.len);
+    if (dyld._NSGetExecutablePath(&raw, &size) != 0) return null;
+    const raw_z = std.mem.sliceTo(&raw, 0);
+    if (buf.len >= std.fs.max_path_bytes) {
+        if (realpath(raw_z.ptr, buf.ptr)) |resolved| {
+            return std.mem.sliceTo(resolved, 0);
+        }
+    }
+    if (raw_z.len > buf.len) return null;
+    @memcpy(buf[0..raw_z.len], raw_z);
+    return buf[0..raw_z.len];
+}
+
+/// Extract `<App>.app/Contents` when `exe_path` points to
+/// `<App>.app/Contents/MacOS/<executable>`.
+pub fn appContentsDirFromExePath(exe_path: []const u8) ?[]const u8 {
+    const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(exe_dir), "MacOS")) return null;
+    const contents_dir = std.fs.path.dirname(exe_dir) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(contents_dir), "Contents")) return null;
+    return contents_dir;
+}
+
+fn binPrefixFromExePath(exe_path: []const u8) ?[]const u8 {
+    const exe_dir = std.fs.path.dirname(exe_path) orelse return null;
+    if (!std.mem.eql(u8, std.fs.path.basename(exe_dir), "bin")) return null;
+    return std.fs.path.dirname(exe_dir);
+}
+
+fn checkCandidate(
+    buf: []u8,
+    comptime fmt: []const u8,
+    args: anytype,
+    exists: ExistsFn,
+) ?[:0]const u8 {
+    const p = std.mem.printSentinel(buf, fmt, args, 0) catch return null;
+    return if (exists(p)) p else null;
+}
+
+/// Resolve `virgl_render_server` checking app bundle (`Contents/Helpers`),
+/// sibling CLI prefix (`<prefix>/libexec`), configured `virgl_prefix`, and
+/// `/opt/homebrew`.
+pub fn resolveRenderServerPathWith(
+    buf: []u8,
+    exe_path: ?[]const u8,
+    prefix: []const u8,
+    exists: ExistsFn,
+) ?[:0]const u8 {
+    if (exe_path) |exe| {
+        if (appContentsDirFromExePath(exe)) |contents| {
+            if (checkCandidate(buf, "{s}/Helpers/virgl_render_server", .{contents}, exists)) |p| {
+                return p;
+            }
+        }
+        if (binPrefixFromExePath(exe)) |bin_prefix| {
+            if (checkCandidate(buf, "{s}/libexec/virgl_render_server", .{bin_prefix}, exists)) |p| {
+                return p;
+            }
+        }
+    }
+    if (prefix.len != 0) {
+        if (checkCandidate(buf, "{s}/libexec/virgl_render_server", .{prefix}, exists)) |p| {
+            return p;
+        }
+    }
+    return checkCandidate(buf, "/opt/homebrew/libexec/virgl_render_server", .{}, exists);
+}
+
+/// Resolve the KosmicKrisp Vulkan ICD manifest checking app bundle
+/// (`Contents/Resources/vulkan/icd.d`), sibling CLI prefix, configured
+/// `virgl_prefix`, and `/opt/homebrew`.
+pub fn resolveIcdPathWith(
+    buf: []u8,
+    exe_path: ?[]const u8,
+    prefix: []const u8,
+    exists: ExistsFn,
+) ?[:0]const u8 {
+    const rel = "vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json";
+    if (exe_path) |exe| {
+        if (appContentsDirFromExePath(exe)) |contents| {
+            if (checkCandidate(buf, "{s}/Resources/{s}", .{ contents, rel }, exists)) |p| {
+                return p;
+            }
+        }
+        if (binPrefixFromExePath(exe)) |bin_prefix| {
+            if (checkCandidate(buf, "{s}/share/{s}", .{ bin_prefix, rel }, exists)) |p| {
+                return p;
+            }
+        }
+    }
+    if (prefix.len != 0) {
+        if (checkCandidate(buf, "{s}/share/{s}", .{ prefix, rel }, exists)) |p| {
+            return p;
+        }
+    }
+    return checkCandidate(buf, "/opt/homebrew/share/{s}", .{rel}, exists);
+}
+
+/// Resolve `libvirglrenderer.1.dylib` checking app bundle (`Contents/Frameworks`),
+/// sibling CLI prefix (`<prefix>/lib`), configured `virgl_prefix`, and
+/// `/opt/homebrew`.
+pub fn resolveVirglLibraryPathWith(
+    buf: []u8,
+    exe_path: ?[]const u8,
+    prefix: []const u8,
+    exists: ExistsFn,
+) ?[:0]const u8 {
+    if (exe_path) |exe| {
+        if (appContentsDirFromExePath(exe)) |contents| {
+            if (checkCandidate(buf, "{s}/Frameworks/libvirglrenderer.1.dylib", .{contents}, exists)) |p| {
+                return p;
+            }
+        }
+        if (binPrefixFromExePath(exe)) |bin_prefix| {
+            if (checkCandidate(buf, "{s}/lib/libvirglrenderer.1.dylib", .{bin_prefix}, exists)) |p| {
+                return p;
+            }
+        }
+    }
+    if (prefix.len != 0) {
+        if (checkCandidate(buf, "{s}/lib/libvirglrenderer.1.dylib", .{prefix}, exists)) |p| {
+            return p;
+        }
+    }
+    return checkCandidate(buf, "/opt/homebrew/lib/libvirglrenderer.1.dylib", .{}, exists);
+}
+
+/// Resolve `<App>.app/Contents/Frameworks` when a bundled Vulkan loader is
+/// shipped inside the app bundle.
+pub fn resolveFrameworksDirWith(
+    buf: []u8,
+    exe_path: ?[]const u8,
+    exists: ExistsFn,
+) ?[:0]const u8 {
+    const exe = exe_path orelse return null;
+    const contents = appContentsDirFromExePath(exe) orelse return null;
+    var probe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (checkCandidate(&probe_buf, "{s}/Frameworks/libvulkan.1.dylib", .{contents}, exists) == null) {
+        return null;
+    }
+    return std.mem.printSentinel(buf, "{s}/Frameworks", .{contents}, 0) catch null;
+}
+
+pub fn resolveRenderServerPath(buf: []u8) ?[:0]const u8 {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return resolveRenderServerPathWith(buf, currentExePath(&exe_buf), build_options.virgl_prefix, pathExists);
+}
+
+pub fn resolveIcdPath(buf: []u8) ?[:0]const u8 {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return resolveIcdPathWith(buf, currentExePath(&exe_buf), build_options.virgl_prefix, pathExists);
+}
+
+pub fn resolveVirglLibraryPath(buf: []u8) ?[:0]const u8 {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return resolveVirglLibraryPathWith(buf, currentExePath(&exe_buf), build_options.virgl_prefix, pathExists);
+}
+
+pub fn resolveFrameworksDir(buf: []u8) ?[:0]const u8 {
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    return resolveFrameworksDirWith(buf, currentExePath(&exe_buf), pathExists);
+}
+
+/// Report whether the host Venus runtime (render server + Vulkan ICD) is
+/// present via explicit environment override, app bundle, or local prefix.
+pub fn isHostStackPresent() bool {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const has_server = blk: {
+        if (getenv("RENDER_SERVER_EXEC_PATH")) |env_p| {
+            break :blk access(env_p, F_OK) == 0;
+        }
+        break :blk resolveRenderServerPath(&buf) != null;
+    };
+    if (!has_server) return false;
+    if (getenv("VK_DRIVER_FILES")) |env_p| return access(env_p, F_OK) == 0;
+    if (getenv("VK_ICD_FILENAMES")) |env_p| return access(env_p, F_OK) == 0;
+    return resolveIcdPath(&buf) != null;
+}
+
+/// Configure the render-server binary, KosmicKrisp ICD manifest, and child
+/// library fallback search path from the app bundle or local virgl prefix,
+/// without clobbering values the user set in the environment.
 fn configureEnv() void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     if (getenv("RENDER_SERVER_EXEC_PATH") == null) {
-        const p = std.mem.printSentinel(&buf, "{s}/libexec/virgl_render_server", .{build_options.virgl_prefix}, 0) catch return;
-        _ = setenv("RENDER_SERVER_EXEC_PATH", p.ptr, 1);
+        if (resolveRenderServerPath(&buf)) |p| {
+            _ = setenv("RENDER_SERVER_EXEC_PATH", p.ptr, 1);
+        }
     }
-    if (getenv("VK_ICD_FILENAMES") == null) {
-        // KosmicKrisp: the only Vulkan-on-Metal driver with the zink
-        // requirements (robustness2 nullDescriptor — MoltenVK reports 0), i.e.
-        // the route to high guest GL. Its missing VK_EXT_metal_objects is
-        // covered by our virglrenderer host-pointer-import patch
-        // (tools/patches/virglrenderer-0001-vkr-host-pointer-shm-import.patch;
-        // probes: tools/host_vk_mem_probe.m, /tmp/hostptr_probe).
-        const p = std.mem.printSentinel(&buf, "{s}/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json", .{build_options.virgl_prefix}, 0) catch return;
-        _ = setenv("VK_ICD_FILENAMES", p.ptr, 1);
+    if (getenv("VK_ICD_FILENAMES") == null and getenv("VK_DRIVER_FILES") == null) {
+        // KosmicKrisp is the Vulkan-on-Metal driver exposing the extensions
+        // guest Zink/OpenGL 4.3 requires (e.g. robustness2 nullDescriptor).
+        if (resolveIcdPath(&buf)) |p| {
+            _ = setenv("VK_ICD_FILENAMES", p.ptr, 1);
+        }
+    }
+    // `virgl_render_server` is spawned by `virgl_renderer_init` and dlopens
+    // `libvulkan.1.dylib`. Point child dynamic loading at bundled Frameworks
+    // first, falling back to local prefix + Homebrew libraries for CLI runs.
+    if (getenv("DYLD_FALLBACK_LIBRARY_PATH") == null and getenv("DYLD_LIBRARY_PATH") == null) {
+        if (resolveFrameworksDir(&buf)) |fw_dir| {
+            _ = setenv("DYLD_FALLBACK_LIBRARY_PATH", fw_dir.ptr, 1);
+        } else if (pathExists("/opt/homebrew/opt/vulkan-loader/lib/libvulkan.1.dylib")) {
+            if (std.mem.printSentinel(
+                &buf,
+                "{s}/lib:/opt/homebrew/opt/vulkan-loader/lib:/opt/homebrew/opt/spirv-tools/lib:/opt/homebrew/lib",
+                .{build_options.virgl_prefix},
+                0,
+            )) |fallback| {
+                _ = setenv("DYLD_FALLBACK_LIBRARY_PATH", fallback.ptr, 1);
+            } else |_| {}
+        }
     }
 }
-extern "c" fn getenv(name: [*:0]const u8) callconv(.c) ?[*:0]const u8;
 
 /// Acquire a reference to the process-global Venus host, initializing it on
 /// the first active client. Safe across repeated VM start/stop cycles and
@@ -476,7 +685,113 @@ pub fn ensureHost() ?*Host {
     return acquireHost();
 }
 
-/// Compatibility alias for `releaseHost()`.
+/// Compatibility alias for `deinitHost()`.
 pub fn deinitHost() void {
     releaseHost();
+}
+
+test "appContentsDirFromExePath parses macOS app bundle executable paths" {
+    try std.testing.expectEqualStrings(
+        "/Applications/Bobrvm.app/Contents",
+        appContentsDirFromExePath("/Applications/Bobrvm.app/Contents/MacOS/Bobrvm").?,
+    );
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        appContentsDirFromExePath("/usr/local/bin/bobrvm"),
+    );
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        appContentsDirFromExePath("/tmp/MacOS/Bobrvm"),
+    );
+}
+
+test "bundle-relative Venus runtime discovery prefers app bundle over local prefix" {
+    const Mock = struct {
+        fn bundleOnly(p: [:0]const u8) bool {
+            return std.mem.eql(u8, p, "/Applications/Bobrvm.app/Contents/Helpers/virgl_render_server") or
+                std.mem.eql(u8, p, "/Applications/Bobrvm.app/Contents/Resources/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json") or
+                std.mem.eql(u8, p, "/Applications/Bobrvm.app/Contents/Frameworks/libvirglrenderer.1.dylib") or
+                std.mem.eql(u8, p, "/Applications/Bobrvm.app/Contents/Frameworks/libvulkan.1.dylib") or
+                std.mem.eql(u8, p, "/prefix/libexec/virgl_render_server") or
+                std.mem.eql(u8, p, "/prefix/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json") or
+                std.mem.eql(u8, p, "/prefix/lib/libvirglrenderer.1.dylib");
+        }
+    };
+    var buf: [256]u8 = undefined;
+    const exe = "/Applications/Bobrvm.app/Contents/MacOS/Bobrvm";
+
+    try std.testing.expectEqualStrings(
+        "/Applications/Bobrvm.app/Contents/Helpers/virgl_render_server",
+        resolveRenderServerPathWith(&buf, exe, "/prefix", Mock.bundleOnly).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/Applications/Bobrvm.app/Contents/Resources/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+        resolveIcdPathWith(&buf, exe, "/prefix", Mock.bundleOnly).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/Applications/Bobrvm.app/Contents/Frameworks/libvirglrenderer.1.dylib",
+        resolveVirglLibraryPathWith(&buf, exe, "/prefix", Mock.bundleOnly).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/Applications/Bobrvm.app/Contents/Frameworks",
+        resolveFrameworksDirWith(&buf, exe, Mock.bundleOnly).?,
+    );
+}
+
+test "Venus runtime discovery falls back to CLI prefix then configured virgl_prefix" {
+    const Mock = struct {
+        fn prefixOnly(p: [:0]const u8) bool {
+            return std.mem.eql(u8, p, "/custom/prefix/libexec/virgl_render_server") or
+                std.mem.eql(u8, p, "/custom/prefix/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json") or
+                std.mem.eql(u8, p, "/custom/prefix/lib/libvirglrenderer.1.dylib");
+        }
+        fn cliSibling(p: [:0]const u8) bool {
+            return std.mem.eql(u8, p, "/opt/bobrvm/libexec/virgl_render_server") or
+                std.mem.eql(u8, p, "/opt/bobrvm/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json") or
+                std.mem.eql(u8, p, "/opt/bobrvm/lib/libvirglrenderer.1.dylib");
+        }
+        fn none(_: [:0]const u8) bool {
+            return false;
+        }
+    };
+    var buf: [256]u8 = undefined;
+
+    try std.testing.expectEqualStrings(
+        "/custom/prefix/libexec/virgl_render_server",
+        resolveRenderServerPathWith(&buf, "/Applications/Bobrvm.app/Contents/MacOS/Bobrvm", "/custom/prefix", Mock.prefixOnly).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/custom/prefix/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+        resolveIcdPathWith(&buf, "/Applications/Bobrvm.app/Contents/MacOS/Bobrvm", "/custom/prefix", Mock.prefixOnly).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/custom/prefix/lib/libvirglrenderer.1.dylib",
+        resolveVirglLibraryPathWith(&buf, "/Applications/Bobrvm.app/Contents/MacOS/Bobrvm", "/custom/prefix", Mock.prefixOnly).?,
+    );
+    try std.testing.expectEqual(
+        @as(?[:0]const u8, null),
+        resolveFrameworksDirWith(&buf, "/Applications/Bobrvm.app/Contents/MacOS/Bobrvm", Mock.prefixOnly),
+    );
+
+    try std.testing.expectEqualStrings(
+        "/opt/bobrvm/libexec/virgl_render_server",
+        resolveRenderServerPathWith(&buf, "/opt/bobrvm/bin/bobrvm", "/custom/prefix", Mock.cliSibling).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/opt/bobrvm/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json",
+        resolveIcdPathWith(&buf, "/opt/bobrvm/bin/bobrvm", "/custom/prefix", Mock.cliSibling).?,
+    );
+    try std.testing.expectEqualStrings(
+        "/opt/bobrvm/lib/libvirglrenderer.1.dylib",
+        resolveVirglLibraryPathWith(&buf, "/opt/bobrvm/bin/bobrvm", "/custom/prefix", Mock.cliSibling).?,
+    );
+
+    try std.testing.expectEqual(
+        @as(?[:0]const u8, null),
+        resolveRenderServerPathWith(&buf, null, "/missing", Mock.none),
+    );
+    try std.testing.expectEqual(
+        @as(?[:0]const u8, null),
+        resolveIcdPathWith(&buf, null, "/missing", Mock.none),
+    );
 }

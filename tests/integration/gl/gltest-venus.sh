@@ -11,8 +11,8 @@
 #
 # Prereqs:
 #   - zig build -Dgpu-venus                       (advertises the venus capset)
-#   - upstream virglrenderer                      (~/.local/opt/virgl-upstream)
-#   - tools/build-kosmickrisp.sh                  (KosmicKrisp dylib in /opt/homebrew/lib)
+#   - third_party/sync.sh && third_party/build.sh (virglrenderer in ~/.local/opt/virgl-upstream
+#                                                  + KosmicKrisp in /opt/homebrew/lib)
 #   - GL_ASSETS=<dir with nixos-Image, nixos-initrd, nixos-aarch64.iso, gl-mesa26.squashfs>
 #     (gl-mesa26.squashfs = Mesa >=25.2 closure + /shim/venus_align_shim.so;
 #      Mesa 25.0.x guests hit the vn_icd interface-version bug and fail.)

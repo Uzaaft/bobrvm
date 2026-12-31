@@ -21,10 +21,16 @@ pub const Configuration = enum {
     }
 };
 
+pub const Options = struct {
+    gpu_venus: bool = false,
+    virgl_prefix: []const u8 = "",
+};
+
 pub fn create(
     b: *std.Build,
     xcframework: *XCFrameworkStep,
     optimize: std.builtin.OptimizeMode,
+    options: Options,
 ) *XcodebuildStep {
     const configuration: Configuration = switch (optimize) {
         .debug => .Debug,
@@ -38,6 +44,15 @@ pub fn create(
         configuration.toString(),
         "--skip-dependencies",
     });
+    if (options.gpu_venus) {
+        build_step.addArgs(&.{
+            "--venus",
+            "--virgl-prefix",
+            options.virgl_prefix,
+        });
+    } else {
+        build_step.addArg("--no-venus");
+    }
     build_step.expectExitCode(0);
     build_step.step.dependOn(xcframework.step);
 

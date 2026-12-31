@@ -210,7 +210,7 @@ pub fn build(b: *std.Build) !void {
 
     // Venus (KosmicKrisp) GPU backend — opt-in. When set, the GPU device routes
     // 3D contexts to virglrenderer(venus); the default build never links it.
-    // Needs the macOS-patched virglrenderer (tools/build-virglrenderer-macos.sh).
+    // Needs the macOS-patched virglrenderer (see third_party/build.sh).
     const gpu_venus = b.option(
         bool,
         "gpu-venus",
@@ -257,6 +257,12 @@ pub fn build(b: *std.Build) !void {
             if (enabled) {
                 m.addLibraryPath(.{ .cwd_relative = libdir });
                 m.linkSystemLibrary("virglrenderer", .{});
+                if (m.resolved_target) |rt| {
+                    if (rt.result.os.tag == .macos) {
+                        m.addRPathSpecial("@executable_path/../Frameworks");
+                        m.addRPathSpecial("@executable_path/../lib");
+                    }
+                }
                 m.addRPath(.{ .cwd_relative = libdir });
             }
         }
@@ -457,13 +463,13 @@ pub fn build(b: *std.Build) !void {
     // Venus GPU backend smoke test (macOS): prove the Zig↔virglrenderer(venus)
     // FFI creates a Venus context through the render server. Opt-in via
     // `zig build venus-smoke`; needs the macOS-patched virglrenderer
-    // (tools/build-virglrenderer-macos.sh → ~/.local/opt/virgl-macos) + the
-    // KosmicKrisp ICD + vulkan-loader/spirv-tools/angle. See docs/gpu-venus-moltenvk.md.
+    // (third_party/build.sh → ~/.local/opt/virgl-upstream) + the KosmicKrisp
+    // ICD + vulkan-loader/spirv-tools/libepoxy. See docs/gpu-venus-moltenvk.md.
     // ==========================================================================
     if (target.result.os.tag == .macos) {
         // virgl_prefix / virgl_lib come from the top-level options block. The
         // Venus path needs the macOS-patched virglrenderer built by
-        // tools/build-virglrenderer-macos.sh (installs to ~/.local/opt/virgl-macos).
+        // third_party/build.sh (installs to ~/.local/opt/virgl-upstream).
         const venus_mod = b.createModule(.{
             .root_source_file = b.path("src/gpu/venus.zig"),
             .target = target,
@@ -638,12 +644,13 @@ pub fn build(b: *std.Build) !void {
         const bench_bin: std.Build.LazyPath = .{
             .relative = .{ .base = .install_bin, .sub_path = "bobrvm-bench" },
         };
+        const bench_entitlements = if (gpu_venus) "cli-venus.entitlements" else "cli.entitlements";
         const sign_bench = b.addSystemCommand(&.{
             "codesign",
             "--sign",
             "-",
             "--entitlements",
-            "cli.entitlements",
+            bench_entitlements,
             "--force",
         });
         sign_bench.addFileArg(bench_bin);
@@ -1010,7 +1017,10 @@ pub fn build(b: *std.Build) !void {
             b.default_step.dependOn(ghostty_steps.install_root_step);
         }
 
-        const xcodebuild = XcodebuildStep.create(b, xcframework, optimize);
+        const xcodebuild = XcodebuildStep.create(b, xcframework, optimize, .{
+            .gpu_venus = gpu_venus,
+            .virgl_prefix = virgl_prefix,
+        });
         xcodebuild.build.step.dependOn(ghostty_steps.install_root_step);
         xcodebuild.build.step.dependOn(network_helper_install.?);
         macos_app_step.dependOn(&xcodebuild.build.step);

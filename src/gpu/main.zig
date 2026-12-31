@@ -4256,4 +4256,5 @@ test {
     _ = virgl;
     _ = metal;
     _ = @import("iosurface.zig");
+    _ = @import("venus.zig");
 }
