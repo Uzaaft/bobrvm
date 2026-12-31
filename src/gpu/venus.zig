@@ -41,6 +41,10 @@ pub const BLOB_MEM_HOST3D_GUEST: u32 = 0x0003;
 /// blob_flags.
 pub const BLOB_FLAG_USE_MAPPABLE: u32 = 0x0001;
 pub const BLOB_FLAG_USE_SHAREABLE: u32 = 0x0002;
+/// virgl_renderer_resource_export_blob fd_type values.
+pub const BLOB_FD_TYPE_DMABUF: u32 = 0x0001;
+pub const BLOB_FD_TYPE_OPAQUE: u32 = 0x0002;
+pub const BLOB_FD_TYPE_SHM: u32 = 0x0003;
 
 /// POSIX iovec, as virglrenderer's transfer/blob APIs expect it.
 pub const iovec = extern struct {
@@ -92,6 +96,7 @@ extern "c" fn virgl_renderer_ctx_detach_resource(ctx_id: c_int, res_handle: c_in
 extern "c" fn virgl_renderer_resource_create_blob(args: *const BlobArgs) callconv(.c) c_int;
 extern "c" fn virgl_renderer_resource_map(res_handle: u32, map: *?*anyopaque, out_size: *u64) callconv(.c) c_int;
 extern "c" fn virgl_renderer_resource_unmap(res_handle: u32) callconv(.c) c_int;
+extern "c" fn virgl_renderer_resource_export_blob(res_id: u32, fd_type: *u32, fd: *c_int) callconv(.c) c_int;
 extern "c" fn virgl_renderer_resource_unref(res_handle: u32) callconv(.c) void;
 extern "c" fn virgl_renderer_poll() callconv(.c) void;
 extern "c" fn virgl_set_log_callback(cb: *const fn (level: u32, msg: [*:0]const u8, user_data: ?*anyopaque) callconv(.c) void, user_data: ?*anyopaque, free_cb: ?*anyopaque) callconv(.c) void;
@@ -232,6 +237,7 @@ pub const Host = struct {
     }
 
     pub const Mapping = struct { ptr: [*]u8, size: u64 };
+    pub const ExportedBlob = struct { fd_type: u32, fd: std.posix.fd_t };
 
     pub fn mapResource(self: *const Host, res_handle: u32) error{VirglMapFailed}!Mapping {
         std.debug.assert(self.initialized);
@@ -244,6 +250,16 @@ pub const Host = struct {
     pub fn unmapResource(self: *const Host, res_handle: u32) void {
         std.debug.assert(self.initialized);
         _ = virgl_renderer_resource_unmap(res_handle);
+    }
+
+    pub fn exportBlob(self: *const Host, res_handle: u32) ?ExportedBlob {
+        std.debug.assert(self.initialized);
+        var fd_type: u32 = 0;
+        var fd: c_int = -1;
+        if (virgl_renderer_resource_export_blob(res_handle, &fd_type, &fd) != 0 or fd < 0) {
+            return null;
+        }
+        return .{ .fd_type = fd_type, .fd = @intCast(fd) };
     }
 
     pub fn unrefResource(self: *const Host, res_handle: u32) void {

@@ -704,6 +704,10 @@ pub fn build(b: *std.Build) !void {
         });
         c_api_smoke_module.addIncludePath(b.path("include"));
         c_api_smoke_module.linkLibrary(lib);
+        if (gpu_venus) {
+            c_api_smoke_module.addLibraryPath(.{ .cwd_relative = virgl_lib });
+            c_api_smoke_module.addRPath(.{ .cwd_relative = virgl_lib });
+        }
         const sdk = environmentVariable(b, "SDKROOT") orelse std.mem.trim(
             u8,
             b.run(&.{ "xcrun", "--sdk", "macosx", "--show-sdk-path" }),

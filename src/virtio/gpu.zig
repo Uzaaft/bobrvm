@@ -43,6 +43,9 @@ const venus = if (gpu_venus) @import("../gpu/venus.zig") else struct {
     pub const CAPSET_VENUS: u32 = 4;
     pub const iovec = extern struct { base: ?[*]u8, len: usize };
     pub const BLOB_MEM_GUEST: u32 = 1;
+    pub const BLOB_MEM_HOST3D: u32 = 2;
+    pub const BLOB_MEM_HOST3D_GUEST: u32 = 3;
+    pub const BLOB_FD_TYPE_SHM: u32 = 3;
 };
 
 const log = std.log.scoped(.virtio_gpu);
@@ -353,8 +356,58 @@ pub const MapInfoResp = extern struct {
     _padding: u32 = 0,
 };
 
-/// A live blob→guest-PA mapping in the host-visible window.
-pub const MapRecord = struct { pa: u64, size: usize };
+/// A live blob→guest-PA mapping in the host-visible window, retaining the host
+/// virtual pointer so SET_SCANOUT_BLOB can read pixels without remapping.
+pub const MapRecord = struct {
+    pa: u64,
+    size: usize,
+    host_ptr: [*]u8 = undefined,
+    host_size: u64 = 0,
+};
+
+/// Host-only mapping opened for a HOST3D scanout blob not mapped into guest PA.
+pub const HostBlobMap = struct {
+    ptr: [*]u8,
+    size: u64,
+};
+
+/// One slot of the double-buffered presentation surface for SET_SCANOUT_BLOB.
+const BlobScanoutBuffer = struct {
+    data: []u8 = &.{},
+    surface: ?iosurface.IOSurface = null,
+    width: u32 = 0,
+    height: u32 = 0,
+
+    fn deinit(self: *BlobScanoutBuffer, alloc: Allocator) void {
+        if (self.surface) |surf| {
+            surf.release();
+        } else if (self.data.len > 0) {
+            alloc.free(self.data);
+        }
+        self.* = .{};
+    }
+
+    fn ensure(self: *BlobScanoutBuffer, alloc: Allocator, width: u32, height: u32) bool {
+        if (width == 0 or height == 0) return false;
+        if (self.width == width and self.height == height and self.data.len > 0) return true;
+        self.deinit(alloc);
+        const row_bytes = std.math.mul(usize, @as(usize, width), Resource2D.BYTES_PER_PIXEL) catch
+            return false;
+        const size = std.math.mul(usize, row_bytes, @as(usize, height)) catch return false;
+        if (iosurface.IOSurface.createBGRA(width, height)) |surf| {
+            self.surface = surf;
+            self.data = surf.pixels(size);
+            self.width = width;
+            self.height = height;
+            return true;
+        }
+        const buf = alloc.alloc(u8, size) catch return false;
+        self.data = buf;
+        self.width = width;
+        self.height = height;
+        return true;
+    }
+};
 
 /// Count of traced partial transfer_to_host_3d commands (see cmdTransferToHost3D).
 var transfer_traces: u32 = 0;
@@ -673,8 +726,18 @@ pub const Gpu = struct {
     /// Per-blob metadata (blob_mem etc.), recorded at create time so the
     /// scanout-blob path knows where a flipped buffer's pixels live.
     blob_meta: std.AutoHashMap(u32, BlobMeta),
+    /// Guest scatter-gather backing entries for BLOB_MEM_GUEST / HOST3D_GUEST
+    /// resources, used to gather pixels on SET_SCANOUT_BLOB / RESOURCE_FLUSH.
+    blob_backing: std.AutoHashMap(u32, BackingEntries),
     /// Most recent SET_SCANOUT_BLOB, for the venus present path.
     scanout_blob: ?SetScanoutBlob = null,
+    /// Double-buffered BGRA presentation surface for SET_SCANOUT_BLOB so guest
+    /// updates write into the back slot while the renderer blits the front slot.
+    scanout_blob_buffers: [2]BlobScanoutBuffer = .{ .{}, .{} },
+    scanout_blob_front: u1 = 0,
+    scanout_blob_valid: bool = false,
+    /// Reusable single-row scratch buffer for guest-blob row gathering.
+    scanout_blob_row_scratch: []u8 = &.{},
 
     /// Host-visible memory window (VIRTIO_GPU_SHM_ID_HOST_VISIBLE). Guest maps
     /// host blob memory into [base, base+size) at driver-chosen offsets via
@@ -686,6 +749,8 @@ pub const Gpu = struct {
     host_visible_userdata: ?*anyopaque = null,
     /// Active blob→guest-PA mappings (for unmap), keyed by resource id.
     venus_mappings: std.AutoHashMap(u32, MapRecord),
+    /// Host-only virglrenderer mappings opened on demand for HOST3D scanout blobs.
+    venus_scanout_maps: std.AutoHashMap(u32, HostBlobMap),
 
     /// Hardware cursor state, set via the cursor virtqueue (UPDATE_CURSOR/
     /// MOVE_CURSOR) — separate from the main scanout entirely. The guest
@@ -784,7 +849,9 @@ pub const Gpu = struct {
             .venus_contexts = std.AutoHashMap(u32, void).init(alloc),
             .venus_blobs = std.AutoHashMap(u32, []venus.iovec).init(alloc),
             .blob_meta = std.AutoHashMap(u32, BlobMeta).init(alloc),
+            .blob_backing = std.AutoHashMap(u32, BackingEntries).init(alloc),
             .venus_mappings = std.AutoHashMap(u32, MapRecord).init(alloc),
+            .venus_scanout_maps = std.AutoHashMap(u32, HostBlobMap).init(alloc),
         };
 
         transport.setNotifyCallback(mmio.bindNotify(Gpu, gpu, handleNotify));
@@ -830,7 +897,25 @@ pub const Gpu = struct {
             self.venus_blobs.deinit();
             self.blob_meta.deinit();
         }
+        {
+            var bit = self.blob_backing.valueIterator();
+            while (bit.next()) |list| list.deinit(self.alloc);
+            self.blob_backing.deinit();
+        }
+        if (comptime gpu_venus) {
+            if (self.venus_host) |*h| {
+                var sm_it = self.venus_scanout_maps.keyIterator();
+                while (sm_it.next()) |res_id| {
+                    if (!self.venus_mappings.contains(res_id.*)) {
+                        h.unmapResource(res_id.*);
+                    }
+                }
+            }
+        }
+        self.venus_scanout_maps.deinit();
         self.venus_mappings.deinit();
+        for (&self.scanout_blob_buffers) |*buf| buf.deinit(self.alloc);
+        if (self.scanout_blob_row_scratch.len > 0) self.alloc.free(self.scanout_blob_row_scratch);
         if (comptime gpu_venus) venus.deinitHost();
         self.gpu_device.deinit();
         self.transport.deinit(self.alloc);
@@ -1099,6 +1184,33 @@ pub const Gpu = struct {
     pub fn scanout(self: *Gpu) ?ScanoutView {
         if (self.ramfb) |fb| return self.ramfbView(fb);
         if (self.scanout_resource_id == 0) return null;
+        // Blob scanout (SET_SCANOUT_BLOB): served from the front slot of the
+        // double-buffered BGRA surface populated on flip/flush.
+        if (self.scanout_blob) |blob| {
+            if (self.scanout_resource_id == blob.resource_id and self.scanout_blob_valid) {
+                const front = &self.scanout_blob_buffers[self.scanout_blob_front];
+                if (front.width > 0 and front.height > 0 and front.data.len > 0) {
+                    var r = self.scanout_rect;
+                    if (r.width == 0 or r.height == 0 or
+                        r.x +| r.width > front.width or r.y +| r.height > front.height)
+                    {
+                        r = .{ .x = 0, .y = 0, .width = front.width, .height = front.height };
+                    }
+                    return .{
+                        .data = front.data,
+                        .width = r.width,
+                        .height = r.height,
+                        .src_x = r.x,
+                        .src_y = r.y,
+                        .full_width = front.width,
+                        .full_height = front.height,
+                        .generation = self.frame_generation,
+                        .surface = if (front.surface) |surf| surf.ref else null,
+                        .cursor = self.cursorView(),
+                    };
+                }
+            }
+        }
         // 2D scanout: served directly from the resource's host pixels,
         // honoring the scanout rect (fbdev re-modesets to a smaller mode by
         // scanning a sub-rect of the same resource). A zero-sized or
@@ -1351,10 +1463,10 @@ pub const Gpu = struct {
                 resp_type = self.cmdSetScanout(req);
             },
             .set_scanout_blob => {
-                resp_type = self.cmdSetScanoutBlob(req);
+                resp_type = self.cmdSetScanoutBlob(req, get_mem);
             },
             .resource_flush => {
-                resp_type = self.cmdResourceFlush(req);
+                resp_type = self.cmdResourceFlush(req, get_mem);
             },
             .transfer_to_host_2d => {
                 resp_type = self.cmdTransferToHost2D(req, get_mem);
@@ -1547,15 +1659,37 @@ pub const Gpu = struct {
             return .resp_ok_nodata;
         }
 
-        // Venus blob resources live inside virglrenderer, not the 2D table; the
-        // guest unrefs them (e.g. tearing down a ring/shmem). Route to the venus
-        // host so we don't wrongly answer RESP_ERR_INVALID_RESOURCE_ID.
+        // Blob resources live outside the 2D table (in blob_meta / blob_backing
+        // and, for Venus, virglrenderer). Clean up any scanout/host mappings
+        // before unreffing on the Venus host.
+        const removed_blob_meta = self.blob_meta.remove(cmd.resource_id);
+        var removed_blob_backing = false;
+        if (self.blob_backing.fetchRemove(cmd.resource_id)) |kv| {
+            var entries = kv.value;
+            entries.deinit(self.alloc);
+            removed_blob_backing = true;
+        }
+        if (self.scanout_blob) |blob| {
+            if (blob.resource_id == cmd.resource_id) {
+                self.scanout_blob = null;
+                self.scanout_blob_valid = false;
+                if (self.scanout_resource_id == cmd.resource_id) {
+                    self.scanout_resource_id = 0;
+                }
+            }
+        }
         if (comptime gpu_venus) {
             if (self.venus_host) |*h| {
+                const had_scanout_map = self.venus_scanout_maps.remove(cmd.resource_id);
                 if (self.venus_blobs.fetchRemove(cmd.resource_id)) |kv| {
+                    var unmapped = false;
                     if (self.venus_mappings.fetchRemove(cmd.resource_id)) |m| {
                         if (self.host_visible_unmap) |unmap_fn|
                             unmap_fn(self.host_visible_userdata, m.value.pa, m.value.size);
+                        h.unmapResource(cmd.resource_id);
+                        unmapped = true;
+                    }
+                    if (had_scanout_map and !unmapped) {
                         h.unmapResource(cmd.resource_id);
                     }
                     if (kv.value.len > 0) self.alloc.free(kv.value);
@@ -1563,6 +1697,11 @@ pub const Gpu = struct {
                     return .resp_ok_nodata;
                 }
             }
+        } else {
+            _ = self.venus_scanout_maps.remove(cmd.resource_id);
+        }
+        if (removed_blob_meta or removed_blob_backing) {
+            return .resp_ok_nodata;
         }
 
         if (self.gpu_device.getResource(cmd.resource_id) != null) {
@@ -1632,6 +1771,8 @@ pub const Gpu = struct {
             }
         }
         const previous_resource_id = self.scanout_resource_id;
+        self.scanout_blob = null;
+        self.scanout_blob_valid = false;
         self.scanout_resource_id = cmd.resource_id;
         self.scanout_rect = cmd.r;
         if (previous_resource_id == 0 and cmd.resource_id != 0) {
@@ -1656,12 +1797,10 @@ pub const Gpu = struct {
     }
 
     /// SET_SCANOUT_BLOB: a compositor page-flipping a blob-backed buffer.
-    /// Decoded and recorded; presenting the pixels is the venus present path
-    /// (guest-backed blobs can be gathered from their iovecs, host3d blobs
-    /// live inside the host Vulkan driver and need an export). Accepting the
-    /// command rather than erroring keeps the compositor's flip loop alive so
-    /// the modeset path can be observed.
-    fn cmdSetScanoutBlob(self: *Gpu, req: []const u8) CmdType {
+    /// Validates geometry and refreshes the double-buffered BGRA scanout
+    /// presentation surface from host3d (virglrenderer map/export) or guest
+    /// scatter-gather backing so RenderThread presents real pixels.
+    fn cmdSetScanoutBlob(self: *Gpu, req: []const u8, get_mem: ?GuestMemory) CmdType {
         if (req.len < @sizeOf(SetScanoutBlob)) return .resp_err_invalid_parameter;
         const cmd = std.mem.bytesToValue(SetScanoutBlob, req[0..@sizeOf(SetScanoutBlob)]);
 
@@ -1672,6 +1811,7 @@ pub const Gpu = struct {
         // resource_id 0 disables the scanout.
         if (cmd.resource_id == 0) {
             self.scanout_blob = null;
+            self.scanout_blob_valid = false;
             self.scanout_resource_id = 0;
             self.frame_generation +%= 1;
             _ = self.presentation_generation.fetchAdd(1, .release);
@@ -1679,39 +1819,62 @@ pub const Gpu = struct {
             if (self.frame_ready) |frame_ready| frame_ready.call();
             return .resp_ok_nodata;
         }
-
-        const meta = self.blob_meta.get(cmd.resource_id);
+        if (cmd.width == 0 or cmd.height == 0 or
+            cmd.width > MAX_RESOURCE_DIM or cmd.height > MAX_RESOURCE_DIM)
+        {
+            return .resp_err_invalid_parameter;
+        }
+        const min_stride = std.math.mul(u32, cmd.width, Resource2D.BYTES_PER_PIXEL) catch
+            return .resp_err_invalid_parameter;
+        if (cmd.strides[0] != 0 and cmd.strides[0] < min_stride) {
+            return .resp_err_invalid_parameter;
+        }
+        const meta = self.blob_meta.get(cmd.resource_id) orelse {
+            log.warn("set_scanout_blob REJECTED: unknown blob resource id={}", .{cmd.resource_id});
+            return .resp_err_invalid_resource_id;
+        };
         const backing_iovs: usize = if (self.venus_blobs.get(cmd.resource_id)) |v| v.len else 0;
-        log.info(
-            "set_scanout_blob res={} {}x{} rect={}x{}+{}+{} fmt=0x{x} stride0={} offset0={} blob_mem={?} flags=0x{x} size={?} iovs={}",
-            .{
-                cmd.resource_id,                    cmd.width,
-                cmd.height,                         cmd.r.width,
-                cmd.r.height,                       cmd.r.x,
-                cmd.r.y,                            cmd.format,
-                cmd.strides[0],                     cmd.offsets[0],
-                if (meta) |m| m.blob_mem else null, if (meta) |m| m.blob_flags else 0,
-                if (meta) |m| m.size else null,     backing_iovs,
-            },
-        );
+        const is_new_target = if (self.scanout_blob) |prev|
+            prev.resource_id != cmd.resource_id or prev.width != cmd.width or prev.height != cmd.height
+        else
+            true;
+        if (is_new_target) {
+            log.info(
+                "set_scanout_blob res={} {}x{} rect={}x{}+{}+{} fmt=0x{x} stride0={} offset0={} blob_mem={} flags=0x{x} size={} iovs={}",
+                .{
+                    cmd.resource_id, cmd.width,
+                    cmd.height,      cmd.r.width,
+                    cmd.r.height,    cmd.r.x,
+                    cmd.r.y,         cmd.format,
+                    cmd.strides[0],  cmd.offsets[0],
+                    meta.blob_mem,   meta.blob_flags,
+                    meta.size,       backing_iovs,
+                },
+            );
+        }
 
         self.scanout_blob = cmd;
         self.scanout_resource_id = cmd.resource_id;
         self.scanout_rect = .{ .x = cmd.r.x, .y = cmd.r.y, .width = cmd.r.width, .height = cmd.r.height };
+        self.refreshScanoutBlob(get_mem);
         self.frame_generation +%= 1;
         _ = self.presentation_generation.fetchAdd(1, .release);
         if (self.frame_ready) |frame_ready| frame_ready.call();
         return .resp_ok_nodata;
     }
 
-    fn cmdResourceFlush(self: *Gpu, req: []const u8) CmdType {
+    fn cmdResourceFlush(self: *Gpu, req: []const u8, get_mem: ?GuestMemory) CmdType {
         if (req.len < @sizeOf(ResourceFlush)) return .resp_err_invalid_parameter;
         const cmd = std.mem.bytesToValue(ResourceFlush, req[0..@sizeOf(ResourceFlush)]);
 
         if (cmd.resource_id == self.scanout_resource_id and self.scanout_resource_id != 0) {
-            // If the scanout is a 3D-rendered resource, pull its pixels out of
-            // the GPU texture into the host present buffer.
-            self.refresh3dScanout();
+            if (self.scanout_blob != null) {
+                self.refreshScanoutBlob(get_mem);
+            } else {
+                // If the scanout is a 3D-rendered resource, pull its pixels out of
+                // the GPU texture into the host present buffer.
+                self.refresh3dScanout();
+            }
             self.frame_generation +%= 1; // content changed: renderer should present
             _ = self.presentation_generation.fetchAdd(1, .release);
             if (self.frame_ready) |frame_ready| {
@@ -1719,6 +1882,243 @@ pub const Gpu = struct {
             }
         }
         return .resp_ok_nodata;
+    }
+
+    /// Populate the back slot of `scanout_blob_buffers` from the active blob
+    /// scanout (either host3d mapping/export or guest backing iovecs) and flip
+    /// it to the front slot atomically under `scanout_mutex`.
+    fn refreshScanoutBlob(self: *Gpu, get_mem: ?GuestMemory) void {
+        const blob = self.scanout_blob orelse return;
+        const meta = self.blob_meta.get(blob.resource_id) orelse return;
+        const w = blob.width;
+        const h = blob.height;
+        const row_bytes = std.math.mul(usize, @as(usize, w), Resource2D.BYTES_PER_PIXEL) catch return;
+        const stride: usize = if (blob.strides[0] != 0) blob.strides[0] else row_bytes;
+        if (stride < row_bytes) return;
+        const offset0: u64 = blob.offsets[0];
+
+        const back_idx: u1 = 1 - self.scanout_blob_front;
+        const back_buf = &self.scanout_blob_buffers[back_idx];
+        if (!back_buf.ensure(self.alloc, w, h)) return;
+
+        var copied = false;
+        if (meta.blob_mem == venus.BLOB_MEM_HOST3D or meta.blob_mem == venus.BLOB_MEM_HOST3D_GUEST) {
+            copied = self.copyHostBlobToScanout(blob.resource_id, back_buf.data, w, h, stride, offset0, blob.format);
+        }
+        if (!copied and (meta.blob_mem == venus.BLOB_MEM_GUEST or meta.blob_mem == venus.BLOB_MEM_HOST3D_GUEST)) {
+            copied = self.copyGuestBlobToScanout(blob.resource_id, back_buf.data, w, h, stride, offset0, blob.format, get_mem);
+        }
+        if (copied) {
+            self.scanout_blob_front = back_idx;
+            self.scanout_blob_valid = true;
+        }
+    }
+
+    fn copyHostBlobToScanout(
+        self: *Gpu,
+        res_id: u32,
+        dst: []u8,
+        width: u32,
+        height: u32,
+        stride: usize,
+        offset0: u64,
+        format: u32,
+    ) bool {
+        const row_bytes: usize = @as(usize, width) * Resource2D.BYTES_PER_PIXEL;
+        const last_row_off = std.math.mul(u64, @as(u64, height - 1), @as(u64, stride)) catch return false;
+        const required_end = std.math.add(u64, offset0, std.math.add(u64, last_row_off, row_bytes) catch return false) catch return false;
+
+        if (comptime gpu_venus) {
+            if (self.venus_host) |*h| h.poll();
+        }
+
+        // Fast path 1: already mapped via RESOURCE_MAP_BLOB or cached scanout map.
+        if (self.resolveHostBlobSlice(res_id)) |src| {
+            if (required_end > src.len) return false;
+            copyBlobRowsToBgra(dst, src, width, height, stride, @intCast(offset0), format);
+            return true;
+        }
+
+        // Fallback path: export SHM fd from virglrenderer and transiently mmap.
+        if (comptime gpu_venus) {
+            if (self.venus_host) |*h| {
+                if (h.exportBlob(res_id)) |exp| {
+                    defer std.Io.Threaded.closeFd(exp.fd);
+                    if (exp.fd_type == venus.BLOB_FD_TYPE_SHM and required_end <= std.math.maxInt(usize)) {
+                        const map_len: usize = @intCast(required_end);
+                        const mapped = std.posix.mmap(
+                            null,
+                            map_len,
+                            .{ .READ = true },
+                            .{ .TYPE = .SHARED },
+                            exp.fd,
+                            0,
+                        ) catch return false;
+                        defer std.posix.munmap(mapped);
+                        copyBlobRowsToBgra(dst, mapped, width, height, stride, @intCast(offset0), format);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    fn resolveHostBlobSlice(self: *Gpu, res_id: u32) ?[]const u8 {
+        if (self.venus_mappings.get(res_id)) |m| {
+            if (m.host_size > 0) return m.host_ptr[0..@intCast(m.host_size)];
+        }
+        if (self.venus_scanout_maps.get(res_id)) |m| {
+            if (m.size > 0) return m.ptr[0..@intCast(m.size)];
+        }
+        if (comptime gpu_venus) {
+            if (self.venus_host) |*h| {
+                const mapping = h.mapResource(res_id) catch return null;
+                if (mapping.size == 0) {
+                    h.unmapResource(res_id);
+                    return null;
+                }
+                self.venus_scanout_maps.put(res_id, .{
+                    .ptr = mapping.ptr,
+                    .size = mapping.size,
+                }) catch {
+                    h.unmapResource(res_id);
+                    return null;
+                };
+                return mapping.ptr[0..@intCast(mapping.size)];
+            }
+        }
+        return null;
+    }
+
+    fn copyGuestBlobToScanout(
+        self: *Gpu,
+        res_id: u32,
+        dst: []u8,
+        width: u32,
+        height: u32,
+        stride: usize,
+        offset0: u64,
+        format: u32,
+        get_mem: ?GuestMemory,
+    ) bool {
+        const mem = get_mem orelse self.guest_memory orelse return false;
+        const backing_ptr = self.blob_backing.getPtr(res_id) orelse return false;
+        const entries = backing_ptr.items();
+        if (entries.len == 0) return false;
+
+        const row_bytes: usize = @as(usize, width) * Resource2D.BYTES_PER_PIXEL;
+        const row_advance: u64 = @intCast(stride - row_bytes);
+
+        if (format == 1) {
+            // B8G8R8A8_UNORM: gather directly into destination rows.
+            var reader = BackingReader.init(entries, offset0) orelse return false;
+            var y: u32 = 0;
+            while (y < height) : (y += 1) {
+                const dst_row = dst[@as(usize, y) * row_bytes ..][0..row_bytes];
+                if (!reader.read(dst_row, mem)) return false;
+                if (y + 1 < height and row_advance > 0 and !reader.skip(row_advance)) return false;
+            }
+            return true;
+        }
+
+        if (self.scanout_blob_row_scratch.len < row_bytes) {
+            self.scanout_blob_row_scratch = if (self.scanout_blob_row_scratch.len == 0)
+                self.alloc.alloc(u8, row_bytes) catch return false
+            else
+                self.alloc.realloc(self.scanout_blob_row_scratch, row_bytes) catch return false;
+        }
+        const row_tmp = self.scanout_blob_row_scratch[0..row_bytes];
+        var reader = BackingReader.init(entries, offset0) orelse return false;
+        var y: u32 = 0;
+        while (y < height) : (y += 1) {
+            if (!reader.read(row_tmp, mem)) return false;
+            const dst_row = dst[@as(usize, y) * row_bytes ..][0..row_bytes];
+            copyScanoutRowToBgra(dst_row, row_tmp, width, format);
+            if (y + 1 < height and row_advance > 0 and !reader.skip(row_advance)) return false;
+        }
+        return true;
+    }
+
+    fn copyBlobRowsToBgra(
+        dst: []u8,
+        src: []const u8,
+        width: u32,
+        height: u32,
+        stride: usize,
+        offset0: usize,
+        format: u32,
+    ) void {
+        const row_bytes: usize = @as(usize, width) * Resource2D.BYTES_PER_PIXEL;
+        if (format == 1 and stride == row_bytes) {
+            const total = row_bytes * @as(usize, height);
+            @memcpy(dst[0..total], src[offset0..][0..total]);
+            return;
+        }
+        var y: u32 = 0;
+        while (y < height) : (y += 1) {
+            const src_row = src[offset0 + @as(usize, y) * stride ..][0..row_bytes];
+            const dst_row = dst[@as(usize, y) * row_bytes ..][0..row_bytes];
+            copyScanoutRowToBgra(dst_row, src_row, width, format);
+        }
+    }
+
+    /// Convert one scanout row from a VIRTIO_GPU_FORMAT_* layout into tightly
+    /// packed BGRA8 (`MTLPixelFormat.bgra8Unorm`).
+    fn copyScanoutRowToBgra(dst: []u8, src: []const u8, width: u32, format: u32) void {
+        const row_bytes: usize = @as(usize, width) * Resource2D.BYTES_PER_PIXEL;
+        switch (format) {
+            1 => @memcpy(dst[0..row_bytes], src[0..row_bytes]), // B8G8R8A8_UNORM
+            2 => {
+                // B8G8R8X8_UNORM: preserve BGR, force opaque alpha.
+                @memcpy(dst[0..row_bytes], src[0..row_bytes]);
+                var i: usize = 3;
+                while (i < row_bytes) : (i += 4) dst[i] = 0xFF;
+            },
+            67 => {
+                // R8G8B8A8_UNORM -> BGRA8.
+                var i: usize = 0;
+                while (i < row_bytes) : (i += 4) {
+                    dst[i + 0] = src[i + 2];
+                    dst[i + 1] = src[i + 1];
+                    dst[i + 2] = src[i + 0];
+                    dst[i + 3] = src[i + 3];
+                }
+            },
+            134 => {
+                // R8G8B8X8_UNORM -> BGRA8 (opaque).
+                var i: usize = 0;
+                while (i < row_bytes) : (i += 4) {
+                    dst[i + 0] = src[i + 2];
+                    dst[i + 1] = src[i + 1];
+                    dst[i + 2] = src[i + 0];
+                    dst[i + 3] = 0xFF;
+                }
+            },
+            3, 4 => {
+                // A8R8G8B8_UNORM / X8R8G8B8_UNORM (bytes: A/X, R, G, B -> B, G, R, A).
+                const force_alpha = format == 4;
+                var i: usize = 0;
+                while (i < row_bytes) : (i += 4) {
+                    dst[i + 0] = src[i + 3];
+                    dst[i + 1] = src[i + 2];
+                    dst[i + 2] = src[i + 1];
+                    dst[i + 3] = if (force_alpha) 0xFF else src[i + 0];
+                }
+            },
+            68, 121 => {
+                // X8B8G8R8_UNORM / A8B8G8R8_UNORM (bytes: A/X, B, G, R -> B, G, R, A).
+                const force_alpha = format == 68;
+                var i: usize = 0;
+                while (i < row_bytes) : (i += 4) {
+                    dst[i + 0] = src[i + 1];
+                    dst[i + 1] = src[i + 2];
+                    dst[i + 2] = src[i + 3];
+                    dst[i + 3] = if (force_alpha) 0xFF else src[i + 0];
+                }
+            },
+            else => @memcpy(dst[0..row_bytes], src[0..row_bytes]),
+        }
     }
 
     /// Read the current 3D scanout into the host present buffer. No-op for 2D
@@ -2188,70 +2588,86 @@ pub const Gpu = struct {
         chain: *const ring.Chain,
         get_mem: anytype,
     ) CmdType {
-        if (comptime gpu_venus) {
-            const vh = if (self.venus_host) |*h| h else return .resp_err_unspec;
-            if (req.len < @sizeOf(ResourceCreateBlob)) return .resp_err_invalid_parameter;
-            const cmd = std.mem.bytesToValue(ResourceCreateBlob, req[0..@sizeOf(ResourceCreateBlob)]);
-            if (cmd.resource_id == 0) return .resp_err_invalid_resource_id;
-            if (cmd.nr_entries > MAX_BACKING_ENTRIES) return .resp_err_invalid_parameter;
+        if (req.len < @sizeOf(ResourceCreateBlob)) return .resp_err_invalid_parameter;
+        const cmd = std.mem.bytesToValue(ResourceCreateBlob, req[0..@sizeOf(ResourceCreateBlob)]);
+        if (cmd.resource_id == 0) return .resp_err_invalid_resource_id;
+        if (cmd.nr_entries > MAX_BACKING_ENTRIES) return .resp_err_invalid_parameter;
 
-            // Gather guest backing pages into iovecs (host pointers into guest
-            // RAM). Host-only blobs (nr_entries == 0) carry no guest backing.
-            var iovs: []venus.iovec = &.{};
-            if (cmd.nr_entries > 0) {
-                const entries_bytes = @as(usize, cmd.nr_entries) * @sizeOf(MemEntry);
-                const inline_entries = req[@sizeOf(ResourceCreateBlob)..];
-                const entries_mem: []const u8 = if (inline_entries.len >= entries_bytes)
-                    inline_entries
-                else blk: {
-                    var readable_idx: u32 = 0;
-                    for (chain.slice()) |d| {
-                        if (d.isWrite()) continue;
-                        readable_idx += 1;
-                        if (readable_idx == 2) break :blk ring.get(get_mem, d.addr, d.len) orelse
-                            return .resp_err_invalid_parameter;
-                    }
-                    return .resp_err_invalid_parameter;
-                };
-                if (entries_mem.len < entries_bytes) return .resp_err_invalid_parameter;
-
-                iovs = self.alloc.alloc(venus.iovec, cmd.nr_entries) catch return .resp_err_out_of_memory;
-                var i: u32 = 0;
-                while (i < cmd.nr_entries) : (i += 1) {
-                    const e = std.mem.bytesToValue(MemEntry, entries_mem[i * @sizeOf(MemEntry) ..][0..@sizeOf(MemEntry)]);
-                    const host = ring.get(get_mem, e.addr, e.length) orelse {
-                        self.alloc.free(iovs);
+        // Locate guest backing entry bytes when nr_entries > 0.
+        var entries_mem: []const u8 = &.{};
+        if (cmd.nr_entries > 0) {
+            const entries_bytes = @as(usize, cmd.nr_entries) * @sizeOf(MemEntry);
+            const inline_entries = req[@sizeOf(ResourceCreateBlob)..];
+            entries_mem = if (inline_entries.len >= entries_bytes)
+                inline_entries
+            else blk: {
+                var readable_idx: u32 = 0;
+                for (chain.slice()) |d| {
+                    if (d.isWrite()) continue;
+                    readable_idx += 1;
+                    if (readable_idx == 2) break :blk ring.get(get_mem, d.addr, d.len) orelse
                         return .resp_err_invalid_parameter;
-                    };
-                    iovs[i] = .{ .base = host.ptr, .len = e.length };
                 }
-            }
-
-            var args = venus.BlobArgs{
-                .res_handle = cmd.resource_id,
-                .ctx_id = header.ctx_id,
-                .blob_mem = cmd.blob_mem,
-                .blob_flags = cmd.blob_flags,
-                .blob_id = cmd.blob_id,
-                .size = cmd.size,
-                .iovecs = if (iovs.len > 0) iovs.ptr else null,
-                .num_iovs = cmd.nr_entries,
+                return .resp_err_invalid_parameter;
             };
-            log.info("create_blob res={} ctx={} mem={} flags=0x{x} id={} size={} nr_ent={}", .{ cmd.resource_id, header.ctx_id, cmd.blob_mem, cmd.blob_flags, cmd.blob_id, cmd.size, cmd.nr_entries });
-            vh.createBlob(&args) catch {
-                log.warn("create_blob FAILED res={} mem={} size={}", .{ cmd.resource_id, cmd.blob_mem, cmd.size });
-                if (iovs.len > 0) self.alloc.free(iovs);
-                return .resp_err_unspec;
-            };
-            self.venus_blobs.put(cmd.resource_id, iovs) catch {};
-            self.blob_meta.put(cmd.resource_id, .{
-                .blob_mem = cmd.blob_mem,
-                .blob_flags = cmd.blob_flags,
-                .size = cmd.size,
-            }) catch {};
-            return .resp_ok_nodata;
+            if (entries_mem.len < entries_bytes) return .resp_err_invalid_parameter;
         }
-        return .resp_err_unspec;
+
+        if (comptime gpu_venus) {
+            if (self.venus_host) |*vh| {
+                // Gather guest backing pages into iovecs (host pointers into guest
+                // RAM). Host-only blobs (nr_entries == 0) carry no guest backing.
+                var iovs: []venus.iovec = &.{};
+                if (cmd.nr_entries > 0) {
+                    iovs = self.alloc.alloc(venus.iovec, cmd.nr_entries) catch return .resp_err_out_of_memory;
+                    var i: u32 = 0;
+                    while (i < cmd.nr_entries) : (i += 1) {
+                        const e = std.mem.bytesToValue(MemEntry, entries_mem[i * @sizeOf(MemEntry) ..][0..@sizeOf(MemEntry)]);
+                        const host = ring.get(get_mem, e.addr, e.length) orelse {
+                            self.alloc.free(iovs);
+                            return .resp_err_invalid_parameter;
+                        };
+                        iovs[i] = .{ .base = host.ptr, .len = e.length };
+                    }
+                }
+
+                var args = venus.BlobArgs{
+                    .res_handle = cmd.resource_id,
+                    .ctx_id = header.ctx_id,
+                    .blob_mem = cmd.blob_mem,
+                    .blob_flags = cmd.blob_flags,
+                    .blob_id = cmd.blob_id,
+                    .size = cmd.size,
+                    .iovecs = if (iovs.len > 0) iovs.ptr else null,
+                    .num_iovs = cmd.nr_entries,
+                };
+                log.info("create_blob res={} ctx={} mem={} flags=0x{x} id={} size={} nr_ent={}", .{ cmd.resource_id, header.ctx_id, cmd.blob_mem, cmd.blob_flags, cmd.blob_id, cmd.size, cmd.nr_entries });
+                vh.createBlob(&args) catch {
+                    log.warn("create_blob FAILED res={} mem={} size={}", .{ cmd.resource_id, cmd.blob_mem, cmd.size });
+                    if (iovs.len > 0) self.alloc.free(iovs);
+                    return .resp_err_unspec;
+                };
+                self.venus_blobs.put(cmd.resource_id, iovs) catch {};
+            } else if (cmd.blob_mem != venus.BLOB_MEM_GUEST) {
+                return .resp_err_unspec;
+            }
+        } else if (cmd.blob_mem != venus.BLOB_MEM_GUEST) {
+            return .resp_err_unspec;
+        }
+
+        if (cmd.nr_entries > 0) {
+            const gop = self.blob_backing.getOrPut(cmd.resource_id) catch
+                return .resp_err_out_of_memory;
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            gop.value_ptr.replace(self.alloc, entries_mem, cmd.nr_entries) catch
+                return .resp_err_out_of_memory;
+        }
+        self.blob_meta.put(cmd.resource_id, .{
+            .blob_mem = cmd.blob_mem,
+            .blob_flags = cmd.blob_flags,
+            .size = cmd.size,
+        }) catch return .resp_err_out_of_memory;
+        return .resp_ok_nodata;
     }
 
     fn cmdResourceMapBlob(self: *Gpu, req: []const u8, resp: []u8, resp_len: *u32) CmdType {
@@ -2281,7 +2697,13 @@ pub const Gpu = struct {
                 vh.unmapResource(cmd.resource_id);
                 return .resp_err_unspec;
             }
-            self.venus_mappings.put(cmd.resource_id, .{ .pa = guest_pa, .size = map_size }) catch {};
+            _ = self.venus_scanout_maps.remove(cmd.resource_id);
+            self.venus_mappings.put(cmd.resource_id, .{
+                .pa = guest_pa,
+                .size = map_size,
+                .host_ptr = mapping.ptr,
+                .host_size = mapping.size,
+            }) catch {};
 
             var info = MapInfoResp{ .header = .{ .type = @backingInt(CmdType.resp_ok_map_info) }, .map_info = 1 }; // 1 = VIRTIO_GPU_MAP_CACHE_CACHED
             @memcpy(resp[0..@sizeOf(MapInfoResp)], std.mem.asBytes(&info));
@@ -2301,6 +2723,7 @@ pub const Gpu = struct {
                 if (self.host_visible_unmap) |unmap_fn| {
                     unmap_fn(self.host_visible_userdata, kv.value.pa, kv.value.size);
                 }
+                _ = self.venus_scanout_maps.remove(cmd.resource_id);
                 vh.unmapResource(cmd.resource_id);
             }
             return .resp_ok_nodata;
@@ -3186,7 +3609,7 @@ test "3D scanout presents rendered GPU pixels" {
         .r = .{ .width = 32, .height = 32 },
         .resource_id = 10,
     };
-    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdResourceFlush(std.mem.asBytes(&flush)));
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdResourceFlush(std.mem.asBytes(&flush), null));
 
     const view = gpu.scanout() orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(u32, 32), view.width);
@@ -3246,7 +3669,7 @@ test "scanout frame generation advances only on flush of the scanout" {
         .r = .{ .width = 8, .height = 8 },
         .resource_id = 1,
     };
-    _ = gpu.cmdResourceFlush(std.mem.asBytes(&flush));
+    _ = gpu.cmdResourceFlush(std.mem.asBytes(&flush), null);
     try testing.expectEqual(g_after_scanout + 1, gpu.scanout().?.generation);
     try testing.expectEqual(present_after_scanout + 1, gpu.presentationGeneration());
 
@@ -3257,7 +3680,7 @@ test "scanout frame generation advances only on flush of the scanout" {
         .r = .{ .width = 8, .height = 8 },
         .resource_id = 999,
     };
-    _ = gpu.cmdResourceFlush(std.mem.asBytes(&flush_other));
+    _ = gpu.cmdResourceFlush(std.mem.asBytes(&flush_other), null);
     try testing.expectEqual(g, gpu.scanout().?.generation);
     try testing.expectEqual(present_after_scanout + 1, gpu.presentationGeneration());
 }
@@ -3590,6 +4013,8 @@ test "cmdSetScanoutBlob invokes frame_ready on both enable and disable" {
     Ready.calls = 0;
     gpu.setFrameCallback(FrameReady.initRaw(Ready.call, null));
 
+    try gpu.blob_meta.put(7, .{ .blob_mem = venus.BLOB_MEM_HOST3D, .blob_flags = 1, .size = 640 * 480 * 4 });
+
     const enable = SetScanoutBlob{
         .header = .{ .type = @backingInt(CmdType.set_scanout_blob) },
         .r = .{ .width = 640, .height = 480 },
@@ -3601,7 +4026,7 @@ test "cmdSetScanoutBlob invokes frame_ready on both enable and disable" {
         .strides = .{ 640 * 4, 0, 0, 0 },
         .offsets = .{ 0, 0, 0, 0 },
     };
-    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&enable)));
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&enable), null));
     try testing.expectEqual(@as(usize, 1), Ready.calls);
 
     const disable = SetScanoutBlob{
@@ -3615,6 +4040,135 @@ test "cmdSetScanoutBlob invokes frame_ready on both enable and disable" {
         .strides = .{ 0, 0, 0, 0 },
         .offsets = .{ 0, 0, 0, 0 },
     };
-    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&disable)));
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&disable), null));
     try testing.expectEqual(@as(usize, 2), Ready.calls);
+}
+
+test "SET_SCANOUT_BLOB presents HOST3D mapped pixels with RGBA->BGRA swizzle and double-buffering" {
+    const gpu = try Gpu.init(testing.allocator, false);
+    defer gpu.deinit();
+
+    // 4x2 RGBA8 (format 67) framebuffer with 32-byte stride and 16-byte offset.
+    var host_backing: [16 + 32 * 2]u8 = @splat(0);
+    // Row 0, pixel 0: R=0xAA, G=0xBB, B=0xCC, A=0xDD -> BGRA: CC BB AA DD.
+    host_backing[16 + 0] = 0xAA;
+    host_backing[16 + 1] = 0xBB;
+    host_backing[16 + 2] = 0xCC;
+    host_backing[16 + 3] = 0xDD;
+    // Row 1, pixel 3: R=0x11, G=0x22, B=0x33, A=0x44 -> BGRA: 33 22 11 44.
+    host_backing[16 + 32 + 12 + 0] = 0x11;
+    host_backing[16 + 32 + 12 + 1] = 0x22;
+    host_backing[16 + 32 + 12 + 2] = 0x33;
+    host_backing[16 + 32 + 12 + 3] = 0x44;
+
+    try gpu.blob_meta.put(42, .{
+        .blob_mem = venus.BLOB_MEM_HOST3D,
+        .blob_flags = 1,
+        .size = host_backing.len,
+    });
+    try gpu.venus_mappings.put(42, .{
+        .pa = 0x2_0000_0000,
+        .size = 0x4000,
+        .host_ptr = &host_backing,
+        .host_size = host_backing.len,
+    });
+
+    const scan = SetScanoutBlob{
+        .header = .{ .type = @backingInt(CmdType.set_scanout_blob) },
+        .r = .{ .x = 0, .y = 0, .width = 4, .height = 2 },
+        .scanout_id = 0,
+        .resource_id = 42,
+        .width = 4,
+        .height = 2,
+        .format = 67, // R8G8B8A8_UNORM
+        .strides = .{ 32, 0, 0, 0 },
+        .offsets = .{ 16, 0, 0, 0 },
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&scan), null));
+
+    const view1 = gpu.scanout() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u32, 4), view1.width);
+    try testing.expectEqual(@as(u32, 2), view1.height);
+    try testing.expectEqualSlices(u8, &.{ 0xCC, 0xBB, 0xAA, 0xDD }, view1.data[0..4]);
+    try testing.expectEqualSlices(u8, &.{ 0x33, 0x22, 0x11, 0x44 }, view1.data[28..32]);
+    const front1 = gpu.scanout_blob_front;
+
+    // Update pixel and flush: must flip to the alternate double-buffer slot.
+    host_backing[16 + 0] = 0xFE;
+    const flush = ResourceFlush{
+        .header = .{ .type = @backingInt(CmdType.resource_flush) },
+        .r = .{ .width = 4, .height = 2 },
+        .resource_id = 42,
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdResourceFlush(std.mem.asBytes(&flush), null));
+    try testing.expect(gpu.scanout_blob_front != front1);
+    const view2 = gpu.scanout() orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 0xFE), view2.data[2]);
+
+    // Unreffing the blob clears the active scanout cleanly.
+    const unref = ResourceUnref{
+        .header = .{ .type = @backingInt(CmdType.resource_unref) },
+        .resource_id = 42,
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdResourceUnref(std.mem.asBytes(&unref)));
+    try testing.expect(gpu.scanout() == null);
+}
+
+test "SET_SCANOUT_BLOB gathers BLOB_MEM_GUEST pixels across scattered iovecs" {
+    const gpu = try Gpu.init(testing.allocator, false);
+    defer gpu.deinit();
+
+    const Mem = struct {
+        var ram: [256]u8 = @splat(0);
+        fn get(addr: u64, len: usize) ?[]u8 {
+            if (addr < 0x1000) return null;
+            const off: usize = @intCast(addr - 0x1000);
+            if (off + len > ram.len) return null;
+            return ram[off..][0..len];
+        }
+    };
+    @memset(&Mem.ram, 0);
+    // Split 4x2 BGRA (32 bytes) across two scattered 16-byte chunks.
+    Mem.ram[0..4].* = .{ 0x10, 0x20, 0x30, 0xFF };
+    Mem.ram[64 + 12 .. 64 + 16].* = .{ 0x70, 0x80, 0x90, 0xFF };
+    gpu.setGuestMemory(Mem.get);
+
+    const create = ResourceCreateBlob{
+        .header = .{ .type = @backingInt(CmdType.resource_create_blob) },
+        .resource_id = 55,
+        .blob_mem = venus.BLOB_MEM_GUEST,
+        .blob_flags = 0,
+        .nr_entries = 2,
+        .blob_id = 0,
+        .size = 32,
+    };
+    const entries = [_]MemEntry{
+        .{ .addr = 0x1000, .length = 16 },
+        .{ .addr = 0x1040, .length = 16 },
+    };
+    var req_buf: [@sizeOf(ResourceCreateBlob) + 2 * @sizeOf(MemEntry)]u8 = undefined;
+    @memcpy(req_buf[0..@sizeOf(ResourceCreateBlob)], std.mem.asBytes(&create));
+    @memcpy(req_buf[@sizeOf(ResourceCreateBlob)..], std.mem.asBytes(&entries));
+    const empty_chain = ring.Chain{};
+    try testing.expectEqual(
+        CmdType.resp_ok_nodata,
+        gpu.cmdResourceCreateBlob(create.header, &req_buf, &empty_chain, gpu.guest_memory.?),
+    );
+
+    const scan = SetScanoutBlob{
+        .header = .{ .type = @backingInt(CmdType.set_scanout_blob) },
+        .r = .{ .x = 0, .y = 0, .width = 4, .height = 2 },
+        .scanout_id = 0,
+        .resource_id = 55,
+        .width = 4,
+        .height = 2,
+        .format = 1, // B8G8R8A8_UNORM
+        .strides = .{ 16, 0, 0, 0 },
+        .offsets = .{ 0, 0, 0, 0 },
+    };
+    try testing.expectEqual(CmdType.resp_ok_nodata, gpu.cmdSetScanoutBlob(std.mem.asBytes(&scan), gpu.guest_memory));
+
+    const view = gpu.scanout() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualSlices(u8, &.{ 0x10, 0x20, 0x30, 0xFF }, view.data[0..4]);
+    try testing.expectEqualSlices(u8, &.{ 0x70, 0x80, 0x90, 0xFF }, view.data[28..32]);
 }
