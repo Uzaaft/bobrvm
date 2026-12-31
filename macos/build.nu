@@ -24,12 +24,7 @@ def venus-runtime-paths [
 def venus-runtime-available [
     paths: record
 ] {
-    ($paths.virgl_dylib | path exists)
-        and ($paths.render_server | path exists)
-        and ($paths.epoxy_dylib | path exists)
-        and ($paths.vulkan_dylib | path exists)
-        and ($paths.spirv_dylib | path exists)
-        and ($paths.kosmickrisp_dylib | path exists)
+    $paths | values | all { |p| $p | path exists }
 }
 
 def prepare-frameworks [
@@ -215,7 +210,7 @@ def main [
     ]
     if $use_venus {
         let virgl_lib = ($resolved_virgl_prefix | path join "lib")
-        $xcode_args = ($xcode_args | append $"OTHER_LDFLAGS=$\(inherited) -framework Carbon -lc++ -L($virgl_lib) -lvirglrenderer")
+        $xcode_args = ($xcode_args | append $"OTHER_LDFLAGS=$\(inherited) -framework AudioToolbox -framework Carbon -lc++ -L($virgl_lib) -lvirglrenderer")
     }
     $xcode_args = ($xcode_args | append $action)
 
