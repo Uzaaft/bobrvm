@@ -178,6 +178,9 @@ const MAX_COMPLETIONS: usize = MAX_INFLIGHT_OPS * 2;
 const INLINE_IOVS: usize = 16;
 /// Preallocated large iovec slabs for highly fragmented (>16 iovecs) requests.
 const LARGE_IOV_SLOTS: usize = 8;
+/// Maximum size for inline QD=1 synchronous reads when the worker pool is idle.
+/// Avoids cross-thread wakeup and vCPU-exit round-trips during sequential boot reads.
+const INLINE_SYNC_READ_MAX_BYTES: usize = 128 * 1024;
 
 const OpKind = enum(u8) {
     read,
@@ -236,6 +239,9 @@ const WorkerPool = struct {
     running_count: usize = 0,
     flush_running: bool = false,
     inflight_count: usize = 0,
+    /// Lock-free mirror of `inflight_count` so QD=1 inline reads can check
+    /// pool idleness without taking `mutex`.
+    inflight_atomic: std.atomic.Value(usize) = .init(0),
 
     // Large iovec slabs for requests exceeding INLINE_IOVS segments.
     large_iovs: [LARGE_IOV_SLOTS][Block.QUEUE_SIZE]std.posix.iovec = undefined,
@@ -323,6 +329,11 @@ const WorkerPool = struct {
         self.pending[tail] = slot;
         self.pending_count += 1;
         self.inflight_count += 1;
+        self.inflight_atomic.store(self.inflight_count, .release);
+    }
+
+    fn hasInflight(self: *const WorkerPool) bool {
+        return self.inflight_atomic.load(.acquire) != 0;
     }
 
     fn opsConflict(a: *const AsyncOp, b: *const AsyncOp) bool {
@@ -413,6 +424,7 @@ const WorkerPool = struct {
             self.running_slots[worker_idx] = null;
             self.running_count -= 1;
             self.inflight_count -= 1;
+            self.inflight_atomic.store(self.inflight_count, .release);
             if (was_flush) self.flush_running = false;
             if (self.pending_count > 0) self.work_cond.broadcast(global.io());
             if (self.inflight_count == 0 and self.running_count == 0) {
@@ -757,6 +769,25 @@ pub const Block = struct {
         return self.worker_pool;
     }
 
+    fn canExecuteInlineRead(descs: []const GuestDesc, memory: GuestMemory) bool {
+        if (descs.len < 2) return true;
+        const header_desc = descs[0];
+        const status_desc = descs[descs.len - 1];
+        if (status_desc.len < 1 or !status_desc.isWrite()) return true;
+        if (header_desc.len < @sizeOf(RequestHeader)) return true;
+        const hdr_mem = memory.get(header_desc.addr, @sizeOf(RequestHeader)) orelse return true;
+        const header = std.mem.bytesToValue(RequestHeader, hdr_mem[0..@sizeOf(RequestHeader)]);
+        const req_type: RequestType = @fromBackingInt(@intCast(header.type));
+        if (req_type != .in) return false;
+        var total_bytes: usize = 0;
+        for (descs[1 .. descs.len - 1]) |desc| {
+            if (!desc.isWrite()) continue;
+            total_bytes = std.math.add(usize, total_bytes, desc.len) catch return false;
+            if (total_bytes > INLINE_SYNC_READ_MAX_BYTES) return false;
+        }
+        return true;
+    }
+
     fn processRequestQueue(self: *Block, queue_idx: u16) void {
         const qc = self.transport.queues[queue_idx];
         if (!qc.ready or qc.num == 0 or qc.num > QUEUE_SIZE) return;
@@ -780,6 +811,8 @@ pub const Block = struct {
                 continue;
             }
 
+            const pool_idle = if (self.worker_pool) |pool| !pool.hasInflight() else true;
+            var handled_inline = false;
             if (self.file == null or (!async_mode and budget == 1)) {
                 var descs: [MAX_CHAIN]GuestDesc = undefined;
                 var i: u32 = 0;
@@ -791,7 +824,20 @@ pub const Block = struct {
                     last_avail +%= 1;
                     processed += 1;
                 }
-            } else {
+                handled_inline = true;
+            } else if (budget == 1 and enqueued_async == 0 and pool_idle) {
+                var descs: [MAX_CHAIN]GuestDesc = undefined;
+                const head = view.availHead(last_avail) orelse break :outer;
+                const count = view.collectChain(head, &descs);
+                if (canExecuteInlineRead(descs[0..count], memory)) {
+                    const written = self.processRequestDescs(descs[0..count], memory);
+                    view.pushUsed(head, written);
+                    last_avail +%= 1;
+                    processed += 1;
+                    handled_inline = true;
+                }
+            }
+            if (!handled_inline) {
                 const res = self.enqueueBatch(
                     queue_idx,
                     &view,
@@ -2322,4 +2368,113 @@ test "Block multi-queue (VIRTIO_BLK_F_MQ) processes multiple request queues" {
     try std.testing.expectEqual(@as(u16, 0), blk.request_last_avail);
     try std.testing.expectEqual(@as(u16, 0), blk.extra_last_avail[0]);
     try std.testing.expectEqual(@as(u8, 0), blk.backpressured_queues);
+}
+
+test "Block async mode executes small QD=1 idle reads inline and offloads writes/large reads" {
+    const io = global.io();
+    const path = ".zig-cache/blk-qd1-inline-test.raw";
+    const disk_bytes: usize = 256 * 1024;
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer f.close(io);
+        var buf: [4096]u8 = @splat(0x5C);
+        var off: usize = 0;
+        while (off < disk_bytes) : (off += buf.len) {
+            try f.writePositionalAll(io, &buf, off);
+        }
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const NotifyCtx = struct {
+        notify_count: std.atomic.Value(u32) = .init(0),
+        irq_count: u32 = 0,
+        fn onNotify(self: *@This()) void {
+            _ = self.notify_count.fetchAdd(1, .release);
+        }
+        fn onIrq(self: *@This(), level: bool) void {
+            if (level) self.irq_count += 1;
+        }
+    };
+    var notify_ctx = NotifyCtx{};
+
+    const blk = try Block.init(std.testing.allocator);
+    defer blk.deinit();
+    try blk.attachDisk(path, false);
+    blk.setAsyncCompletion(callback_binding.Handler0(NotifyCtx, void, NotifyCtx.onNotify).bind(&notify_ctx));
+    blk.setIrqCallback(callback_binding.Handler1(NotifyCtx, bool, void, NotifyCtx.onIrq).bind(&notify_ctx));
+
+    const mem = try std.testing.allocator.alloc(u8, 320 * 1024);
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 0);
+    blk.setGuestMemory(GuestMemory.bindSlice(0, mem));
+    blk.transport.queues[0] = .{
+        .num = 32,
+        .ready = true,
+        .desc_addr = 0x0000,
+        .driver_addr = 0x0400,
+        .device_addr = 0x0600,
+    };
+
+    const putDesc = struct {
+        fn write(buf: []u8, idx: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const off = idx * 16;
+            std.mem.writeInt(u64, buf[off..][0..8], addr, .little);
+            std.mem.writeInt(u32, buf[off + 8 ..][0..4], len, .little);
+            std.mem.writeInt(u16, buf[off + 12 ..][0..2], flags, .little);
+            std.mem.writeInt(u16, buf[off + 14 ..][0..2], next, .little);
+        }
+    }.write;
+
+    // 1. Small QD=1 read (4 KiB <= 128 KiB) while idle -> completes inline without worker pool.
+    const read_hdr = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 0 };
+    @memcpy(mem[0x1000..0x1010], std.mem.asBytes(&read_hdr));
+    mem[0x1010] = 0xFF;
+    putDesc(mem, 0, 0x1000, 16, ring.Desc.F_NEXT, 1);
+    putDesc(mem, 1, 0x2000, 4096, ring.Desc.F_NEXT | ring.Desc.F_WRITE, 2);
+    putDesc(mem, 2, 0x1010, 1, ring.Desc.F_WRITE, 0);
+    std.mem.writeInt(u16, mem[0x0404..0x0406], 0, .little);
+    std.mem.writeInt(u16, mem[0x0402..0x0404], 1, .little);
+
+    blk.pollRequests();
+    try std.testing.expect(blk.worker_pool == null);
+    try std.testing.expectEqual(@as(u32, 0), notify_ctx.notify_count.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 1), notify_ctx.irq_count);
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
+    try std.testing.expectEqual(@as(u8, @backingInt(Status.ok)), mem[0x1010]);
+    try std.testing.expect(std.mem.allEqual(u8, mem[0x2000..0x3000], 0x5C));
+
+    // 2. Large QD=1 read (192 KiB > 128 KiB) -> dispatches to async worker pool.
+    const big_hdr = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 0 };
+    @memcpy(mem[0x1020..0x1030], std.mem.asBytes(&big_hdr));
+    mem[0x1030] = 0xFF;
+    putDesc(mem, 3, 0x1020, 16, ring.Desc.F_NEXT, 4);
+    putDesc(mem, 4, 0x10000, 192 * 1024, ring.Desc.F_NEXT | ring.Desc.F_WRITE, 5);
+    putDesc(mem, 5, 0x1030, 1, ring.Desc.F_WRITE, 0);
+    std.mem.writeInt(u16, mem[0x0406..0x0408], 3, .little);
+    std.mem.writeInt(u16, mem[0x0402..0x0404], 2, .little);
+
+    blk.pollRequests();
+    try std.testing.expect(blk.worker_pool != null);
+    blk.drain();
+    try std.testing.expect(notify_ctx.notify_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
+    try std.testing.expect(std.mem.allEqual(u8, mem[0x10000 .. 0x10000 + 192 * 1024], 0x5C));
+
+    // 3. QD=1 write -> dispatches to async worker pool (never inline in async mode).
+    const prev_notify = notify_ctx.notify_count.load(.acquire);
+    const write_hdr = RequestHeader{ .type = @backingInt(RequestType.out), .sector = 0 };
+    @memcpy(mem[0x1040..0x1050], std.mem.asBytes(&write_hdr));
+    @memset(mem[0x3000..0x4000], 0xA3);
+    mem[0x1050] = 0xFF;
+    putDesc(mem, 6, 0x1040, 16, ring.Desc.F_NEXT, 7);
+    putDesc(mem, 7, 0x3000, 4096, ring.Desc.F_NEXT, 8);
+    putDesc(mem, 8, 0x1050, 1, ring.Desc.F_WRITE, 0);
+    std.mem.writeInt(u16, mem[0x0408..0x040A], 6, .little);
+    std.mem.writeInt(u16, mem[0x0402..0x0404], 3, .little);
+
+    blk.pollRequests();
+    blk.drain();
+    try std.testing.expect(notify_ctx.notify_count.load(.acquire) > prev_notify);
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
+    try std.testing.expectEqual(@as(u8, @backingInt(Status.ok)), mem[0x1050]);
 }
