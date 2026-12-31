@@ -937,9 +937,12 @@ pub fn buildFastBootCmdline(alloc: Allocator, params: CmdlineParams) Allocator.E
     if (params.systemd_firstboot_off) {
         try out.appendSlice(alloc, " systemd.firstboot=off");
     }
+    // Omit bare `ds=nocloud` (without `;s=...`): it forces cloud-init into
+    // `[dsmode=local]` and stalls Debian 13 `cloud-init` in `init-local`.
+    // Cloud-init's `ds-identify` discovers the NoCloud `cidata` ISO directly.
     try out.appendSlice(
         alloc,
-        " rw console=ttyAMA0 quiet loglevel=1 systemd.show_status=0 ds=nocloud",
+        " rw console=ttyAMA0 quiet loglevel=1 systemd.show_status=0",
     );
     const trimmed_extra = std.mem.trim(u8, params.extra, " \t\r\n");
     if (trimmed_extra.len > 0) {
@@ -2779,7 +2782,10 @@ test "boot_extract: extracts GPT + ext4 (bs=4096, 64bit) with symlinks and gzip 
         "root=UUID=641aa5ac-b63a-4a7a-ae54-07d7cab4f49e rootfstype=ext4",
     ) != null);
     try std.testing.expect(std.mem.indexOf(u8, extracted.cmdline, "console=ttyAMA0") != null);
-    try std.testing.expect(std.mem.indexOf(u8, extracted.cmdline, "ds=nocloud") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, extracted.cmdline, "systemd.show_status=0") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, extracted.cmdline, "ds=nocloud") == null);
 }
 
 test "boot_extract: extracts Fedora-style XBOOTLDR ext4 + BLS + Btrfs subvol + zboot" {
