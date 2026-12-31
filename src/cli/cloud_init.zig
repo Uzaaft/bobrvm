@@ -48,6 +48,8 @@ pub const CloudInitConfig = struct {
     shared_mount_point: []const u8 = "/mnt/shared",
     install_guest_tools: bool = true,
     enable_venus_shim: bool = false,
+    /// Emit ENI-compatible `eth0` DHCP config without wildcard `id0`/`id1` keys (Alpine Linux).
+    use_eth0_network_config: bool = false,
 };
 
 pub const Error = error{
@@ -77,8 +79,19 @@ pub fn generateMetaData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Generate NoCloud `network-config` (version 2 DHCP across virtio NIC names).
-pub fn generateNetworkConfig(alloc: Allocator) Allocator.Error![]u8 {
+/// Generate NoCloud `network-config` (version 2 DHCP across virtio NIC names,
+/// or ENI-compatible `eth0` DHCP when `cfg.use_eth0_network_config` is set).
+pub fn generateNetworkConfig(alloc: Allocator, cfg: CloudInitConfig) Allocator.Error![]u8 {
+    if (cfg.use_eth0_network_config) {
+        const alpine_content =
+            \\version: 2
+            \\ethernets:
+            \\  eth0:
+            \\    dhcp4: true
+            \\
+        ;
+        return alloc.dupe(u8, alpine_content);
+    }
     const content =
         \\version: 2
         \\ethernets:
@@ -87,7 +100,7 @@ pub fn generateNetworkConfig(alloc: Allocator) Allocator.Error![]u8 {
         \\      name: "en*"
         \\    dhcp4: true
         \\    optional: true
-        \\  id1:
+        \\  eth0:
         \\    match:
         \\      name: "eth*"
         \\    dhcp4: true
@@ -201,7 +214,7 @@ pub fn buildCloudInitIsoBytes(alloc: Allocator, cfg: CloudInitConfig) Error![]u8
     defer alloc.free(meta_data);
     const user_data = try generateUserData(alloc, cfg);
     defer alloc.free(user_data);
-    const network_config = try generateNetworkConfig(alloc);
+    const network_config = try generateNetworkConfig(alloc, cfg);
     defer alloc.free(network_config);
 
     const files = [_]IsoFile{
@@ -662,9 +675,11 @@ test "cloud_init: generates valid meta-data, user-data, and network-config with 
     try std.testing.expect(std.mem.indexOf(u8, user, "/usr/local/bin/bobrvm-setup-guest-tools.sh") != null);
     try std.testing.expect(std.mem.indexOf(u8, user, "--venus-shim") != null);
 
-    const net = try generateNetworkConfig(alloc);
+    const net = try generateNetworkConfig(alloc, cfg);
     defer alloc.free(net);
     try std.testing.expect(std.mem.indexOf(u8, net, "dhcp4: true") != null);
+    try std.testing.expect(std.mem.indexOf(u8, net, "name: \"en*\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, net, "name: \"eth*\"") != null);
 }
 
 test "cloud_init: rejects invalid usernames and hostnames" {
@@ -746,6 +761,32 @@ test "cloud_init: selects distro-appropriate shell for Alpine vs bash distros" {
     });
     defer alloc.free(default_user);
     try std.testing.expect(std.mem.indexOf(u8, default_user, "    shell:") == null);
+}
+
+test "cloud_init: emits ENI-compatible eth0 DHCP network-config for Alpine and wildcard for others" {
+    const alloc = std.testing.allocator;
+
+    const alpine_net = try generateNetworkConfig(alloc, .{
+        .instance_id = "alpine-1",
+        .hostname = "qa-alpine",
+        .username = "qatest",
+        .use_eth0_network_config = true,
+    });
+    defer alloc.free(alpine_net);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_net, "  eth0:\n    dhcp4: true\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_net, "id0") == null);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_net, "id1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_net, "match:") == null);
+
+    const std_net = try generateNetworkConfig(alloc, .{
+        .instance_id = "fedora-1",
+        .hostname = "qa-fedora",
+        .username = "dev",
+        .use_eth0_network_config = false,
+    });
+    defer alloc.free(std_net);
+    try std.testing.expect(std.mem.indexOf(u8, std_net, "name: \"en*\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std_net, "name: \"eth*\"") != null);
 }
 
 test "cloud_init: buildCloudInitIsoBytes produces valid ISO9660 + Joliet + Rock Ridge cidata image" {

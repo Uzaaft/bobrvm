@@ -54,6 +54,7 @@ pub const Distro = struct {
     mesa_opengl43_ready: bool,
     terminal_only_default: bool,
     default_shell: ?[]const u8 = "/bin/bash",
+    use_eth0_network_config: bool = false,
     cloud: ?ImageSpec = null,
     iso: ?ImageSpec = null,
 
@@ -256,6 +257,7 @@ pub const catalog = [_]Distro{
         .mesa_opengl43_ready = false,
         .terminal_only_default = true,
         .default_shell = "/bin/ash",
+        .use_eth0_network_config = true,
         .cloud = .{
             .kind = .cloud_qcow2,
             .url = "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/cloud/alpine-3.21.10-aarch64-uefi-cloudinit-r0.qcow2",

@@ -1103,6 +1103,22 @@ final class BobrvmKitTests: XCTestCase {
         )
         XCTAssertTrue(ubuntuUserData.contains("    shell: '/bin/bash'\n"))
         XCTAssertFalse(unsafeUserData.contains("    shell:"))
+
+        // Network-config: Alpine emits ENI-compatible eth0 DHCP without id0/id1 wildcards;
+        // systemd/NetworkManager distros preserve en* + eth* matching.
+        XCTAssertTrue(OSProvisionPreset.alpineAgentOS.usesEth0NetworkConfig)
+        XCTAssertFalse(OSProvisionPreset.ubuntuARM64.usesEth0NetworkConfig)
+        XCTAssertFalse(OSProvisionPreset.fedoraARM64.usesEth0NetworkConfig)
+
+        let alpineNet = LinuxCloudInitBuilder.generateNetworkConfig(useEth0Only: true)
+        XCTAssertTrue(alpineNet.contains("  eth0:\n    dhcp4: true\n"))
+        XCTAssertFalse(alpineNet.contains("id0"))
+        XCTAssertFalse(alpineNet.contains("id1"))
+        XCTAssertFalse(alpineNet.contains("match:"))
+
+        let standardNet = LinuxCloudInitBuilder.generateNetworkConfig(useEth0Only: false)
+        XCTAssertTrue(standardNet.contains("name: \"en*\""))
+        XCTAssertTrue(standardNet.contains("name: \"eth*\""))
     }
 
     func testSmartNetworkingDefaultAndTerminalWindowRouting() {

@@ -393,6 +393,7 @@ fn provisionDistro(
                 .enable_shared_folder = config.shared_dir != null,
                 .install_guest_tools = true,
                 .enable_venus_shim = d.mesa_opengl43_ready,
+                .use_eth0_network_config = d.use_eth0_network_config,
             });
 
             config.disk_path = disk_path;

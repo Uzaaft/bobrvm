@@ -990,6 +990,12 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
         }
     }
 
+    /// Alpine's cloud-init ENI renderer writes YAML interface keys literally to
+    /// `/etc/network/interfaces`, so it requires a plain `eth0` DHCP config.
+    public var usesEth0NetworkConfig: Bool {
+        self == .alpineAgentOS
+    }
+
     public var supportsDirectDownload: Bool {
         isCatalogLinuxDistro
     }
@@ -2509,6 +2515,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
     public var sharedMountPoint: String
     public var installGuestTools: Bool
     public var enableVenusShim: Bool
+    public var useEth0NetworkConfig: Bool
 
     public init(
         instanceID: String,
@@ -2520,7 +2527,8 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
         enableSharedFolder: Bool = true,
         sharedMountPoint: String = "/mnt/shared",
         installGuestTools: Bool = true,
-        enableVenusShim: Bool = false
+        enableVenusShim: Bool = false,
+        useEth0NetworkConfig: Bool = false
     ) {
         self.instanceID = instanceID
         self.hostname = hostname
@@ -2532,6 +2540,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
         self.sharedMountPoint = sharedMountPoint
         self.installGuestTools = installGuestTools
         self.enableVenusShim = enableVenusShim
+        self.useEth0NetworkConfig = useEth0NetworkConfig
     }
 }
 
@@ -2714,8 +2723,17 @@ public enum LinuxCloudInitBuilder {
         """
     }
 
-    public static func generateNetworkConfig() -> String {
-        """
+    public static func generateNetworkConfig(useEth0Only: Bool = false) -> String {
+        if useEth0Only {
+            return """
+            version: 2
+            ethernets:
+              eth0:
+                dhcp4: true
+
+            """
+        }
+        return """
         version: 2
         ethernets:
           id0:
@@ -2723,7 +2741,7 @@ public enum LinuxCloudInitBuilder {
               name: "en*"
             dhcp4: true
             optional: true
-          id1:
+          eth0:
             match:
               name: "eth*"
             dhcp4: true
@@ -2825,7 +2843,7 @@ public enum LinuxCloudInitBuilder {
         let files: [(String, Data)] = [
             ("install-guest-tools.sh", Data(guestToolsInstallScript.utf8)),
             ("meta-data", Data(generateMetaData(config: config).utf8)),
-            ("network-config", Data(generateNetworkConfig().utf8)),
+            ("network-config", Data(generateNetworkConfig(useEth0Only: config.useEth0NetworkConfig).utf8)),
             ("user-data", Data(generateUserData(config: config).utf8)),
         ]
         return try PureISO9660Writer.build(volumeLabel: "cidata", files: files)
