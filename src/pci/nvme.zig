@@ -17,9 +17,14 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
+const callback_binding = @import("../callback.zig");
 const global = @import("../global.zig");
 const GuestMemory = @import("../guest_memory.zig").GuestMemory;
 const config_policy = @import("config.zig");
+
+/// Callback invoked from worker threads when async I/O completions are ready
+/// to be posted to guest CQs via `pollCompletions()`.
+pub const CompletionNotify = callback_binding.Binding0(void);
 
 const IoVec = extern struct {
     base: [*]u8,
@@ -71,6 +76,9 @@ async_event_config: u32 = 0,
 temperature_threshold: u32 = 0x0170,
 io_queues_allocated: u16 = QUEUES_MAX - 1,
 serial: [20]u8,
+worker_pool: ?*WorkerPool = null,
+completion_notify: ?CompletionNotify = null,
+backpressured_sqs: u8 = 0,
 
 pub const BAR0_SIZE: u32 = 16 * 1024;
 pub const BAR0_MASK: u32 = 0xFFFF_C000;
@@ -150,6 +158,303 @@ const Completion = struct {
     result: u32 = 0,
     status: Status = .success,
 };
+
+const PendingCompletion = struct {
+    cqid: u16,
+    sqid: u16,
+    sq_head: u16,
+    cid: u16,
+    completion: Completion,
+};
+
+const AsyncKind = enum(u8) {
+    read,
+    write,
+    flush,
+    write_zeroes,
+};
+
+const AsyncCmd = struct {
+    cqid: u16 = 0,
+    sqid: u16 = 0,
+    sq_head: u16 = 0,
+    cid: u16 = 0,
+    kind: AsyncKind = .read,
+    fd: std.posix.fd_t = -1,
+    offset: u64 = 0,
+    bytes: u64 = 0,
+    iov_count: u16 = 0,
+    large_slot: ?u8 = null,
+    inline_iovs: [WorkerPool.INLINE_IOVS]IoVec = undefined,
+};
+
+const WorkerPool = struct {
+    const WORKER_COUNT: usize = 4;
+    const MAX_INFLIGHT: usize = 64;
+    const MAX_COMPLETIONS: usize = MAX_INFLIGHT * 2;
+    const INLINE_IOVS: usize = 16;
+    const LARGE_IOV_SLOTS: usize = 8;
+
+    alloc: Allocator,
+    mutex: std.Io.Mutex = .init,
+    work_cond: std.Io.Condition = .init,
+    done_cond: std.Io.Condition = .init,
+    threads: [WORKER_COUNT]?std.Thread = @splat(null),
+    started_count: usize = 0,
+    stopping: bool = false,
+
+    has_completions: std.atomic.Value(bool) = .init(false),
+    notify: ?CompletionNotify = null,
+    notify_pending: bool = false,
+
+    ops: [MAX_INFLIGHT]AsyncCmd = undefined,
+    free_slots: [MAX_INFLIGHT]u16 = initFreeSlots(),
+    free_count: usize = MAX_INFLIGHT,
+
+    pending: [MAX_INFLIGHT]u16 = undefined,
+    pending_head: usize = 0,
+    pending_count: usize = 0,
+
+    running_slots: [WORKER_COUNT]?u16 = @splat(null),
+    running_count: usize = 0,
+    barrier_running: bool = false,
+    inflight_count: usize = 0,
+
+    large_iovs: [LARGE_IOV_SLOTS][MAX_IOVECS]IoVec = undefined,
+    large_iov_used: u8 = 0,
+
+    completed: [MAX_COMPLETIONS]PendingCompletion = undefined,
+    completed_head: usize = 0,
+    completed_count: usize = 0,
+
+    fn initFreeSlots() [MAX_INFLIGHT]u16 {
+        var slots: [MAX_INFLIGHT]u16 = undefined;
+        for (&slots, 0..) |*s, i| s.* = @intCast(MAX_INFLIGHT - 1 - i);
+        return slots;
+    }
+
+    fn create(alloc: Allocator, notify: ?CompletionNotify) Allocator.Error!*WorkerPool {
+        const pool = try alloc.create(WorkerPool);
+        errdefer alloc.destroy(pool);
+        pool.* = .{ .alloc = alloc, .notify = notify };
+        for (&pool.threads, 0..) |*slot, idx| {
+            slot.* = std.Thread.spawn(.{}, workerMain, .{ pool, idx }) catch break;
+            pool.started_count += 1;
+        }
+        return pool;
+    }
+
+    fn destroy(self: *WorkerPool) void {
+        self.mutex.lockUncancelable(global.io());
+        self.stopping = true;
+        self.work_cond.broadcast(global.io());
+        self.mutex.unlock(global.io());
+        for (&self.threads) |*slot| {
+            if (slot.*) |thread| {
+                thread.join();
+                slot.* = null;
+            }
+        }
+        self.alloc.destroy(self);
+    }
+
+    fn setNotify(self: *WorkerPool, notify: ?CompletionNotify) void {
+        self.mutex.lockUncancelable(global.io());
+        self.notify = notify;
+        self.mutex.unlock(global.io());
+    }
+
+    fn allocSlotLocked(self: *WorkerPool) ?u16 {
+        if (self.free_count == 0 or
+            self.inflight_count + self.completed_count >= MAX_COMPLETIONS)
+        {
+            return null;
+        }
+        self.free_count -= 1;
+        const slot = self.free_slots[self.free_count];
+        self.ops[slot] = .{};
+        return slot;
+    }
+
+    fn releaseSlotLocked(self: *WorkerPool, slot: u16) void {
+        if (self.ops[slot].large_slot) |large_idx| {
+            self.large_iov_used &= ~(@as(u8, 1) << @intCast(large_idx));
+            self.ops[slot].large_slot = null;
+        }
+        assert(self.free_count < MAX_INFLIGHT);
+        self.free_slots[self.free_count] = slot;
+        self.free_count += 1;
+    }
+
+    fn allocLargeIovLocked(self: *WorkerPool) ?u8 {
+        var idx: u8 = 0;
+        while (idx < LARGE_IOV_SLOTS) : (idx += 1) {
+            const bit = @as(u8, 1) << @intCast(idx);
+            if ((self.large_iov_used & bit) == 0) {
+                self.large_iov_used |= bit;
+                return idx;
+            }
+        }
+        return null;
+    }
+
+    fn enqueueLocked(self: *WorkerPool, slot: u16) void {
+        assert(self.pending_count < MAX_INFLIGHT);
+        const tail = (self.pending_head + self.pending_count) % MAX_INFLIGHT;
+        self.pending[tail] = slot;
+        self.pending_count += 1;
+        self.inflight_count += 1;
+    }
+
+    fn opsConflict(a: *const AsyncCmd, b: *const AsyncCmd) bool {
+        if (a.kind != .write and b.kind != .write) return false;
+        if (a.bytes == 0 or b.bytes == 0) return false;
+        return a.offset < b.offset + b.bytes and b.offset < a.offset + a.bytes;
+    }
+
+    fn popNextRunnableLocked(self: *WorkerPool, worker_idx: usize) ?u16 {
+        if (self.pending_count == 0 or self.barrier_running) return null;
+        const slot = self.pending[self.pending_head];
+        const candidate = &self.ops[slot];
+        if (candidate.kind == .flush or candidate.kind == .write_zeroes) {
+            if (self.running_count > 0) return null;
+            self.barrier_running = true;
+        } else {
+            for (self.running_slots) |maybe_running| {
+                const running_slot = maybe_running orelse continue;
+                if (opsConflict(&self.ops[running_slot], candidate)) return null;
+            }
+        }
+        self.pending_head = (self.pending_head + 1) % MAX_INFLIGHT;
+        self.pending_count -= 1;
+        self.running_slots[worker_idx] = slot;
+        self.running_count += 1;
+        return slot;
+    }
+
+    fn waitIdle(self: *WorkerPool) void {
+        self.mutex.lockUncancelable(global.io());
+        while (self.inflight_count > 0 or self.running_count > 0) {
+            self.done_cond.waitUncancelable(global.io(), &self.mutex);
+        }
+        self.mutex.unlock(global.io());
+    }
+
+    fn harvestCompletions(self: *WorkerPool, out: []PendingCompletion) usize {
+        self.mutex.lockUncancelable(global.io());
+        self.notify_pending = false;
+        const take = @min(self.completed_count, out.len);
+        for (0..take) |i| {
+            out[i] = self.completed[self.completed_head];
+            self.completed_head = (self.completed_head + 1) % MAX_COMPLETIONS;
+        }
+        self.completed_count -= take;
+        self.has_completions.store(self.completed_count > 0, .release);
+        self.mutex.unlock(global.io());
+        return take;
+    }
+
+    fn workerMain(self: *WorkerPool, worker_idx: usize) void {
+        while (true) {
+            self.mutex.lockUncancelable(global.io());
+            var maybe_slot: ?u16 = null;
+            while (!self.stopping) {
+                maybe_slot = self.popNextRunnableLocked(worker_idx);
+                if (maybe_slot != null) break;
+                self.work_cond.waitUncancelable(global.io(), &self.mutex);
+            }
+            if (maybe_slot == null) {
+                self.mutex.unlock(global.io());
+                return;
+            }
+            const slot = maybe_slot.?;
+            self.mutex.unlock(global.io());
+
+            const op = &self.ops[slot];
+            const completion = self.executeAsyncCmd(op);
+            const item = PendingCompletion{
+                .cqid = op.cqid,
+                .sqid = op.sqid,
+                .sq_head = op.sq_head,
+                .cid = op.cid,
+                .completion = completion,
+            };
+            const was_barrier = op.kind == .flush or op.kind == .write_zeroes;
+
+            var notify_cb: ?CompletionNotify = null;
+            self.mutex.lockUncancelable(global.io());
+            assert(self.completed_count < MAX_COMPLETIONS);
+            const tail = (self.completed_head + self.completed_count) % MAX_COMPLETIONS;
+            self.completed[tail] = item;
+            self.completed_count += 1;
+            self.has_completions.store(true, .release);
+
+            self.releaseSlotLocked(slot);
+            self.running_slots[worker_idx] = null;
+            self.running_count -= 1;
+            self.inflight_count -= 1;
+            if (was_barrier) self.barrier_running = false;
+            if (self.pending_count > 0) self.work_cond.broadcast(global.io());
+            if (self.inflight_count == 0 and self.running_count == 0) {
+                self.done_cond.broadcast(global.io());
+            }
+            if (self.notify) |cb| {
+                if (!self.notify_pending) {
+                    self.notify_pending = true;
+                    notify_cb = cb;
+                }
+            }
+            self.mutex.unlock(global.io());
+
+            if (notify_cb) |cb| cb.call();
+        }
+    }
+
+    fn executeAsyncCmd(self: *WorkerPool, op: *AsyncCmd) Completion {
+        const iovs = if (op.large_slot) |large_idx|
+            self.large_iovs[large_idx][0..op.iov_count]
+        else
+            op.inline_iovs[0..op.iov_count];
+        return switch (op.kind) {
+            .read => if (preadvAll(op.fd, iovs, op.offset))
+                .{}
+            else
+                .{ .status = .unrecovered_read_error },
+            .write => if (pwritevAll(op.fd, iovs, op.offset))
+                .{}
+            else
+                .{ .status = .write_fault },
+            .flush => if (std.c.fsync(op.fd) == 0)
+                .{}
+            else
+                .{ .status = .write_fault },
+            .write_zeroes => executeWriteZeroesFd(op.fd, op.offset, op.bytes),
+        };
+    }
+};
+
+fn executeWriteZeroesFd(fd: std.posix.fd_t, offset: u64, bytes: u64) Completion {
+    const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+    const hole_align: u64 = std.heap.pageSize();
+    const aligned_start = std.mem.alignForward(u64, offset, hole_align);
+    const range_end = offset + bytes;
+    const aligned_end = range_end - (range_end % hole_align);
+    if (aligned_end > aligned_start and punchHole(fd, aligned_start, aligned_end - aligned_start)) {
+        if (aligned_start > offset and
+            !writeZeroRange(file, offset, aligned_start - offset))
+        {
+            return .{ .status = .write_fault };
+        }
+        if (range_end > aligned_end and
+            !writeZeroRange(file, aligned_end, range_end - aligned_end))
+        {
+            return .{ .status = .write_fault };
+        }
+        return .{};
+    }
+    if (!writeZeroRange(file, offset, bytes)) return .{ .status = .write_fault };
+    return .{};
+}
 
 const Command = struct {
     opcode: u8,
@@ -260,8 +565,60 @@ pub fn initWithFile(
 }
 
 pub fn deinit(self: *Nvme) void {
+    self.drain();
+    if (self.worker_pool) |pool| {
+        pool.destroy();
+        self.worker_pool = null;
+    }
     if (self.file) |file| file.close(global.io());
     self.alloc.destroy(self);
+}
+
+/// Enable asynchronous I/O queue execution off the vCPU thread. When set, I/O
+/// doorbell writes enqueue commands to the worker pool and return immediately;
+/// `notify` wakes the host loop to call `pollCompletions()`.
+pub fn setAsyncCompletion(self: *Nvme, notify: ?CompletionNotify) void {
+    self.completion_notify = notify;
+    if (self.worker_pool) |pool| pool.setNotify(notify);
+}
+
+/// Wait for all in-flight asynchronous I/O commands to finish and commit their
+/// completions into guest completion queues.
+pub fn drain(self: *Nvme) void {
+    if (self.worker_pool) |pool| {
+        pool.waitIdle();
+    }
+    self.pollCompletions();
+}
+
+/// Post all completed asynchronous I/O entries into guest completion queues
+/// and assert a coalesced IRQ. Must be called under the controller's lock.
+pub fn pollCompletions(self: *Nvme) void {
+    const pool = self.worker_pool orelse return;
+    if (!pool.has_completions.load(.acquire)) return;
+
+    var batch: [WorkerPool.MAX_COMPLETIONS]PendingCompletion = undefined;
+    var posted = false;
+    while (true) {
+        const count = pool.harvestCompletions(&batch);
+        if (count == 0) break;
+        for (batch[0..count]) |item| {
+            if (self.postCompletion(item.cqid, item.sqid, item.sq_head, item.cid, item.completion)) {
+                posted = true;
+            }
+        }
+    }
+    if (posted) self.updateIrq();
+
+    const resume_mask = self.backpressured_sqs;
+    if (resume_mask != 0) {
+        self.backpressured_sqs = 0;
+        for (1..QUEUES_MAX) |qid| {
+            if ((resume_mask & (@as(u8, 1) << @intCast(qid))) != 0) {
+                self.processSubmissionQueue(@intCast(qid));
+            }
+        }
+    }
 }
 
 pub fn setGuestMemory(self: *Nvme, memory: GuestMemory) void {
@@ -407,6 +764,7 @@ fn writeCc(self: *Nvme, value: u32) void {
         self.resetController();
     }
     if (enable and value & CC_SHN_MASK != 0) {
+        self.drain();
         if (self.file) |file| file.sync(global.io()) catch {};
         self.csts |= CSTS_SHST_COMPLETE;
     }
@@ -429,11 +787,13 @@ fn enableController(self: *Nvme) void {
 }
 
 fn resetController(self: *Nvme) void {
+    self.drain();
     self.sqs = @splat(null);
     self.cqs = @splat(null);
     self.csts = 0;
     self.intms = 0;
     self.aer_outstanding = 0;
+    self.backpressured_sqs = 0;
     self.updateIrq();
 }
 
@@ -474,8 +834,23 @@ fn updateIrq(self: *Nvme) void {
 // Command processing
 // =============================================================================
 
+fn ensureWorkerPool(self: *Nvme) ?*WorkerPool {
+    if (self.worker_pool) |pool| return pool;
+    self.worker_pool = WorkerPool.create(self.alloc, self.completion_notify) catch return null;
+    return self.worker_pool;
+}
+
 fn processSubmissionQueue(self: *Nvme, qid: u16) void {
     const memory = self.memory orelse return;
+    if (qid > 0 and self.completion_notify != null) {
+        if (self.ensureWorkerPool()) |pool| {
+            if (pool.started_count > 0) {
+                self.processIoQueueAsync(qid, memory, pool);
+                return;
+            }
+        }
+    }
+
     var guard: u32 = 0;
     var posted = false;
     while (guard < QUEUE_ENTRIES_MAX) : (guard += 1) {
@@ -506,6 +881,162 @@ fn processSubmissionQueue(self: *Nvme, qid: u16) void {
         }
     }
     if (posted) self.updateIrq();
+}
+
+const AsyncPrep = union(enum) {
+    enqueued: u16,
+    immediate: Completion,
+    pool_full,
+};
+
+fn processIoQueueAsync(self: *Nvme, qid: u16, memory: GuestMemory, pool: *WorkerPool) void {
+    var slots_batch: [WorkerPool.MAX_INFLIGHT]u16 = undefined;
+    var slots_len: usize = 0;
+    var posted = false;
+
+    pool.mutex.lockUncancelable(global.io());
+    defer {
+        if (slots_len > 0) {
+            for (slots_batch[0..slots_len]) |slot| pool.enqueueLocked(slot);
+            pool.work_cond.broadcast(global.io());
+        }
+        pool.mutex.unlock(global.io());
+        if (posted) self.updateIrq();
+    }
+
+    var guard: u32 = 0;
+    while (guard < QUEUE_ENTRIES_MAX and slots_len < slots_batch.len) : (guard += 1) {
+        const sq = &(self.sqs[qid] orelse break);
+        if (sq.head == sq.tail) break;
+        var raw: [64]u8 = undefined;
+        memory.read(sq.base + @as(u64, sq.head) * 64, &raw) catch {
+            log.warn("sq {} entry {} outside guest memory", .{ qid, sq.head });
+            self.csts |= CSTS_CFS;
+            break;
+        };
+        const next_head = (sq.head + 1) % sq.entries;
+        const command = Command.parse(&raw);
+        switch (self.prepareAsyncNvmLocked(pool, sq.cqid, qid, @intCast(next_head), command, memory)) {
+            .enqueued => |slot| {
+                sq.head = next_head;
+                slots_batch[slots_len] = slot;
+                slots_len += 1;
+            },
+            .immediate => |completion| {
+                sq.head = next_head;
+                if (self.postCompletion(sq.cqid, qid, @intCast(next_head), command.cid, completion)) {
+                    posted = true;
+                }
+            },
+            .pool_full => {
+                self.backpressured_sqs |= @as(u8, 1) << @intCast(qid);
+                break;
+            },
+        }
+    }
+}
+
+fn prepareAsyncNvmLocked(
+    self: *Nvme,
+    pool: *WorkerPool,
+    cqid: u16,
+    sqid: u16,
+    sq_head: u16,
+    cmd: Command,
+    memory: GuestMemory,
+) AsyncPrep {
+    if (cmd.nsid != 1) return .{ .immediate = .{ .status = .invalid_namespace } };
+    const file = self.file orelse return .{ .immediate = .{
+        .status = if (cmd.opcode == NvmOpcode.READ) .unrecovered_read_error else .write_fault,
+    } };
+    switch (cmd.opcode) {
+        NvmOpcode.FLUSH => {
+            const slot = pool.allocSlotLocked() orelse return .pool_full;
+            const op = &pool.ops[slot];
+            op.cqid = cqid;
+            op.sqid = sqid;
+            op.sq_head = sq_head;
+            op.cid = cmd.cid;
+            op.kind = .flush;
+            op.fd = file.handle;
+            return .{ .enqueued = slot };
+        },
+        NvmOpcode.READ, NvmOpcode.WRITE => {
+            const is_write = cmd.opcode == NvmOpcode.WRITE;
+            const range = self.lbaRange(cmd) orelse
+                return .{ .immediate = .{ .status = .lba_out_of_range } };
+            if (range.bytes > TRANSFER_MAX) return .{ .immediate = .{ .status = .invalid_field } };
+            if (is_write and self.read_only) return .{ .immediate = .{ .status = .write_fault } };
+
+            var scratch_iovs: [MAX_IOVECS]IoVec = undefined;
+            var iov_count: usize = 0;
+            var total_bytes: u64 = 0;
+            var iter = PrpIterator.init(cmd.prp1, cmd.prp2, range.bytes);
+            while (iter.next(memory)) |segment| {
+                const buffer = memory.get(segment.addr, @intCast(segment.len)) orelse
+                    return .{ .immediate = .{ .status = .data_transfer_error } };
+                if (iov_count > 0 and
+                    @intFromPtr(scratch_iovs[iov_count - 1].base) +
+                        scratch_iovs[iov_count - 1].len == @intFromPtr(buffer.ptr))
+                {
+                    scratch_iovs[iov_count - 1].len += buffer.len;
+                } else {
+                    if (iov_count >= MAX_IOVECS) {
+                        return .{ .immediate = .{ .status = .data_transfer_error } };
+                    }
+                    scratch_iovs[iov_count] = .{ .base = buffer.ptr, .len = buffer.len };
+                    iov_count += 1;
+                }
+                total_bytes += segment.len;
+            }
+            if (total_bytes != range.bytes) {
+                return .{ .immediate = .{ .status = .data_transfer_error } };
+            }
+            if (iov_count == 0) return .{ .immediate = .{} };
+
+            const slot = pool.allocSlotLocked() orelse return .pool_full;
+            const op = &pool.ops[slot];
+            if (iov_count <= WorkerPool.INLINE_IOVS) {
+                @memcpy(op.inline_iovs[0..iov_count], scratch_iovs[0..iov_count]);
+            } else {
+                const large_idx = pool.allocLargeIovLocked() orelse {
+                    pool.releaseSlotLocked(slot);
+                    return .pool_full;
+                };
+                op.large_slot = large_idx;
+                @memcpy(pool.large_iovs[large_idx][0..iov_count], scratch_iovs[0..iov_count]);
+            }
+            op.cqid = cqid;
+            op.sqid = sqid;
+            op.sq_head = sq_head;
+            op.cid = cmd.cid;
+            op.kind = if (is_write) .write else .read;
+            op.fd = file.handle;
+            op.offset = range.offset;
+            op.bytes = range.bytes;
+            op.iov_count = @intCast(iov_count);
+            return .{ .enqueued = slot };
+        },
+        NvmOpcode.WRITE_ZEROES => {
+            const range = self.lbaRange(cmd) orelse
+                return .{ .immediate = .{ .status = .lba_out_of_range } };
+            if (range.bytes > WRITE_ZEROES_MAX) return .{ .immediate = .{ .status = .invalid_field } };
+            if (self.read_only) return .{ .immediate = .{ .status = .write_fault } };
+            const slot = pool.allocSlotLocked() orelse return .pool_full;
+            const op = &pool.ops[slot];
+            op.cqid = cqid;
+            op.sqid = sqid;
+            op.sq_head = sq_head;
+            op.cid = cmd.cid;
+            op.kind = .write_zeroes;
+            op.fd = file.handle;
+            op.offset = range.offset;
+            op.bytes = range.bytes;
+            return .{ .enqueued = slot };
+        },
+        NvmOpcode.DATASET_MANAGEMENT => return .{ .immediate = .{} },
+        else => return .{ .immediate = .{ .status = .invalid_opcode } },
+    }
 }
 
 fn postCompletion(self: *Nvme, cqid: u16, sqid: u16, sq_head: u16, cid: u16, completion: Completion) bool {
@@ -682,6 +1213,7 @@ fn createIoSq(self: *Nvme, cmd: Command) Completion {
 fn deleteQueue(self: *Nvme, cmd: Command, submission: bool) Completion {
     const qid: u16 = @truncate(cmd.cdw10);
     if (qid == 0 or qid >= QUEUES_MAX) return .{ .status = .invalid_queue_id };
+    self.drain();
     if (submission) {
         if (self.sqs[qid] == null) return .{ .status = .invalid_queue_id };
         self.sqs[qid] = null;
@@ -1353,4 +1885,56 @@ test "nvme coalesces 128 KiB PRP transfers, punches write zeroes, and batches IR
     try testing.expect(std.mem.allEqual(u8, readback[512 .. 127 * 512], 0));
     // LBA 191+ untouched.
     try testing.expectEqualSlices(u8, src_slice[127 * 512 ..], readback[127 * 512 ..]);
+}
+
+test "nvme async mode dispatches I/O off-thread and delivers coalesced completions" {
+    var rig: TestRig = undefined;
+    try rig.init(".zig-cache/nvme-async-test.raw", 4096);
+    defer rig.deinit();
+
+    const NotifyCtx = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        fn onNotify(self: *@This()) void {
+            _ = self.count.fetchAdd(1, .release);
+        }
+    };
+    var notify = NotifyCtx{};
+    rig.nvme.setAsyncCompletion(
+        callback_binding.Handler0(NotifyCtx, void, NotifyCtx.onNotify).bind(&notify),
+    );
+
+    // Admin queue remains synchronous.
+    var atail: u32 = 0;
+    var acq_index: u32 = 0;
+    var aphase: u1 = 1;
+    _ = rig.submit(0, TestRig.ASQ, TestRig.ACQ, &atail, &acq_index, &aphase, makeCommand(AdminOpcode.CREATE_IO_CQ, 1, 0, TestRig.IOCQ, 0, (15 << 16) | 1, 0x3, 0));
+    _ = rig.submit(0, TestRig.ASQ, TestRig.ACQ, &atail, &acq_index, &aphase, makeCommand(AdminOpcode.CREATE_IO_SQ, 2, 0, TestRig.IOSQ, 0, (15 << 16) | 1, (1 << 16) | 1, 0));
+    rig.nvme.writeBar(Reg.DOORBELLS + 4, 4, acq_index);
+
+    // Submit 3 I/O commands (WRITE + FLUSH + READ) in one doorbell kick.
+    const src = rig.slice(TestRig.DATA, 4096);
+    @memset(src, 0x6B);
+    const dst = rig.slice(TestRig.DATA + 0x4000, 4096);
+    @memset(dst, 0);
+
+    const cmds = [_][64]u8{
+        makeCommand(NvmOpcode.WRITE, 100, 1, TestRig.DATA, 0, 16, 0, 7),
+        makeCommand(NvmOpcode.FLUSH, 101, 1, 0, 0, 0, 0, 0),
+        makeCommand(NvmOpcode.READ, 102, 1, TestRig.DATA + 0x4000, 0, 16, 0, 7),
+    };
+    for (cmds, 0..) |cmd, i| {
+        @memcpy(rig.slice(TestRig.IOSQ + @as(u64, i) * 64, 64), &cmd);
+    }
+    rig.nvme.writeBar(@as(u32, @intCast(Reg.DOORBELLS)) + 8, 4, cmds.len);
+
+    rig.nvme.drain();
+    try testing.expect(notify.count.load(.acquire) >= 1);
+    try testing.expect(rig.irq_level);
+    try testing.expectEqualSlices(u8, src, dst);
+    for (0..cmds.len) |i| {
+        const entry = rig.slice(TestRig.IOCQ + @as(u64, i) * 16, 16);
+        const status_phase = std.mem.readInt(u16, entry[14..16], .little);
+        try testing.expectEqual(@as(u16, 1), status_phase & 1);
+        try testing.expectEqual(@as(u16, 0), status_phase >> 1);
+    }
 }

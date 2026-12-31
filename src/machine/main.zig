@@ -67,7 +67,9 @@ const HostPoll = struct {
     const mouse: u8 = 1 << 2;
     const xhci: u8 = 1 << 3;
     const net: u8 = 1 << 4;
-    const all: u8 = console | keyboard | mouse | xhci | net;
+    const blk: u8 = 1 << 5;
+    const nvme: u8 = 1 << 6;
+    const all: u8 = console | keyboard | mouse | xhci | net | blk | nvme;
 };
 
 threadlocal var current_vcpu_machine: ?*const Machine = null;
@@ -1658,6 +1660,10 @@ pub const Machine = struct {
             try builder.section(name, std.mem.asBytes(&vstate));
         }
 
+        // Drain any in-flight asynchronous block I/O before serializing device state.
+        if (self.block) |blk| blk.drain();
+        if (self.block2) |blk2| blk2.drain();
+
         inline for (snapshot_sections) |Section| {
             try Section.capture(self, alloc, &builder);
         }
@@ -2479,6 +2485,15 @@ pub const Machine = struct {
         }
         if (mask & HostPoll.net != 0) {
             if (self.net) |net| net.poll();
+        }
+        if (mask & HostPoll.blk != 0) {
+            if (self.block) |blk| blk.pollCompletions();
+            if (self.block2) |blk2| blk2.pollCompletions();
+        }
+        if (mask & HostPoll.nvme != 0) {
+            for (self.nvme) |maybe_nvme| {
+                if (maybe_nvme) |nvme| nvme.pollCompletions();
+            }
         }
     }
 
@@ -3961,6 +3976,9 @@ pub const Machine = struct {
         if (self.config.disk_path) |disk_path| {
             self.block = try virtio.Block.init(self.alloc);
             try self.block.?.attachDisk(disk_path, self.config.disk_read_only);
+            self.block.?.setAsyncCompletion(
+                callback_binding.Handler0(Machine, void, blkCompletionCallback).bind(self),
+            );
             self.registerVirtioMmioDevice(1, .{ .block = self.block.? }, blk1IrqCallback);
             log.debug("initialized virtio-blk at 0x{x} with disk: {s}", .{
                 MemoryLayout.virtioBase(1),
@@ -3976,6 +3994,9 @@ pub const Machine = struct {
                 log.err("failed to attach disk2 '{s}': {}", .{ disk2_path, err });
                 return err;
             };
+            self.block2.?.setAsyncCompletion(
+                callback_binding.Handler0(Machine, void, blkCompletionCallback).bind(self),
+            );
             self.registerVirtioMmioDevice(2, .{ .block = self.block2.? }, blk2IrqCallback);
             log.debug("initialized virtio-blk2 at 0x{x} with disk: {s} (read-only: {})", .{
                 MemoryLayout.virtioBase(2),
@@ -4565,6 +4586,9 @@ pub const Machine = struct {
         const device = try pci.Nvme.init(self.alloc, path, read_only, serial);
         errdefer device.deinit();
         device.setGuestMemory(self.guestMemory());
+        device.setAsyncCompletion(
+            callback_binding.Handler0(Machine, void, nvmeCompletionCallback).bind(self),
+        );
         device.setIrqCallback(.{
             .function = if (slot == 0) nvme0Irq else nvme1Irq,
             .userdata = self,
@@ -5122,6 +5146,14 @@ pub const Machine = struct {
         if (self.gic_device) |gic_dev| {
             gic_dev.setSpiPending(64, level);
         }
+    }
+
+    fn blkCompletionCallback(self: *Machine) void {
+        self.signalHostPoll(HostPoll.blk);
+    }
+
+    fn nvmeCompletionCallback(self: *Machine) void {
+        self.signalHostPoll(HostPoll.nvme);
     }
 
     fn blk1IrqCallback(self: *Machine, level: bool) void {

@@ -16,6 +16,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
+const callback_binding = @import("../callback.zig");
 const global = @import("../global.zig");
 const GuestMemory = @import("../guest_memory.zig").GuestMemory;
 const mmio = @import("mmio.zig");
@@ -53,11 +54,17 @@ pub const Features = struct {
     pub const TOPOLOGY: u64 = 1 << 10;
     /// Device can toggle cache writeback.
     pub const CONFIG_WCE: u64 = 1 << 11;
+    /// Device supports multiple request queues (`num_queues` in config).
+    pub const MQ: u64 = 1 << 12;
     /// Device supports discard command.
     pub const DISCARD: u64 = 1 << 13;
     /// Device supports write zeroes command.
     pub const WRITE_ZEROES: u64 = 1 << 14;
 };
+
+/// Callback invoked from worker threads when async completions are ready to be
+/// committed into guest used rings via `pollCompletions()`.
+pub const CompletionNotify = callback_binding.Binding0(void);
 
 /// Request types.
 pub const RequestType = enum(u32) {
@@ -163,33 +170,45 @@ var trace_reads = std.atomic.Value(u8).init(0);
 
 /// Maximum concurrent workers in the block I/O pool.
 const WORKER_COUNT: usize = 4;
-/// Maximum requests prepared per parallel batch.
-const MAX_BATCH_OPS: usize = 64;
-/// Total coalesced iovecs reserved across a parallel batch.
-const MAX_BATCH_IOVS: usize = 1024;
+/// Maximum requests in flight concurrently across the async worker pool.
+const MAX_INFLIGHT_OPS: usize = 128;
+/// Maximum buffered completions awaiting commit to guest used rings.
+const MAX_COMPLETIONS: usize = MAX_INFLIGHT_OPS * 2;
+/// Inline iovecs per async op (coalesced guest pages almost always need 1-4).
+const INLINE_IOVS: usize = 16;
+/// Preallocated large iovec slabs for highly fragmented (>16 iovecs) requests.
+const LARGE_IOV_SLOTS: usize = 8;
 
 const OpKind = enum(u8) {
     read,
     write,
     flush,
-    inline_done,
 };
 
-const PreparedOp = struct {
+const CompletedOp = struct {
+    queue_idx: u16,
     head: u16,
-    kind: OpKind,
+    written: u32,
+};
+
+const AsyncOp = struct {
+    queue_idx: u16 = 0,
+    head: u16 = 0,
+    kind: OpKind = .read,
+    fd: std.c.fd_t = -1,
     offset: u64 = 0,
     total_bytes: u32 = 0,
-    iov_start: u16 = 0,
     iov_count: u16 = 0,
+    large_slot: ?u8 = null,
+    inline_iovs: [INLINE_IOVS]std.posix.iovec = undefined,
     status_ptr: ?*u8 = null,
     result_status: Status = .ok,
-    result_written: u32 = 0,
+    result_written: u32 = 1,
 };
 
-/// Pre-spawned worker pool that executes parallel `preadv`/`pwritev` epochs
-/// separated by `FLUSH` barriers, keeping single-request latency inline while
-/// saturating host NVMe concurrency on multi-request batches.
+/// Pre-spawned asynchronous worker pool that executes `preadv`/`pwritev`/`fsync`
+/// off the vCPU thread and outside `machine_lock`, honoring `FLUSH` barriers and
+/// overlapping-write ordering while saturating host storage concurrency.
 const WorkerPool = struct {
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
@@ -199,25 +218,46 @@ const WorkerPool = struct {
     started_count: usize = 0,
     stopping: bool = false,
 
-    // Active parallel epoch state (protected by mutex + atomic work index).
-    generation: u64 = 0,
-    fd: std.c.fd_t = -1,
-    epoch_ops: []PreparedOp = &.{},
-    epoch_active: bool = false,
-    next_index: std.atomic.Value(usize) = .init(0),
-    remaining: usize = 0,
-    active_workers: usize = 0,
+    // Lock-free hint checked by `pollCompletions()` before acquiring `mutex`.
+    has_completions: std.atomic.Value(bool) = .init(false),
+    notify: ?CompletionNotify = null,
+    notify_pending: bool = false,
 
-    // Preallocated batch staging storage.
-    ops: [MAX_BATCH_OPS]PreparedOp = undefined,
-    iovs: [MAX_BATCH_IOVS]std.posix.iovec = undefined,
+    // Fixed-capacity op slots + FIFO pending queue + running-op tracking.
+    ops: [MAX_INFLIGHT_OPS]AsyncOp = undefined,
+    free_slots: [MAX_INFLIGHT_OPS]u16 = initFreeSlots(),
+    free_count: usize = MAX_INFLIGHT_OPS,
 
-    fn create(alloc: Allocator) Allocator.Error!*WorkerPool {
+    pending: [MAX_INFLIGHT_OPS]u16 = undefined,
+    pending_head: usize = 0,
+    pending_count: usize = 0,
+
+    running_slots: [WORKER_COUNT]?u16 = @splat(null),
+    running_count: usize = 0,
+    flush_running: bool = false,
+    inflight_count: usize = 0,
+
+    // Large iovec slabs for requests exceeding INLINE_IOVS segments.
+    large_iovs: [LARGE_IOV_SLOTS][Block.QUEUE_SIZE]std.posix.iovec = undefined,
+    large_iov_used: u8 = 0,
+
+    // Completed operations awaiting commit to guest used rings.
+    completed: [MAX_COMPLETIONS]CompletedOp = undefined,
+    completed_head: usize = 0,
+    completed_count: usize = 0,
+
+    fn initFreeSlots() [MAX_INFLIGHT_OPS]u16 {
+        var slots: [MAX_INFLIGHT_OPS]u16 = undefined;
+        for (&slots, 0..) |*s, i| s.* = @intCast(MAX_INFLIGHT_OPS - 1 - i);
+        return slots;
+    }
+
+    fn create(alloc: Allocator, notify: ?CompletionNotify) Allocator.Error!*WorkerPool {
         const pool = try alloc.create(WorkerPool);
         errdefer alloc.destroy(pool);
-        pool.* = .{ .alloc = alloc };
-        for (&pool.threads) |*slot| {
-            slot.* = std.Thread.spawn(.{}, workerMain, .{pool}) catch break;
+        pool.* = .{ .alloc = alloc, .notify = notify };
+        for (&pool.threads, 0..) |*slot, idx| {
+            slot.* = std.Thread.spawn(.{}, workerMain, .{ pool, idx }) catch break;
             pool.started_count += 1;
         }
         return pool;
@@ -237,99 +277,177 @@ const WorkerPool = struct {
         self.alloc.destroy(self);
     }
 
-    /// Execute `ops` (all `.read`/`.write`) concurrently across workers + caller,
-    /// returning only once every op in the epoch has completed.
-    fn runEpoch(self: *WorkerPool, fd: std.c.fd_t, ops: []PreparedOp) void {
-        assert(ops.len > 0);
-        if (self.started_count == 0 or ops.len == 1) {
-            for (ops) |*op| self.executeOp(fd, op);
-            return;
-        }
-
+    fn setNotify(self: *WorkerPool, notify: ?CompletionNotify) void {
         self.mutex.lockUncancelable(global.io());
-        self.fd = fd;
-        self.epoch_ops = ops;
-        self.next_index.store(0, .release);
-        self.remaining = ops.len;
-        self.epoch_active = true;
-        self.generation +%= 1;
-        self.work_cond.broadcast(global.io());
+        self.notify = notify;
         self.mutex.unlock(global.io());
+    }
 
-        // Caller also pulls ops so there is zero idle wait overhead.
-        self.helpRun(fd, ops);
+    fn allocSlotLocked(self: *WorkerPool) ?u16 {
+        if (self.free_count == 0 or
+            self.inflight_count + self.completed_count >= MAX_COMPLETIONS)
+        {
+            return null;
+        }
+        self.free_count -= 1;
+        const slot = self.free_slots[self.free_count];
+        self.ops[slot] = .{};
+        return slot;
+    }
 
+    fn releaseSlotLocked(self: *WorkerPool, slot: u16) void {
+        if (self.ops[slot].large_slot) |large_idx| {
+            self.large_iov_used &= ~(@as(u8, 1) << @intCast(large_idx));
+            self.ops[slot].large_slot = null;
+        }
+        assert(self.free_count < MAX_INFLIGHT_OPS);
+        self.free_slots[self.free_count] = slot;
+        self.free_count += 1;
+    }
+
+    fn allocLargeIovLocked(self: *WorkerPool) ?u8 {
+        var idx: u8 = 0;
+        while (idx < LARGE_IOV_SLOTS) : (idx += 1) {
+            const bit = @as(u8, 1) << @intCast(idx);
+            if ((self.large_iov_used & bit) == 0) {
+                self.large_iov_used |= bit;
+                return idx;
+            }
+        }
+        return null;
+    }
+
+    fn enqueueLocked(self: *WorkerPool, slot: u16) void {
+        assert(self.pending_count < MAX_INFLIGHT_OPS);
+        const tail = (self.pending_head + self.pending_count) % MAX_INFLIGHT_OPS;
+        self.pending[tail] = slot;
+        self.pending_count += 1;
+        self.inflight_count += 1;
+    }
+
+    fn opsConflict(a: *const AsyncOp, b: *const AsyncOp) bool {
+        if (a.kind != .write and b.kind != .write) return false;
+        if (a.total_bytes == 0 or b.total_bytes == 0) return false;
+        const a_end = a.offset + a.total_bytes;
+        const b_end = b.offset + b.total_bytes;
+        return a.offset < b_end and b.offset < a_end;
+    }
+
+    fn popNextRunnableLocked(self: *WorkerPool, worker_idx: usize) ?u16 {
+        if (self.pending_count == 0 or self.flush_running) return null;
+        const slot = self.pending[self.pending_head];
+        const candidate = &self.ops[slot];
+        if (candidate.kind == .flush) {
+            if (self.running_count > 0) return null;
+            self.flush_running = true;
+        } else {
+            for (self.running_slots) |maybe_running| {
+                const running_slot = maybe_running orelse continue;
+                if (opsConflict(&self.ops[running_slot], candidate)) return null;
+            }
+        }
+        self.pending_head = (self.pending_head + 1) % MAX_INFLIGHT_OPS;
+        self.pending_count -= 1;
+        self.running_slots[worker_idx] = slot;
+        self.running_count += 1;
+        return slot;
+    }
+
+    fn waitIdle(self: *WorkerPool) void {
         self.mutex.lockUncancelable(global.io());
-        while (self.remaining > 0 or self.active_workers > 0) {
+        while (self.inflight_count > 0 or self.running_count > 0) {
             self.done_cond.waitUncancelable(global.io(), &self.mutex);
         }
-        self.epoch_ops = &.{};
-        self.epoch_active = false;
         self.mutex.unlock(global.io());
     }
 
-    fn helpRun(self: *WorkerPool, fd: std.c.fd_t, ops: []PreparedOp) void {
-        var local_done: usize = 0;
-        while (true) {
-            const idx = self.next_index.fetchAdd(1, .acq_rel);
-            if (idx >= ops.len) break;
-            self.executeOp(fd, &ops[idx]);
-            local_done += 1;
+    fn harvestCompletions(self: *WorkerPool, out: []CompletedOp) usize {
+        self.mutex.lockUncancelable(global.io());
+        self.notify_pending = false;
+        const take = @min(self.completed_count, out.len);
+        for (0..take) |i| {
+            out[i] = self.completed[self.completed_head];
+            self.completed_head = (self.completed_head + 1) % MAX_COMPLETIONS;
         }
-        if (local_done > 0) {
-            self.mutex.lockUncancelable(global.io());
-            self.remaining -= local_done;
-            if (self.remaining == 0 and self.active_workers == 0) {
-                self.done_cond.broadcast(global.io());
-            }
-            self.mutex.unlock(global.io());
-        }
+        self.completed_count -= take;
+        self.has_completions.store(self.completed_count > 0, .release);
+        self.mutex.unlock(global.io());
+        return take;
     }
 
-    fn workerMain(self: *WorkerPool) void {
-        var seen_gen: u64 = 0;
+    fn workerMain(self: *WorkerPool, worker_idx: usize) void {
         while (true) {
             self.mutex.lockUncancelable(global.io());
-            while (!self.stopping and self.generation == seen_gen) {
+            var maybe_slot: ?u16 = null;
+            while (!self.stopping) {
+                maybe_slot = self.popNextRunnableLocked(worker_idx);
+                if (maybe_slot != null) break;
                 self.work_cond.waitUncancelable(global.io(), &self.mutex);
             }
-            if (self.stopping) {
+            if (maybe_slot == null) {
                 self.mutex.unlock(global.io());
                 return;
             }
-            seen_gen = self.generation;
-            if (!self.epoch_active or self.epoch_ops.len == 0) {
-                self.mutex.unlock(global.io());
-                continue;
-            }
-            const fd = self.fd;
-            const ops = self.epoch_ops;
-            self.active_workers += 1;
+            const slot = maybe_slot.?;
             self.mutex.unlock(global.io());
 
-            self.helpRun(fd, ops);
+            const op = &self.ops[slot];
+            self.executeOp(op);
+            if (op.status_ptr) |ptr| ptr.* = @backingInt(op.result_status);
+            const completed = CompletedOp{
+                .queue_idx = op.queue_idx,
+                .head = op.head,
+                .written = op.result_written,
+            };
+            const was_flush = op.kind == .flush;
 
+            var notify_cb: ?CompletionNotify = null;
             self.mutex.lockUncancelable(global.io());
-            self.active_workers -= 1;
-            if (self.remaining == 0 and self.active_workers == 0) {
+            assert(self.completed_count < MAX_COMPLETIONS);
+            const tail = (self.completed_head + self.completed_count) % MAX_COMPLETIONS;
+            self.completed[tail] = completed;
+            self.completed_count += 1;
+            self.has_completions.store(true, .release);
+
+            self.releaseSlotLocked(slot);
+            self.running_slots[worker_idx] = null;
+            self.running_count -= 1;
+            self.inflight_count -= 1;
+            if (was_flush) self.flush_running = false;
+            if (self.pending_count > 0) self.work_cond.broadcast(global.io());
+            if (self.inflight_count == 0 and self.running_count == 0) {
                 self.done_cond.broadcast(global.io());
             }
+            if (self.notify) |cb| {
+                if (!self.notify_pending) {
+                    self.notify_pending = true;
+                    notify_cb = cb;
+                }
+            }
             self.mutex.unlock(global.io());
+
+            if (notify_cb) |cb| cb.call();
         }
     }
 
-    fn executeOp(self: *WorkerPool, fd: std.c.fd_t, op: *PreparedOp) void {
-        const iovs = self.iovs[op.iov_start..][0..op.iov_count];
+    fn executeOp(self: *WorkerPool, op: *AsyncOp) void {
+        const iovs = if (op.large_slot) |large_idx|
+            self.large_iovs[large_idx][0..op.iov_count]
+        else
+            op.inline_iovs[0..op.iov_count];
         switch (op.kind) {
             .read => {
-                op.result_status = Block.preadvAll(fd, iovs, op.offset, op.total_bytes);
+                op.result_status = Block.preadvAll(op.fd, iovs, op.offset, op.total_bytes);
                 op.result_written = if (op.result_status == .ok) op.total_bytes + 1 else 1;
             },
             .write => {
-                op.result_status = Block.pwritevAll(fd, iovs, op.offset, op.total_bytes);
+                op.result_status = Block.pwritevAll(op.fd, iovs, op.offset, op.total_bytes);
                 op.result_written = 1;
             },
-            .flush, .inline_done => {},
+            .flush => {
+                op.result_status = if (std.c.fsync(op.fd) == 0) .ok else .io_err;
+                op.result_written = 1;
+            },
         }
     }
 };
@@ -337,19 +455,26 @@ const WorkerPool = struct {
 pub const Block = struct {
     alloc: Allocator,
     transport: mmio.Transport,
-    transport_queues: [1]mmio.QueueConfig,
+    transport_queues: [MAX_QUEUES]mmio.QueueConfig,
     config: Config,
 
-    /// Shadow cursor for the guest-owned request queue.
+    /// Shadow cursor for queue 0 (kept as a dedicated field for snapshot compatibility).
     request_last_avail: u16,
+    /// Shadow cursors for multi-queue request queues 1..MAX_QUEUES-1.
+    extra_last_avail: [MAX_QUEUES - 1]u16 = @splat(0),
+    /// Bitmask of queues that stopped early due to worker pool backpressure.
+    backpressured_queues: u8 = 0,
 
     /// Backing file.
     file: ?std.Io.File,
     capacity_bytes: u64,
     read_only: bool,
 
-    /// Lazily spawned parallel I/O worker pool for multi-request batches.
+    /// Lazily spawned asynchronous I/O worker pool.
     worker_pool: ?*WorkerPool = null,
+    /// Optional completion wakeup callback. When set, read/write/flush requests
+    /// are dispatched asynchronously and return from MMIO kick immediately.
+    completion_notify: ?CompletionNotify = null,
 
     /// Guest memory accessor.
     guest_memory: ?GuestMemory,
@@ -359,6 +484,7 @@ pub const Block = struct {
     interrupt_userdata: ?*anyopaque,
 
     pub const Error = Allocator.Error || std.Io.File.OpenError;
+    pub const MAX_QUEUES: u16 = 4;
     pub const QUEUE_SIZE: u16 = 512;
     pub const SECTOR_SIZE: u64 = 512;
     pub const DEFAULT_SIZE_MAX: u32 = 4 * 1024 * 1024;
@@ -377,7 +503,7 @@ pub const Block = struct {
         blk.* = .{
             .alloc = alloc,
             .transport = undefined,
-            .transport_queues = undefined,
+            .transport_queues = @splat(.{}),
             .config = .{
                 .size_max = DEFAULT_SIZE_MAX,
                 .seg_max = 128,
@@ -397,13 +523,14 @@ pub const Block = struct {
             .capacity_bytes = 0,
             .read_only = false,
             .worker_pool = null,
+            .completion_notify = null,
             .guest_memory = null,
             .interrupt_callback = null,
             .interrupt_userdata = null,
         };
 
-        // Set up notification callback
-        blk.transport.initEmbedded(2, features, &blk.transport_queues);
+        // Set up notification callback (1 queue by default for snapshot/PCI compat).
+        blk.transport.initEmbedded(2, features, blk.transport_queues[0..1]);
         blk.transport.queue_num_max = QUEUE_SIZE;
         blk.transport.setNotifyCallback(mmio.bindNotify(Block, blk, handleNotify));
 
@@ -411,6 +538,29 @@ pub const Block = struct {
         assert(blk.transport.device_id == 2); // block device ID
 
         return blk;
+    }
+
+    /// Configure the number of exposed virtio-blk request queues (`1..MAX_QUEUES`),
+    /// advertising `VIRTIO_BLK_F_MQ` when `num_queues > 1`. Must be called before
+    /// guest feature negotiation.
+    pub fn setQueueCount(self: *Block, num_queues: u16) void {
+        const clamped: u16 = std.math.clamp(num_queues, 1, MAX_QUEUES);
+        self.drain();
+        self.config.num_queues = clamped;
+        self.transport.queues = self.transport_queues[0..clamped];
+        if (clamped > 1) {
+            self.transport.device_features |= Features.MQ;
+        } else {
+            self.transport.device_features &= ~Features.MQ;
+        }
+    }
+
+    /// Enable truly asynchronous off-vCPU I/O dispatch: `queue_notify` returns
+    /// immediately after enqueueing to the worker pool, and `notify` is called
+    /// (coalesced per batch) when completions are ready for `pollCompletions()`.
+    pub fn setAsyncCompletion(self: *Block, notify: ?CompletionNotify) void {
+        self.completion_notify = notify;
+        if (self.worker_pool) |pool| pool.setNotify(notify);
     }
 
     pub fn deinit(self: *Block) void {
@@ -423,16 +573,13 @@ pub const Block = struct {
         self.alloc.destroy(self);
     }
 
-    /// Ensure all in-flight worker pool I/O has completed (safe before reset,
-    /// snapshot save, or detach).
+    /// Ensure all in-flight worker pool I/O has completed and been committed to
+    /// the guest used rings (safe before reset, snapshot save, or detach).
     pub fn drain(self: *Block) void {
         if (self.worker_pool) |pool| {
-            pool.mutex.lockUncancelable(global.io());
-            while (pool.remaining > 0 or pool.active_workers > 0) {
-                pool.done_cond.waitUncancelable(global.io(), &pool.mutex);
-            }
-            pool.mutex.unlock(global.io());
+            pool.waitIdle();
         }
+        self.pollCompletions();
     }
 
     /// Attach a disk image file.
@@ -475,11 +622,13 @@ pub const Block = struct {
         self.transport.setIrqCallback(irq);
     }
 
-    /// Reset transport and relinquish the previous driver's request ring.
+    /// Reset transport and relinquish the previous driver's request rings.
     pub fn reset(self: *Block) void {
         self.drain();
         self.transport.reset();
         self.request_last_avail = 0;
+        self.extra_last_avail = @splat(0);
+        self.backpressured_queues = 0;
     }
 
     /// Set interrupt callback.
@@ -521,15 +670,73 @@ pub const Block = struct {
         // Config is read-only for block device
     }
 
+    fn queueLastAvail(self: *Block, queue_idx: u16) *u16 {
+        assert(queue_idx < self.transport.queues.len);
+        if (queue_idx == 0) return &self.request_last_avail;
+        return &self.extra_last_avail[queue_idx - 1];
+    }
+
     fn handleNotify(self: *Block, queue_idx: u32) void {
-        if (queue_idx == 0) {
-            self.processRequestQueue();
+        if (queue_idx < self.transport.queues.len) {
+            self.processRequestQueue(@intCast(queue_idx));
         }
     }
 
-    /// Poll the request queue. Can be called from the vCPU loop.
+    /// Poll all active request queues. Can be called from the vCPU loop.
     pub fn pollRequests(self: *Block) void {
-        self.processRequestQueue();
+        for (0..self.transport.queues.len) |qidx| {
+            self.processRequestQueue(@intCast(qidx));
+        }
+    }
+
+    /// Commit completed asynchronous I/O entries into guest used rings and raise
+    /// a single coalesced IRQ if any ring requires notification. Must be called
+    /// under the same serialization as MMIO/transport access (e.g. `machine_lock`).
+    pub fn pollCompletions(self: *Block) void {
+        const pool = self.worker_pool orelse return;
+        if (!pool.has_completions.load(.acquire)) return;
+        const memory = self.guest_memory orelse return;
+        const features = self.transport.negotiatedFeatures();
+
+        var batch: [MAX_COMPLETIONS]CompletedOp = undefined;
+        var should_irq = false;
+        while (true) {
+            const count = pool.harvestCompletions(&batch);
+            if (count == 0) break;
+
+            var views: [MAX_QUEUES]?ring.QueueView = @splat(null);
+            for (batch[0..count]) |comp| {
+                if (comp.queue_idx >= self.transport.queues.len) continue;
+                if (views[comp.queue_idx] == null) {
+                    const qc = self.transport.queues[comp.queue_idx];
+                    if (qc.ready and qc.num > 0 and qc.num <= QUEUE_SIZE) {
+                        views[comp.queue_idx] = ring.QueueView.init(qc, features, memory);
+                    }
+                }
+                if (views[comp.queue_idx]) |*view| {
+                    view.pushUsed(comp.head, comp.written);
+                }
+            }
+            for (&views) |*maybe_view| {
+                if (maybe_view.*) |*view| {
+                    if (view.commitUsed()) should_irq = true;
+                }
+            }
+        }
+        if (should_irq) {
+            self.transport.signalUsedBuffer();
+        }
+
+        // Resume any queues that hit worker-pool backpressure now that slots freed.
+        const resume_mask = self.backpressured_queues;
+        if (resume_mask != 0) {
+            self.backpressured_queues = 0;
+            for (0..self.transport.queues.len) |qidx| {
+                if ((resume_mask & (@as(u8, 1) << @intCast(qidx))) != 0) {
+                    self.processRequestQueue(@intCast(qidx));
+                }
+            }
+        }
     }
 
     /// A descriptor read out of guest memory (alias for `ring.Desc`).
@@ -542,18 +749,21 @@ pub const Block = struct {
 
     fn ensureWorkerPool(self: *Block) ?*WorkerPool {
         if (self.worker_pool) |pool| return pool;
-        self.worker_pool = WorkerPool.create(self.alloc) catch return null;
+        self.worker_pool = WorkerPool.create(self.alloc, self.completion_notify) catch return null;
         return self.worker_pool;
     }
 
-    fn processRequestQueue(self: *Block) void {
-        const qc = self.transport.queues[0];
+    fn processRequestQueue(self: *Block, queue_idx: u16) void {
+        const qc = self.transport.queues[queue_idx];
         if (!qc.ready or qc.num == 0 or qc.num > QUEUE_SIZE) return;
         const memory = self.guest_memory orelse return;
         var view = ring.QueueView.init(qc, self.transport.negotiatedFeatures(), memory) orelse return;
 
-        var last_avail = self.request_last_avail;
+        const last_avail_ptr = self.queueLastAvail(queue_idx);
+        var last_avail = last_avail_ptr.*;
         var processed: u32 = 0;
+        var enqueued_async: usize = 0;
+        const async_mode = self.completion_notify != null;
 
         outer: while (true) {
             const avail_pending = view.boundedPending(last_avail);
@@ -566,8 +776,7 @@ pub const Block = struct {
                 continue;
             }
 
-            if (budget == 1 or self.file == null) {
-                // Single-request fast path: inline execution avoids thread wakeups.
+            if (self.file == null or (!async_mode and budget == 1)) {
                 var descs: [MAX_CHAIN]GuestDesc = undefined;
                 var i: u32 = 0;
                 while (i < budget) : (i += 1) {
@@ -579,9 +788,22 @@ pub const Block = struct {
                     processed += 1;
                 }
             } else {
-                const handled = self.processBatch(&view, &last_avail, budget, memory);
-                processed += handled;
-                if (handled == 0) break :outer;
+                const res = self.enqueueBatch(
+                    queue_idx,
+                    &view,
+                    &last_avail,
+                    budget,
+                    memory,
+                    async_mode,
+                );
+                processed += res.handled;
+                enqueued_async += res.enqueued;
+                if (res.backpressured) {
+                    self.backpressured_queues |= @as(u8, 1) << @intCast(queue_idx);
+                    if (view.event_idx) view.setAvailEvent(last_avail);
+                    break :outer;
+                }
+                if (res.handled == 0) break :outer;
             }
 
             if (processed >= qc.num) {
@@ -595,30 +817,39 @@ pub const Block = struct {
             }
         }
 
-        self.request_last_avail = last_avail;
+        last_avail_ptr.* = last_avail;
         if (view.commitUsed()) {
             self.transport.signalUsedBuffer();
         }
+        // In synchronous mode (no async completion callback), wait for queued
+        // worker-pool ops so callers observe completions before returning.
+        if (!async_mode and enqueued_async > 0) {
+            self.drain();
+        }
     }
 
-    fn opsConflict(a: PreparedOp, b: PreparedOp) bool {
-        if (a.kind != .write and b.kind != .write) return false;
-        if (a.total_bytes == 0 or b.total_bytes == 0) return false;
-        const a_end = a.offset + a.total_bytes;
-        const b_end = b.offset + b.total_bytes;
-        return a.offset < b_end and b.offset < a_end;
-    }
+    const EnqueueResult = struct {
+        handled: u32 = 0,
+        enqueued: usize = 0,
+        backpressured: bool = false,
+    };
 
-    /// Prepare up to `MAX_BATCH_OPS` requests, execute read/write epochs in
-    /// parallel across the worker pool while honoring `FLUSH`/control barriers
-    /// and overlapping-write ordering, and push all completions into `view`.
-    fn processBatch(
+    const PrepareOutcome = union(enum) {
+        enqueued: u16,
+        inline_done: u32,
+        pool_full,
+        need_drain_then_inline,
+    };
+
+    fn enqueueBatch(
         self: *Block,
+        queue_idx: u16,
         view: *ring.QueueView,
         last_avail: *u16,
         budget: u32,
         memory: GuestMemory,
-    ) u32 {
+        async_mode: bool,
+    ) EnqueueResult {
         const pool = self.ensureWorkerPool() orelse {
             var descs: [MAX_CHAIN]GuestDesc = undefined;
             var done: u32 = 0;
@@ -629,114 +860,111 @@ pub const Block = struct {
                 view.pushUsed(head, written);
                 last_avail.* +%= 1;
             }
-            return done;
+            return .{ .handled = done };
         };
-
-        const batch_limit: usize = @min(@as(usize, budget), MAX_BATCH_OPS);
-        var descs: [MAX_CHAIN]GuestDesc = undefined;
-        var op_count: usize = 0;
-        var iov_cursor: usize = 0;
-
-        while (op_count < batch_limit) {
-            const head = view.availHead(last_avail.*) orelse break;
-            const count = view.collectChain(head, &descs);
-            const prepared = self.prepareOp(
-                head,
-                descs[0..count],
-                memory,
-                pool,
-                &iov_cursor,
-                op_count > 0,
-            ) orelse {
-                // IOV staging full or barrier op: execute what we have collected so far.
-                if (op_count > 0) break;
+        if (pool.started_count == 0) {
+            var descs: [MAX_CHAIN]GuestDesc = undefined;
+            var done: u32 = 0;
+            while (done < budget) : (done += 1) {
+                const head = view.availHead(last_avail.*) orelse break;
+                const count = view.collectChain(head, &descs);
                 const written = self.processRequestDescs(descs[0..count], memory);
                 view.pushUsed(head, written);
                 last_avail.* +%= 1;
-                return 1;
-            };
-            pool.ops[op_count] = prepared;
-            op_count += 1;
-            last_avail.* +%= 1;
+            }
+            return .{ .handled = done };
         }
-
-        if (op_count == 0) return 0;
 
         const file = self.file.?;
-        const ops = pool.ops[0..op_count];
-        var start: usize = 0;
-        while (start < ops.len) {
-            // Skip already-completed inline ops.
-            while (start < ops.len and ops[start].kind == .inline_done) : (start += 1) {}
-            if (start >= ops.len) break;
+        var descs: [MAX_CHAIN]GuestDesc = undefined;
+        var res = EnqueueResult{};
+        var slots_batch: [MAX_INFLIGHT_OPS]u16 = undefined;
+        var slots_batch_len: usize = 0;
 
-            if (ops[start].kind == .flush) {
-                file.sync(global.io()) catch {
-                    ops[start].result_status = .io_err;
-                };
-                ops[start].result_written = 1;
-                start += 1;
-                continue;
+        pool.mutex.lockUncancelable(global.io());
+        var lock_held = true;
+        defer if (lock_held) {
+            if (slots_batch_len > 0) {
+                for (slots_batch[0..slots_batch_len]) |slot| pool.enqueueLocked(slot);
+                pool.work_cond.broadcast(global.io());
             }
+            pool.mutex.unlock(global.io());
+        };
 
-            // Collect maximal contiguous run of non-conflicting read/write ops.
-            var end = start + 1;
-            while (end < ops.len and (ops[end].kind == .read or ops[end].kind == .write)) : (end += 1) {
-                var conflict = false;
-                for (ops[start..end]) |prev| {
-                    if (opsConflict(prev, ops[end])) {
-                        conflict = true;
+        while (res.handled < budget) {
+            const head = view.availHead(last_avail.*) orelse break;
+            const count = view.collectChain(head, &descs);
+            switch (self.prepareAsyncOpLocked(
+                pool,
+                file.handle,
+                queue_idx,
+                head,
+                descs[0..count],
+                memory,
+            )) {
+                .enqueued => |slot| {
+                    slots_batch[slots_batch_len] = slot;
+                    slots_batch_len += 1;
+                    res.enqueued += 1;
+                    res.handled += 1;
+                    last_avail.* +%= 1;
+                    if (slots_batch_len == slots_batch.len) break;
+                },
+                .inline_done => |written| {
+                    view.pushUsed(head, written);
+                    res.handled += 1;
+                    last_avail.* +%= 1;
+                },
+                .pool_full => {
+                    if (!async_mode and res.enqueued > 0) {
+                        // Sync mode: flush current batch and continue on next loop.
                         break;
                     }
-                }
-                if (conflict) break;
+                    res.backpressured = true;
+                    break;
+                },
+                .need_drain_then_inline => {
+                    // Mutating barrier (discard/write_zeroes): flush any prior ops first.
+                    if (slots_batch_len > 0) {
+                        for (slots_batch[0..slots_batch_len]) |slot| pool.enqueueLocked(slot);
+                        slots_batch_len = 0;
+                        pool.work_cond.broadcast(global.io());
+                    }
+                    pool.mutex.unlock(global.io());
+                    lock_held = false;
+                    self.drain();
+                    const written = self.processRequestDescs(descs[0..count], memory);
+                    view.pushUsed(head, written);
+                    res.handled += 1;
+                    last_avail.* +%= 1;
+                    return res;
+                },
             }
-            pool.runEpoch(file.handle, ops[start..end]);
-            start = end;
         }
-
-        for (ops) |op| {
-            if (op.status_ptr) |ptr| ptr.* = @backingInt(op.result_status);
-            view.pushUsed(op.head, op.result_written);
-        }
-        return @intCast(op_count);
+        return res;
     }
 
-    fn prepareOp(
+    fn prepareAsyncOpLocked(
         self: *Block,
+        pool: *WorkerPool,
+        fd: std.c.fd_t,
+        queue_idx: u16,
         head: u16,
         descs: []const GuestDesc,
         memory: GuestMemory,
-        pool: *WorkerPool,
-        iov_cursor: *usize,
-        has_prior_ops: bool,
-    ) ?PreparedOp {
-        if (descs.len < 2) {
-            return .{ .head = head, .kind = .inline_done, .result_written = 0 };
-        }
+    ) PrepareOutcome {
+        if (descs.len < 2) return .{ .inline_done = 0 };
         const header_desc = descs[0];
         const status_desc = descs[descs.len - 1];
-        if (status_desc.len < 1 or !status_desc.isWrite()) {
-            return .{ .head = head, .kind = .inline_done, .result_written = 0 };
-        }
+        if (status_desc.len < 1 or !status_desc.isWrite()) return .{ .inline_done = 0 };
         const status_ptr: ?*u8 = if (memory.get(status_desc.addr, 1)) |m| &m[0] else null;
         if (header_desc.len < @sizeOf(RequestHeader)) {
-            return .{
-                .head = head,
-                .kind = .inline_done,
-                .status_ptr = status_ptr,
-                .result_status = .io_err,
-                .result_written = 1,
-            };
+            if (status_ptr) |ptr| ptr.* = @backingInt(Status.io_err);
+            return .{ .inline_done = 1 };
         }
         const hdr_mem = memory.get(header_desc.addr, @sizeOf(RequestHeader)) orelse {
-            return .{
-                .head = head,
-                .kind = .inline_done,
-                .status_ptr = status_ptr,
-                .result_status = .io_err,
-                .result_written = 1,
-            };
+            if (status_ptr) |ptr| ptr.* = @backingInt(Status.io_err);
+            return .{ .inline_done = 1 };
         };
         const header = std.mem.bytesToValue(RequestHeader, hdr_mem[0..@sizeOf(RequestHeader)]);
         const data = descs[1 .. descs.len - 1];
@@ -746,60 +974,47 @@ pub const Block = struct {
             .in, .out => {
                 const is_write = req_type == .out;
                 if (is_write and self.read_only) {
-                    return .{
-                        .head = head,
-                        .kind = .inline_done,
-                        .status_ptr = status_ptr,
-                        .result_status = .io_err,
-                        .result_written = 1,
-                    };
+                    if (status_ptr) |ptr| ptr.* = @backingInt(Status.io_err);
+                    return .{ .inline_done = 1 };
                 }
-                const room = pool.iovs.len - iov_cursor.*;
-                if (room < data.len and data.len > 0) return null;
-
+                const slot = pool.allocSlotLocked() orelse return .pool_full;
+                var op = &pool.ops[slot];
+                var scratch_iovs: [MAX_CHAIN]std.posix.iovec = undefined;
                 const built = self.collectCoalescedIovecs(
                     data,
                     !is_write,
                     memory,
-                    pool.iovs[iov_cursor.*..],
+                    &scratch_iovs,
                 ) orelse {
-                    return .{
-                        .head = head,
-                        .kind = .inline_done,
-                        .status_ptr = status_ptr,
-                        .result_status = .io_err,
-                        .result_written = 1,
-                    };
+                    pool.releaseSlotLocked(slot);
+                    if (status_ptr) |ptr| ptr.* = @backingInt(Status.io_err);
+                    return .{ .inline_done = 1 };
                 };
                 const offset = std.math.mul(u64, header.sector, SECTOR_SIZE) catch {
-                    return .{
-                        .head = head,
-                        .kind = .inline_done,
-                        .status_ptr = status_ptr,
-                        .result_status = .io_err,
-                        .result_written = 1,
-                    };
+                    pool.releaseSlotLocked(slot);
+                    if (status_ptr) |ptr| ptr.* = @backingInt(Status.io_err);
+                    return .{ .inline_done = 1 };
                 };
                 const end = std.math.add(u64, offset, built.total) catch {
-                    return .{
-                        .head = head,
-                        .kind = .inline_done,
-                        .status_ptr = status_ptr,
-                        .result_status = .io_err,
-                        .result_written = 1,
-                    };
+                    pool.releaseSlotLocked(slot);
+                    if (status_ptr) |ptr| ptr.* = @backingInt(Status.io_err);
+                    return .{ .inline_done = 1 };
                 };
                 if (end > self.capacity_bytes) {
-                    return .{
-                        .head = head,
-                        .kind = .inline_done,
-                        .status_ptr = status_ptr,
-                        .result_status = .io_err,
-                        .result_written = 1,
-                    };
+                    pool.releaseSlotLocked(slot);
+                    if (status_ptr) |ptr| ptr.* = @backingInt(Status.io_err);
+                    return .{ .inline_done = 1 };
                 }
-                const start_idx: u16 = @intCast(iov_cursor.*);
-                iov_cursor.* += built.count;
+                if (built.count <= INLINE_IOVS) {
+                    @memcpy(op.inline_iovs[0..built.count], scratch_iovs[0..built.count]);
+                } else {
+                    const large_idx = pool.allocLargeIovLocked() orelse {
+                        pool.releaseSlotLocked(slot);
+                        return .pool_full;
+                    };
+                    op.large_slot = large_idx;
+                    @memcpy(pool.large_iovs[large_idx][0..built.count], scratch_iovs[0..built.count]);
+                }
                 if (!is_write and trace_reads.load(.acquire) == 1) {
                     log.debug("blk read cap={} sector={} bytes={}", .{
                         self.capacity_bytes,
@@ -807,42 +1022,32 @@ pub const Block = struct {
                         built.total,
                     });
                 }
-                return .{
-                    .head = head,
-                    .kind = if (is_write) .write else .read,
-                    .offset = offset,
-                    .total_bytes = @intCast(built.total),
-                    .iov_start = start_idx,
-                    .iov_count = @intCast(built.count),
-                    .status_ptr = status_ptr,
-                    .result_status = .ok,
-                    .result_written = 1,
-                };
+                op.queue_idx = queue_idx;
+                op.head = head;
+                op.kind = if (is_write) .write else .read;
+                op.fd = fd;
+                op.offset = offset;
+                op.total_bytes = @intCast(built.total);
+                op.iov_count = @intCast(built.count);
+                op.status_ptr = status_ptr;
+                return .{ .enqueued = slot };
             },
-            .flush => return .{
-                .head = head,
-                .kind = .flush,
-                .status_ptr = status_ptr,
-                .result_status = .ok,
-                .result_written = 1,
+            .flush => {
+                const slot = pool.allocSlotLocked() orelse return .pool_full;
+                const op = &pool.ops[slot];
+                op.queue_idx = queue_idx;
+                op.head = head;
+                op.kind = .flush;
+                op.fd = fd;
+                op.status_ptr = status_ptr;
+                return .{ .enqueued = slot };
             },
+            .discard, .write_zeroes => return .need_drain_then_inline,
             else => {
-                // Control/discard ops execute inline; any preceding batch has
-                // not run yet, so break the batch if needed — for simplicity,
-                // run `get_id` inline immediately and treat mutating discard/
-                // write_zeroes as a barrier by signaling caller to flush first.
-                if (req_type == .discard or req_type == .write_zeroes) {
-                    if (has_prior_ops) return null;
-                }
                 var data_written: u32 = 0;
                 const status = self.executeRequest(header, data, memory, &data_written);
-                return .{
-                    .head = head,
-                    .kind = .inline_done,
-                    .status_ptr = status_ptr,
-                    .result_status = status,
-                    .result_written = data_written + 1,
-                };
+                if (status_ptr) |ptr| ptr.* = @backingInt(status);
+                return .{ .inline_done = data_written + 1 };
             },
         }
     }
@@ -1775,8 +1980,8 @@ test "block worker pool executes parallel batches and honors flush barrier order
         try std.testing.expect(std.mem.allEqual(u8, Ctx.mem[0x5000..0x6000], pat_b));
         if (blk.worker_pool) |pool| {
             pool.mutex.lockUncancelable(global.io());
-            const active = pool.active_workers;
-            const rem = pool.remaining;
+            const active = pool.running_count;
+            const rem = pool.inflight_count;
             pool.mutex.unlock(global.io());
             try std.testing.expectEqual(@as(usize, 0), active);
             try std.testing.expectEqual(@as(usize, 0), rem);
@@ -1917,4 +2122,194 @@ test "Block 131-descriptor read without SEG_MAX fills all sectors and writes rea
         const buf = mem[@intCast(data_base + @as(u64, s) * Block.SECTOR_SIZE)..][0..Block.SECTOR_SIZE];
         try std.testing.expect(std.mem.allEqual(u8, buf, expected));
     }
+}
+
+test "Block async mode dispatches off-thread and delivers coalesced completions via pollCompletions" {
+    const io = global.io();
+    const path = ".zig-cache/blk-async-test.raw";
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer f.close(io);
+        try f.setLength(io, 64 * 1024);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const NotifyCtx = struct {
+        notify_count: std.atomic.Value(u32) = .init(0),
+        irq_count: u32 = 0,
+        fn onNotify(self: *@This()) void {
+            _ = self.notify_count.fetchAdd(1, .release);
+        }
+        fn onIrq(self: *@This(), level: bool) void {
+            if (level) self.irq_count += 1;
+        }
+    };
+    var notify_ctx = NotifyCtx{};
+
+    const blk = try Block.init(std.testing.allocator);
+    defer blk.deinit();
+    try blk.attachDisk(path, false);
+    blk.setAsyncCompletion(callback_binding.Handler0(NotifyCtx, void, NotifyCtx.onNotify).bind(&notify_ctx));
+    blk.setIrqCallback(callback_binding.Handler1(NotifyCtx, bool, void, NotifyCtx.onIrq).bind(&notify_ctx));
+
+    const mem = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 0);
+    blk.setGuestMemory(GuestMemory.bindSlice(0, mem));
+    blk.transport.queues[0] = .{
+        .num = 32,
+        .ready = true,
+        .desc_addr = 0x0000,
+        .driver_addr = 0x0400,
+        .device_addr = 0x0600,
+    };
+
+    const putDesc = struct {
+        fn write(buf: []u8, idx: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const off = idx * 16;
+            std.mem.writeInt(u64, buf[off..][0..8], addr, .little);
+            std.mem.writeInt(u32, buf[off + 8 ..][0..4], len, .little);
+            std.mem.writeInt(u16, buf[off + 12 ..][0..2], flags, .little);
+            std.mem.writeInt(u16, buf[off + 14 ..][0..2], next, .little);
+        }
+    }.write;
+
+    // Queue 4 writes + FLUSH + 4 reads in one kick.
+    @memset(mem[0x2000..0x6000], 0x77);
+    var desc_idx: usize = 0;
+    var avail_slot: usize = 0;
+    for (0..4) |i| {
+        const hdr_addr: u64 = 0x1000 + @as(u64, i) * 32;
+        const st_addr = hdr_addr + 16;
+        const hdr = RequestHeader{ .type = @backingInt(RequestType.out), .sector = @intCast(i * 8) };
+        @memcpy(mem[@intCast(hdr_addr)..][0..16], std.mem.asBytes(&hdr));
+        mem[@intCast(st_addr)] = 0xFF;
+        putDesc(mem, desc_idx, hdr_addr, 16, ring.Desc.F_NEXT, @intCast(desc_idx + 1));
+        putDesc(mem, desc_idx + 1, 0x2000 + @as(u64, i) * 4096, 4096, ring.Desc.F_NEXT, @intCast(desc_idx + 2));
+        putDesc(mem, desc_idx + 2, st_addr, 1, ring.Desc.F_WRITE, 0);
+        std.mem.writeInt(u16, mem[0x0404 + avail_slot * 2 ..][0..2], @intCast(desc_idx), .little);
+        desc_idx += 3;
+        avail_slot += 1;
+    }
+    {
+        const hdr_addr: u64 = 0x1200;
+        const st_addr = hdr_addr + 16;
+        const hdr = RequestHeader{ .type = @backingInt(RequestType.flush), .sector = 0 };
+        @memcpy(mem[@intCast(hdr_addr)..][0..16], std.mem.asBytes(&hdr));
+        mem[@intCast(st_addr)] = 0xFF;
+        putDesc(mem, desc_idx, hdr_addr, 16, ring.Desc.F_NEXT, @intCast(desc_idx + 1));
+        putDesc(mem, desc_idx + 1, st_addr, 1, ring.Desc.F_WRITE, 0);
+        std.mem.writeInt(u16, mem[0x0404 + avail_slot * 2 ..][0..2], @intCast(desc_idx), .little);
+        desc_idx += 2;
+        avail_slot += 1;
+    }
+    for (0..4) |i| {
+        const hdr_addr: u64 = 0x1300 + @as(u64, i) * 32;
+        const st_addr = hdr_addr + 16;
+        const hdr = RequestHeader{ .type = @backingInt(RequestType.in), .sector = @intCast(i * 8) };
+        @memcpy(mem[@intCast(hdr_addr)..][0..16], std.mem.asBytes(&hdr));
+        mem[@intCast(st_addr)] = 0xFF;
+        putDesc(mem, desc_idx, hdr_addr, 16, ring.Desc.F_NEXT, @intCast(desc_idx + 1));
+        putDesc(
+            mem,
+            desc_idx + 1,
+            0x6000 + @as(u64, i) * 4096,
+            4096,
+            ring.Desc.F_NEXT | ring.Desc.F_WRITE,
+            @intCast(desc_idx + 2),
+        );
+        putDesc(mem, desc_idx + 2, st_addr, 1, ring.Desc.F_WRITE, 0);
+        std.mem.writeInt(u16, mem[0x0404 + avail_slot * 2 ..][0..2], @intCast(desc_idx), .little);
+        desc_idx += 3;
+        avail_slot += 1;
+    }
+    std.mem.writeInt(u16, mem[0x0402..0x0404], @intCast(avail_slot), .little);
+
+    // Enqueue asynchronously: avail cursor advances immediately, worker completes off-thread.
+    blk.pollRequests();
+    try std.testing.expectEqual(@as(u16, @intCast(avail_slot)), blk.request_last_avail);
+
+    // Wait for worker completion and commit all completions in one pass.
+    blk.drain();
+    try std.testing.expect(notify_ctx.notify_count.load(.acquire) >= 1);
+    try std.testing.expectEqual(@as(u16, @intCast(avail_slot)), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
+    try std.testing.expectEqual(@as(u32, 1), notify_ctx.irq_count);
+    try std.testing.expect(std.mem.allEqual(u8, mem[0x6000..0xA000], 0x77));
+}
+
+test "Block multi-queue (VIRTIO_BLK_F_MQ) processes multiple request queues" {
+    const io = global.io();
+    const path = ".zig-cache/blk-mq-test.raw";
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, path, .{});
+        defer f.close(io);
+        var data: [8192]u8 = undefined;
+        @memset(data[0..4096], 0x1A);
+        @memset(data[4096..8192], 0x2B);
+        try f.writePositionalAll(io, &data, 0);
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const blk = try Block.init(std.testing.allocator);
+    defer blk.deinit();
+    blk.setQueueCount(2);
+    try blk.attachDisk(path, false);
+
+    try std.testing.expect(blk.transport.device_features & Features.MQ != 0);
+    try std.testing.expectEqual(@as(u16, 2), blk.config.num_queues);
+    try std.testing.expectEqual(@as(usize, 2), blk.transport.queues.len);
+
+    const mem = try std.testing.allocator.alloc(u8, 32 * 1024);
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 0);
+    blk.setGuestMemory(GuestMemory.bindSlice(0, mem));
+
+    // Queue 0 reads sector 0 (4 KiB); Queue 1 reads sector 8 (4 KiB).
+    blk.transport.queues[0] = .{
+        .num = 8,
+        .ready = true,
+        .desc_addr = 0x0000,
+        .driver_addr = 0x0100,
+        .device_addr = 0x0200,
+    };
+    blk.transport.queues[1] = .{
+        .num = 8,
+        .ready = true,
+        .desc_addr = 0x0400,
+        .driver_addr = 0x0500,
+        .device_addr = 0x0600,
+    };
+
+    const putDesc = struct {
+        fn write(buf: []u8, base: usize, idx: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const off = base + idx * 16;
+            std.mem.writeInt(u64, buf[off..][0..8], addr, .little);
+            std.mem.writeInt(u32, buf[off + 8 ..][0..4], len, .little);
+            std.mem.writeInt(u16, buf[off + 12 ..][0..2], flags, .little);
+            std.mem.writeInt(u16, buf[off + 14 ..][0..2], next, .little);
+        }
+    }.write;
+
+    const h0 = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 0 };
+    const h1 = RequestHeader{ .type = @backingInt(RequestType.in), .sector = 8 };
+    @memcpy(mem[0x1000..0x1010], std.mem.asBytes(&h0));
+    @memcpy(mem[0x1100..0x1110], std.mem.asBytes(&h1));
+
+    putDesc(mem, 0x0000, 0, 0x1000, 16, ring.Desc.F_NEXT, 1);
+    putDesc(mem, 0x0000, 1, 0x2000, 4096, ring.Desc.F_NEXT | ring.Desc.F_WRITE, 2);
+    putDesc(mem, 0x0000, 2, 0x1010, 1, ring.Desc.F_WRITE, 0);
+    std.mem.writeInt(u16, mem[0x0104..0x0106], 0, .little);
+    std.mem.writeInt(u16, mem[0x0102..0x0104], 1, .little);
+
+    putDesc(mem, 0x0400, 0, 0x1100, 16, ring.Desc.F_NEXT, 1);
+    putDesc(mem, 0x0400, 1, 0x3000, 4096, ring.Desc.F_NEXT | ring.Desc.F_WRITE, 2);
+    putDesc(mem, 0x0400, 2, 0x1110, 1, ring.Desc.F_WRITE, 0);
+    std.mem.writeInt(u16, mem[0x0504..0x0506], 0, .little);
+    std.mem.writeInt(u16, mem[0x0502..0x0504], 1, .little);
+
+    blk.pollRequests();
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, mem[0x0202..0x0204], .little));
+    try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
+    try std.testing.expect(std.mem.allEqual(u8, mem[0x2000..0x3000], 0x1A));
+    try std.testing.expect(std.mem.allEqual(u8, mem[0x3000..0x4000], 0x2B));
 }
