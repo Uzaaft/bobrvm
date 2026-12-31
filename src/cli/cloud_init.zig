@@ -48,6 +48,8 @@ pub const CloudInitConfig = struct {
     shared_mount_point: []const u8 = "/mnt/shared",
     install_guest_tools: bool = true,
     enable_venus_shim: bool = false,
+    /// Skip desktop-only guest tools (such as spice-vdagent) on headless/terminal-only VMs.
+    headless: bool = true,
     /// Emit ENI-compatible `eth0` DHCP config without wildcard `id0`/`id1` keys (Alpine Linux).
     use_eth0_network_config: bool = false,
 };
@@ -79,7 +81,7 @@ pub fn generateMetaData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-/// Generate NoCloud `network-config` (version 2 DHCP across virtio NIC names,
+/// Generate NoCloud `network-config` (version 2 IPv4-only DHCP across virtio NIC names,
 /// or ENI-compatible `eth0` DHCP when `cfg.use_eth0_network_config` is set).
 pub fn generateNetworkConfig(alloc: Allocator, cfg: CloudInitConfig) Allocator.Error![]u8 {
     if (cfg.use_eth0_network_config) {
@@ -88,6 +90,8 @@ pub fn generateNetworkConfig(alloc: Allocator, cfg: CloudInitConfig) Allocator.E
             \\ethernets:
             \\  eth0:
             \\    dhcp4: true
+            \\    dhcp6: false
+            \\    accept-ra: false
             \\
         ;
         return alloc.dupe(u8, alpine_content);
@@ -99,16 +103,84 @@ pub fn generateNetworkConfig(alloc: Allocator, cfg: CloudInitConfig) Allocator.E
         \\    match:
         \\      name: "en*"
         \\    dhcp4: true
+        \\    dhcp6: false
+        \\    accept-ra: false
         \\    optional: true
         \\  eth0:
         \\    match:
         \\      name: "eth*"
         \\    dhcp4: true
+        \\    dhcp6: false
+        \\    accept-ra: false
         \\    optional: true
         \\
     ;
     return alloc.dupe(u8, content);
 }
+
+const FASTBOOT_SCRIPT_YAML =
+    \\      #!/bin/sh
+    \\      set -eu
+    \\      if [ -f /etc/default/grub ]; then
+    \\        for kv in GRUB_TIMEOUT=0 GRUB_TIMEOUT_STYLE=hidden GRUB_RECORDFAIL_TIMEOUT=0; do
+    \\          k="${kv%%=*}"
+    \\          if grep -q "^[[:space:]]*#*${k}=" /etc/default/grub 2>/dev/null; then
+    \\            sed -i "s/^[[:space:]]*#*${k}=.*/${kv}/" /etc/default/grub 2>/dev/null || true
+    \\          else
+    \\            printf '%s\n' "$kv" >>/etc/default/grub
+    \\          fi
+    \\        done
+    \\      fi
+    \\      if [ -d /etc/default/grub.d ]; then
+    \\        printf 'GRUB_TIMEOUT=0\nGRUB_TIMEOUT_STYLE=hidden\nGRUB_RECORDFAIL_TIMEOUT=0\n' \
+    \\          >/etc/default/grub.d/99-bobrvm-fastboot.cfg
+    \\      fi
+    \\      for cfg in /boot/grub/grub.cfg /boot/grub2/grub.cfg /boot/efi/EFI/*/grub.cfg; do
+    \\        if [ -f "$cfg" ]; then
+    \\          sed -i \
+    \\            -e 's/^\([[:space:]]*set[[:space:]][[:space:]]*timeout=\).*/\10/' \
+    \\            -e 's/^\([[:space:]]*timeout=\).*/\10/' \
+    \\            -e 's/^\([[:space:]]*set[[:space:]][[:space:]]*timeout_style=\).*/\1hidden/' \
+    \\            -e 's/^\([[:space:]]*timeout_style=\).*/\1hidden/' \
+    \\            "$cfg" 2>/dev/null || true
+    \\        fi
+    \\      done
+    \\      for cfg in /boot/extlinux.conf /boot/syslinux/syslinux.cfg /boot/syslinux.cfg; do
+    \\        if [ -f "$cfg" ]; then
+    \\          sed -i \
+    \\            -e 's/^[[:space:]]*[Tt][Ii][Mm][Ee][Oo][Uu][Tt][[:space:]].*/TIMEOUT 1/' \
+    \\            -e 's/^[[:space:]]*[Pp][Rr][Oo][Mm][Pp][Tt][[:space:]].*/PROMPT 0/' \
+    \\            "$cfg" 2>/dev/null || true
+    \\        fi
+    \\      done
+    \\      for cfg in /boot/efi/loader/loader.conf /boot/loader/loader.conf; do
+    \\        if [ -f "$cfg" ]; then
+    \\          sed -i 's/^[[:space:]]*timeout[[:space:]].*/timeout 0/' "$cfg" 2>/dev/null || true
+    \\        fi
+    \\      done
+    \\      if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    \\        for u in systemd-networkd-wait-online.service NetworkManager-wait-online.service; do
+    \\          if [ -e "/usr/lib/systemd/system/$u" ] || [ -e "/lib/systemd/system/$u" ] ||
+    \\            [ -e "/etc/systemd/system/$u" ]; then
+    \\            systemctl mask "$u" >/dev/null 2>&1 || systemctl disable "$u" >/dev/null 2>&1 || true
+    \\          fi
+    \\        done
+    \\      fi
+    \\      if command -v doas >/dev/null 2>&1 || [ -d /etc/doas.d ]; then
+    \\        mkdir -p /etc/doas.d
+    \\        printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
+    \\        chmod 0640 /etc/doas.d/bobrvm.conf || true
+    \\      fi
+    \\
+;
+
+const DISABLE_CLOUD_INIT_CMD =
+    "  - [sh, -c, 'mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled; " ++
+    "if command -v rc-update >/dev/null 2>&1; then " ++
+    "for s in cloud-init-local cloud-init cloud-config cloud-final; do " ++
+    "rc-update del \"$s\" boot >/dev/null 2>&1 || true; " ++
+    "rc-update del \"$s\" default >/dev/null 2>&1 || true; " ++
+    "done; fi']\n";
 
 /// Generate NoCloud `#cloud-config` `user-data` YAML. Caller owns returned slice.
 pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
@@ -123,17 +195,26 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
     try out.appendSlice(alloc, "\nmanage_etc_hosts: true\n");
     try out.appendSlice(alloc, "growpart:\n  mode: auto\n  devices: ['/']\n");
     try out.appendSlice(alloc, "resize_rootfs: true\n");
+    try out.appendSlice(alloc, "ssh_genkeytypes: [ed25519]\n");
     try out.appendSlice(alloc, "ssh_pwauth: ");
     try out.appendSlice(alloc, if (cfg.password != null) "true\n" else "false\n");
 
+    try appendUserSection(&out, alloc, cfg);
+    try appendWriteFilesSection(&out, alloc, cfg);
+    try appendRuncmdSection(&out, alloc, cfg);
+
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendUserSection(out: *std.ArrayList(u8), alloc: Allocator, cfg: CloudInitConfig) Error!void {
     try out.appendSlice(alloc, "users:\n  - default\n  - name: ");
-    try appendYamlSingleQuoted(&out, alloc, cfg.username);
+    try appendYamlSingleQuoted(out, alloc, cfg.username);
     try out.appendSlice(alloc, "\n    groups: [sudo, wheel, adm, video, render]\n");
     try out.appendSlice(alloc, "    sudo: ALL=(ALL) NOPASSWD:ALL\n");
     if (cfg.shell) |shell_path| {
         try validateMountPoint(shell_path);
         try out.appendSlice(alloc, "    shell: ");
-        try appendYamlSingleQuoted(&out, alloc, shell_path);
+        try appendYamlSingleQuoted(out, alloc, shell_path);
         try out.append(alloc, '\n');
     }
     try out.appendSlice(alloc, "    lock_passwd: ");
@@ -145,7 +226,7 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
             const key = std.mem.trim(u8, raw_key, " \t\r\n");
             if (key.len == 0) continue;
             try out.appendSlice(alloc, "      - ");
-            try appendYamlSingleQuoted(&out, alloc, key);
+            try appendYamlSingleQuoted(out, alloc, key);
             try out.append(alloc, '\n');
         }
     }
@@ -154,9 +235,25 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
         const pair = try std.fmt.allocPrint(alloc, "{s}:{s}", .{ cfg.username, pwd });
         defer alloc.free(pair);
         try out.appendSlice(alloc, "chpasswd:\n  expire: false\n  list:\n    - ");
-        try appendYamlSingleQuoted(&out, alloc, pair);
+        try appendYamlSingleQuoted(out, alloc, pair);
         try out.append(alloc, '\n');
     }
+}
+
+fn appendWriteFilesSection(
+    out: *std.ArrayList(u8),
+    alloc: Allocator,
+    cfg: CloudInitConfig,
+) Allocator.Error!void {
+    try out.appendSlice(alloc, "write_files:\n");
+    try out.appendSlice(alloc, "  - path: /etc/cloud/cloud.cfg.d/99-bobrvm-fastboot.cfg\n");
+    try out.appendSlice(alloc, "    permissions: '0644'\n");
+    try out.appendSlice(alloc, "    content: |\n");
+    try out.appendSlice(alloc, "      datasource_list: [NoCloud, None]\n");
+    try out.appendSlice(alloc, "  - path: /usr/local/bin/bobrvm-fastboot.sh\n");
+    try out.appendSlice(alloc, "    permissions: '0755'\n");
+    try out.appendSlice(alloc, "    content: |\n");
+    try out.appendSlice(alloc, FASTBOOT_SCRIPT_YAML);
 
     if (cfg.install_guest_tools) {
         const b64_len = std.base64.standard.Encoder.calcSize(GUEST_TOOLS_SCRIPT.len);
@@ -164,7 +261,6 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
         defer alloc.free(encoded);
         _ = std.base64.standard.Encoder.encode(encoded, GUEST_TOOLS_SCRIPT);
 
-        try out.appendSlice(alloc, "write_files:\n");
         try out.appendSlice(alloc, "  - path: /usr/local/bin/bobrvm-setup-guest-tools.sh\n");
         try out.appendSlice(alloc, "    permissions: '0755'\n");
         try out.appendSlice(alloc, "    encoding: b64\n");
@@ -178,34 +274,45 @@ pub fn generateUserData(alloc: Allocator, cfg: CloudInitConfig) Error![]u8 {
             pos = end;
         }
     }
+}
 
-    try out.appendSlice(alloc, "runcmd:\n");
+fn appendRuncmdSection(
+    out: *std.ArrayList(u8),
+    alloc: Allocator,
+    cfg: CloudInitConfig,
+) Error!void {
     if (cfg.enable_shared_folder and cfg.shared_mount_point.len > 0) {
         try validateMountPoint(cfg.shared_mount_point);
     }
+
+    try out.appendSlice(alloc, "runcmd:\n");
+    try out.appendSlice(alloc, "  - [sh, /usr/local/bin/bobrvm-fastboot.sh]\n");
     if (cfg.install_guest_tools) {
-        try out.appendSlice(alloc, "  - [sh, /usr/local/bin/bobrvm-setup-guest-tools.sh");
+        try out.appendSlice(alloc, "  - [sh, /usr/local/bin/bobrvm-setup-guest-tools.sh, --background");
+        if (cfg.headless) {
+            try out.appendSlice(alloc, ", --headless");
+        }
         if (cfg.enable_venus_shim) {
             try out.appendSlice(alloc, ", --venus-shim");
         }
         if (cfg.enable_shared_folder and cfg.shared_mount_point.len > 0) {
             try out.appendSlice(alloc, ", --shared-mount, ");
-            try appendYamlSingleQuoted(&out, alloc, cfg.shared_mount_point);
+            try appendYamlSingleQuoted(out, alloc, cfg.shared_mount_point);
         }
         try out.appendSlice(alloc, "]\n");
     } else if (cfg.enable_shared_folder and cfg.shared_mount_point.len > 0) {
         try out.appendSlice(alloc, "  - [mkdir, -p, ");
-        try appendYamlSingleQuoted(&out, alloc, cfg.shared_mount_point);
+        try appendYamlSingleQuoted(out, alloc, cfg.shared_mount_point);
         try out.appendSlice(alloc, "]\n");
         try out.appendSlice(
             alloc,
-            "  - [sh, -c, 'mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \"$1\" || true', _, ",
+            "  - [sh, -c, 'mount -t virtiofs host \"$1\" 2>/dev/null || " ++
+                "mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \"$1\" || true', _, ",
         );
-        try appendYamlSingleQuoted(&out, alloc, cfg.shared_mount_point);
+        try appendYamlSingleQuoted(out, alloc, cfg.shared_mount_point);
         try out.appendSlice(alloc, "]\n");
     }
-
-    return out.toOwnedSlice(alloc);
+    try out.appendSlice(alloc, DISABLE_CLOUD_INIT_CMD);
 }
 
 /// Generate a complete NoCloud `cidata` ISO9660 image in memory.
@@ -774,6 +881,8 @@ test "cloud_init: emits ENI-compatible eth0 DHCP network-config for Alpine and w
     });
     defer alloc.free(alpine_net);
     try std.testing.expect(std.mem.indexOf(u8, alpine_net, "  eth0:\n    dhcp4: true\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_net, "    dhcp6: false\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, alpine_net, "    accept-ra: false\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, alpine_net, "id0") == null);
     try std.testing.expect(std.mem.indexOf(u8, alpine_net, "id1") == null);
     try std.testing.expect(std.mem.indexOf(u8, alpine_net, "match:") == null);
@@ -787,6 +896,92 @@ test "cloud_init: emits ENI-compatible eth0 DHCP network-config for Alpine and w
     defer alloc.free(std_net);
     try std.testing.expect(std.mem.indexOf(u8, std_net, "name: \"en*\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, std_net, "name: \"eth*\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std_net, "dhcp6: false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std_net, "accept-ra: false") != null);
+}
+
+test "cloud_init: emits fast-boot directives, detached guest tools, and disables warm-boot rerun" {
+    const alloc = std.testing.allocator;
+
+    const headless_user = try generateUserData(alloc, .{
+        .instance_id = "fast-1",
+        .hostname = "fast-debian",
+        .username = "dev",
+        .install_guest_tools = true,
+        .headless = true,
+    });
+    defer alloc.free(headless_user);
+
+    // Fast-boot datasource restriction & single Ed25519 SSH host key.
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "ssh_genkeytypes: [ed25519]\n") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, headless_user, "/etc/cloud/cloud.cfg.d/99-bobrvm-fastboot.cfg") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, headless_user, "datasource_list: [NoCloud, None]") != null,
+    );
+
+    // Bootloader timeout=0 patching and wait-online masking.
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "GRUB_TIMEOUT=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "GRUB_TIMEOUT_STYLE=hidden") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "GRUB_RECORDFAIL_TIMEOUT=0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "/boot/grub/grub.cfg") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "/boot/grub2/grub.cfg") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "/boot/extlinux.conf") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, headless_user, "systemd-networkd-wait-online.service") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, headless_user, "NetworkManager-wait-online.service") != null,
+    );
+
+    // Guest tools run detached (--background) and headless skips spice-vdagent.
+    try std.testing.expect(
+        std.mem.indexOf(
+            u8,
+            headless_user,
+            "[sh, /usr/local/bin/bobrvm-setup-guest-tools.sh, --background, --headless",
+        ) != null,
+    );
+
+    // Cloud-init disabled at end of first boot so warm boots skip it.
+    try std.testing.expect(
+        std.mem.indexOf(u8, headless_user, "/etc/cloud/cloud-init.disabled") != null,
+    );
+
+    // Desktop VM omits --headless so desktop tools can be installed.
+    const desktop_user = try generateUserData(alloc, .{
+        .instance_id = "fast-2",
+        .hostname = "fast-desktop",
+        .username = "dev",
+        .install_guest_tools = true,
+        .headless = false,
+    });
+    defer alloc.free(desktop_user);
+    try std.testing.expect(
+        std.mem.indexOf(u8, desktop_user, "bobrvm-setup-guest-tools.sh, --background") != null,
+    );
+    try std.testing.expect(std.mem.indexOf(u8, desktop_user, "--headless") == null);
+
+    // Fast-boot script and cloud-init.disabled still run when install_guest_tools is false.
+    const no_tools_user = try generateUserData(alloc, .{
+        .instance_id = "fast-3",
+        .hostname = "fast-min",
+        .username = "dev",
+        .install_guest_tools = false,
+    });
+    defer alloc.free(no_tools_user);
+    try std.testing.expect(
+        std.mem.indexOf(u8, no_tools_user, "/usr/local/bin/bobrvm-fastboot.sh") != null,
+    );
+    try std.testing.expect(
+        std.mem.indexOf(u8, no_tools_user, "/etc/cloud/cloud-init.disabled") != null,
+    );
+
+    // Embedded guest tools script avoids synchronous systemctl start deadlocks.
+    try std.testing.expect(std.mem.indexOf(u8, GUEST_TOOLS_SCRIPT, "enable --now") == null);
+    try std.testing.expect(std.mem.indexOf(u8, GUEST_TOOLS_SCRIPT, "start --no-block") != null);
+    try std.testing.expect(std.mem.indexOf(u8, GUEST_TOOLS_SCRIPT, "systemd-run --no-block") != null);
 }
 
 test "cloud_init: buildCloudInitIsoBytes produces valid ISO9660 + Joliet + Rock Ridge cidata image" {
