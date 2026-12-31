@@ -811,7 +811,10 @@ pub const Block = struct {
                 continue;
             }
 
-            const pool_idle = if (self.worker_pool) |pool| !pool.hasInflight() else true;
+            const pool_idle = if (self.worker_pool) |pool|
+                !pool.hasInflight() and !pool.has_completions.load(.acquire)
+            else
+                true;
             var handled_inline = false;
             if (self.file == null or (!async_mode and budget == 1)) {
                 var descs: [MAX_CHAIN]GuestDesc = undefined;
@@ -982,7 +985,14 @@ pub const Block = struct {
                     }
                     pool.mutex.unlock(global.io());
                     lock_held = false;
+                    // Commit earlier inline completions before `drain()` runs
+                    // `pollCompletions()`, then sync `used_idx` so this barrier
+                    // does not rewind or overwrite drained completions.
+                    if (view.commitUsed()) {
+                        self.transport.signalUsedBuffer();
+                    }
                     self.drain();
+                    view.syncUsedIdx();
                     const written = self.processRequestDescs(descs[0..count], memory);
                     view.pushUsed(head, written);
                     res.handled += 1;
@@ -2477,4 +2487,87 @@ test "Block async mode executes small QD=1 idle reads inline and offloads writes
     try std.testing.expect(notify_ctx.notify_count.load(.acquire) > prev_notify);
     try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
     try std.testing.expectEqual(@as(u8, @backingInt(Status.ok)), mem[0x1050]);
+}
+
+test "Block async batch with write_zeroes barrier preserves drained used_idx" {
+    const io = std.testing.io;
+    var path_buf: [128]u8 = undefined;
+    const path = try std.fmt.bufPrint(
+        &path_buf,
+        "/tmp/bobrvm-blk-wz-barrier-{d}.raw",
+        .{std.c.getpid()},
+    );
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        defer f.close(io);
+        var buf: [4096]u8 = @splat(0x77);
+        var off: usize = 0;
+        while (off < 64 * 1024) : (off += buf.len) {
+            try f.writePositionalAll(io, &buf, off);
+        }
+    }
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const NotifyCtx = struct {
+        fn onNotify(_: *@This()) void {}
+    };
+    var notify_ctx = NotifyCtx{};
+
+    const blk = try Block.init(std.testing.allocator);
+    defer blk.deinit();
+    try blk.attachDisk(path, false);
+    blk.setAsyncCompletion(
+        callback_binding.Handler0(NotifyCtx, void, NotifyCtx.onNotify).bind(&notify_ctx),
+    );
+
+    const mem = try std.testing.allocator.alloc(u8, 64 * 1024);
+    defer std.testing.allocator.free(mem);
+    @memset(mem, 0);
+    blk.setGuestMemory(GuestMemory.bindSlice(0, mem));
+    blk.transport.queues[0] = .{
+        .num = 32,
+        .ready = true,
+        .desc_addr = 0x0000,
+        .driver_addr = 0x0400,
+        .device_addr = 0x0600,
+    };
+
+    const putDesc = struct {
+        fn write(buf: []u8, idx: usize, addr: u64, len: u32, flags: u16, next: u16) void {
+            const off = idx * 16;
+            std.mem.writeInt(u64, buf[off..][0..8], addr, .little);
+            std.mem.writeInt(u32, buf[off + 8 ..][0..4], len, .little);
+            std.mem.writeInt(u16, buf[off + 12 ..][0..2], flags, .little);
+            std.mem.writeInt(u16, buf[off + 14 ..][0..2], next, .little);
+        }
+    }.write;
+
+    // Submit async write (head=0) + write_zeroes barrier (head=3) in the same batch.
+    const w_hdr = RequestHeader{ .type = @backingInt(RequestType.out), .sector = 0 };
+    @memcpy(mem[0x1000..0x1010], std.mem.asBytes(&w_hdr));
+    @memset(mem[0x2000..0x3000], 0xAB);
+    mem[0x1010] = 0xFF;
+    putDesc(mem, 0, 0x1000, 16, ring.Desc.F_NEXT, 1);
+    putDesc(mem, 1, 0x2000, 4096, ring.Desc.F_NEXT, 2);
+    putDesc(mem, 2, 0x1010, 1, ring.Desc.F_WRITE, 0);
+
+    const wz_hdr = RequestHeader{ .type = @backingInt(RequestType.write_zeroes), .sector = 0 };
+    const wz_seg = DiscardWriteZeroes{ .sector = 8, .num_sectors = 8, .flags = 0 };
+    @memcpy(mem[0x1020..0x1030], std.mem.asBytes(&wz_hdr));
+    @memcpy(mem[0x1030..0x1040], std.mem.asBytes(&wz_seg));
+    mem[0x1040] = 0xFF;
+    putDesc(mem, 3, 0x1020, 16, ring.Desc.F_NEXT, 4);
+    putDesc(mem, 4, 0x1030, 16, ring.Desc.F_NEXT, 5);
+    putDesc(mem, 5, 0x1040, 1, ring.Desc.F_WRITE, 0);
+
+    std.mem.writeInt(u16, mem[0x0404..0x0406], 0, .little);
+    std.mem.writeInt(u16, mem[0x0406..0x0408], 3, .little);
+    std.mem.writeInt(u16, mem[0x0402..0x0404], 2, .little);
+
+    blk.pollRequests();
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, mem[0x0602..0x0604], .little));
+    try std.testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, mem[0x0604..0x0608], .little));
+    try std.testing.expectEqual(@as(u32, 3), std.mem.readInt(u32, mem[0x060C..0x0610], .little));
+    try std.testing.expectEqual(@as(u8, @backingInt(Status.ok)), mem[0x1010]);
+    try std.testing.expectEqual(@as(u8, @backingInt(Status.ok)), mem[0x1040]);
 }

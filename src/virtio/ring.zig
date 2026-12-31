@@ -283,6 +283,14 @@ pub const QueueView = struct {
         self.used_idx +%= 1;
     }
 
+    /// Reload shadow `used_idx` / `used_idx_start` from guest memory after an
+    /// out-of-band `pollCompletions()` advanced the used ring.
+    pub inline fn syncUsedIdx(self: *QueueView) void {
+        const used_idx = std.mem.readInt(u16, self.used_ring[2..4], .little);
+        self.used_idx = used_idx;
+        self.used_idx_start = used_idx;
+    }
+
     /// Update `used_ring.avail_event` (when `EVENT_IDX` is negotiated) so the
     /// driver suppresses kicks until `avail.idx` passes `next_avail`.
     pub inline fn setAvailEvent(self: *QueueView, next_avail: u16) void {
