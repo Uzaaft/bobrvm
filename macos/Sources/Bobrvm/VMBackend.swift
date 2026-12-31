@@ -1,6 +1,9 @@
 import AppKit
 import Combine
+import Compression
+import CryptoKit
 import Foundation
+import Security
 import SwiftUI
 import os
 
@@ -491,6 +494,12 @@ struct NetworkHelperControls: View {
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
+
+    /// Returns true only when the privileged shared-networking helper is installed
+    /// and matches this app build.
+    nonisolated static func isHelperCurrent() -> Bool {
+        bobrvm_network_helper_status() == BOBRVM_NETWORK_HELPER_CURRENT
+    }
 }
 
 /// Guest defaults select hardware; device implementations do not depend on the guest OS.
@@ -795,6 +804,20 @@ public enum ByteFormatting {
 
 // MARK: - Base OS Provisioning Catalog & Store
 
+public enum ChecksumAlgorithm: String, Codable, Equatable, Sendable {
+    case none
+    case sha256
+    case sha512
+
+    public var hexLength: Int {
+        switch self {
+        case .none: return 0
+        case .sha256: return 64
+        case .sha512: return 128
+        }
+    }
+}
+
 public enum LinuxEdition: String, Codable, CaseIterable, Identifiable, Sendable {
     case desktop
     case terminal
@@ -809,11 +832,32 @@ public enum LinuxEdition: String, Codable, CaseIterable, Identifiable, Sendable 
     }
 }
 
+public enum LinuxProvisionMode: String, Codable, CaseIterable, Identifiable, Sendable {
+    case expressCloud
+    case installerISO
+    case localISO
+
+    public var id: Self { self }
+
+    public var displayName: String {
+        switch self {
+        case .expressCloud: return "Express Cloud"
+        case .installerISO: return "Installer ISO"
+        case .localISO: return "Local ISO"
+        }
+    }
+}
+
 public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Sendable {
-    case alpineAgentOS
     case ubuntuARM64
+    case ubuntuLatestARM64
     case fedoraARM64
+    case debianTrixieARM64
     case debianARM64
+    case archARM64
+    case nixosARM64
+    case alpineAgentOS
+    case openSUSETumbleweedARM64
     case customLinux
     case windows11ARM64
     case macOS
@@ -821,10 +865,15 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
     public var id: Self { self }
 
     public static let linuxPresets: [OSProvisionPreset] = [
-        .alpineAgentOS,
         .ubuntuARM64,
+        .ubuntuLatestARM64,
         .fedoraARM64,
+        .debianTrixieARM64,
         .debianARM64,
+        .archARM64,
+        .nixosARM64,
+        .alpineAgentOS,
+        .openSUSETumbleweedARM64,
         .customLinux,
     ]
 
@@ -833,7 +882,9 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
 
     public var guestSystem: GuestSystem {
         switch self {
-        case .alpineAgentOS, .ubuntuARM64, .fedoraARM64, .debianARM64, .customLinux:
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .debianTrixieARM64,
+            .debianARM64, .archARM64, .nixosARM64, .alpineAgentOS,
+            .openSUSETumbleweedARM64, .customLinux:
             return .linux
         case .windows11ARM64:
             return .windows
@@ -844,10 +895,15 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
 
     public var displayName: String {
         switch self {
-        case .alpineAgentOS: return "Agent OS (Alpine Linux)"
         case .ubuntuARM64: return "Ubuntu 24.04 LTS"
-        case .fedoraARM64: return "Fedora Workstation / Server"
-        case .debianARM64: return "Debian 12"
+        case .ubuntuLatestARM64: return "Ubuntu 25.10 (Mesa 25.2+)"
+        case .fedoraARM64: return "Fedora 42 Workstation / Cloud"
+        case .debianTrixieARM64: return "Debian 13 (Trixie)"
+        case .debianARM64: return "Debian 12 (Bookworm)"
+        case .archARM64: return "Arch Linux ARM"
+        case .nixosARM64: return "NixOS 25.05"
+        case .alpineAgentOS: return "Alpine Linux 3.21"
+        case .openSUSETumbleweedARM64: return "openSUSE Tumbleweed"
         case .customLinux: return "Linux from ISO, Disk, or Kernel…"
         case .windows11ARM64: return "Windows 11 (ARM64)"
         case .macOS: return "macOS (Apple Virtualization)"
@@ -856,10 +912,15 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
 
     public var defaultVMBaseName: String {
         switch self {
-        case .alpineAgentOS: return "Agent OS"
         case .ubuntuARM64: return "Ubuntu 24.04"
-        case .fedoraARM64: return "Fedora"
+        case .ubuntuLatestARM64: return "Ubuntu 25.10"
+        case .fedoraARM64: return "Fedora 42"
+        case .debianTrixieARM64: return "Debian 13"
         case .debianARM64: return "Debian 12"
+        case .archARM64: return "Arch Linux"
+        case .nixosARM64: return "NixOS"
+        case .alpineAgentOS: return "Alpine Linux"
+        case .openSUSETumbleweedARM64: return "openSUSE Tumbleweed"
         case .customLinux: return "Linux"
         case .windows11ARM64: return "Windows 11"
         case .macOS: return "macOS"
@@ -868,9 +929,46 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
 
     public var supportsEditionChoice: Bool {
         switch self {
-        case .ubuntuARM64, .fedoraARM64, .debianARM64:
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .debianTrixieARM64,
+            .debianARM64, .nixosARM64, .openSUSETumbleweedARM64:
             return true
-        case .alpineAgentOS, .customLinux, .windows11ARM64, .macOS:
+        case .archARM64, .alpineAgentOS, .customLinux, .windows11ARM64, .macOS:
+            return false
+        }
+    }
+
+    public var supportsExpressCloud: Bool {
+        cloudImageURL != nil
+    }
+
+    public var defaultProvisionMode: LinuxProvisionMode {
+        supportsExpressCloud ? .expressCloud : .installerISO
+    }
+
+    public var availableProvisionModes: [LinuxProvisionMode] {
+        var modes: [LinuxProvisionMode] = []
+        if supportsExpressCloud { modes.append(.expressCloud) }
+        if downloadURL(edition: .desktop) != nil { modes.append(.installerISO) }
+        if isCatalogLinuxDistro { modes.append(.localISO) }
+        return modes
+    }
+
+    public var isCatalogLinuxDistro: Bool {
+        switch self {
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .debianTrixieARM64,
+            .debianARM64, .archARM64, .nixosARM64, .alpineAgentOS, .openSUSETumbleweedARM64:
+            return true
+        case .customLinux, .windows11ARM64, .macOS:
+            return false
+        }
+    }
+
+    public var mesaOpenGL43Ready: Bool {
+        switch self {
+        case .ubuntuLatestARM64, .fedoraARM64, .debianTrixieARM64,
+            .archARM64, .nixosARM64, .openSUSETumbleweedARM64:
+            return true
+        default:
             return false
         }
     }
@@ -880,25 +978,24 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
     }
 
     public var supportsDirectDownload: Bool {
-        switch self {
-        case .alpineAgentOS, .ubuntuARM64, .fedoraARM64, .debianARM64:
-            return true
-        case .customLinux, .windows11ARM64, .macOS:
-            return false
-        }
+        isCatalogLinuxDistro
     }
 
     public var defaultVCPUs: Int {
         switch self {
-        case .alpineAgentOS, .debianARM64: return 2
-        case .ubuntuARM64, .fedoraARM64, .customLinux, .windows11ARM64, .macOS: return 4
+        case .alpineAgentOS, .debianARM64, .debianTrixieARM64: return 2
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .archARM64,
+            .nixosARM64, .openSUSETumbleweedARM64, .customLinux, .windows11ARM64, .macOS:
+            return 4
         }
     }
 
     public var defaultMemoryGB: Int {
         switch self {
-        case .alpineAgentOS, .debianARM64: return 2
-        case .ubuntuARM64, .fedoraARM64, .customLinux: return 4
+        case .alpineAgentOS, .debianARM64, .debianTrixieARM64: return 2
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .archARM64,
+            .nixosARM64, .openSUSETumbleweedARM64, .customLinux:
+            return 4
         case .windows11ARM64, .macOS: return 8
         }
     }
@@ -906,8 +1003,11 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
     public var defaultDiskGB: Int {
         switch self {
         case .alpineAgentOS: return 16
-        case .debianARM64: return 32
-        case .ubuntuARM64, .fedoraARM64, .customLinux, .windows11ARM64, .macOS: return 64
+        case .debianARM64, .debianTrixieARM64, .archARM64: return 32
+        case .nixosARM64: return 40
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .openSUSETumbleweedARM64,
+            .customLinux, .windows11ARM64, .macOS:
+            return 64
         }
     }
 
@@ -918,6 +1018,88 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
         let clampedCPUs = min(max(1, defaultVCPUs), max(1, hostCPUCount))
         let clampedMemory = min(max(1, defaultMemoryGB), max(1, hostMaxMemoryGB))
         return (vcpus: clampedCPUs, memoryGB: clampedMemory, diskGB: defaultDiskGB)
+    }
+
+    public var cloudImageURL: URL? {
+        switch self {
+        case .ubuntuARM64:
+            return URL(
+                string:
+                    "https://cloud-images.ubuntu.com/releases/24.04/release/ubuntu-24.04-server-cloudimg-arm64.img"
+            )
+        case .ubuntuLatestARM64:
+            return URL(
+                string:
+                    "https://cloud-images.ubuntu.com/releases/25.10/release/ubuntu-25.10-server-cloudimg-arm64.img"
+            )
+        case .fedoraARM64:
+            return URL(
+                string:
+                    "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Cloud/aarch64/images/Fedora-Cloud-Base-Generic-42-1.1.aarch64.qcow2"
+            )
+        case .debianTrixieARM64:
+            return URL(
+                string:
+                    "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-arm64.qcow2"
+            )
+        case .debianARM64:
+            return URL(
+                string:
+                    "https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-arm64.qcow2"
+            )
+        case .alpineAgentOS:
+            return URL(
+                string:
+                    "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/cloud/alpine-3.21.10-aarch64-uefi-cloudinit-r0.qcow2"
+            )
+        case .openSUSETumbleweedARM64:
+            return URL(
+                string:
+                    "https://download.opensuse.org/ports/aarch64/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.aarch64-Cloud.qcow2"
+            )
+        case .archARM64, .nixosARM64, .customLinux, .windows11ARM64, .macOS:
+            return nil
+        }
+    }
+
+    public var cloudChecksumURL: URL? {
+        switch self {
+        case .ubuntuARM64:
+            return URL(string: "https://cloud-images.ubuntu.com/releases/24.04/release/SHA256SUMS")
+        case .ubuntuLatestARM64:
+            return URL(string: "https://cloud-images.ubuntu.com/releases/25.10/release/SHA256SUMS")
+        case .fedoraARM64:
+            return URL(
+                string:
+                    "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Cloud/aarch64/images/Fedora-Cloud-42-1.1-aarch64-CHECKSUM"
+            )
+        case .debianTrixieARM64:
+            return URL(
+                string: "https://cloud.debian.org/images/cloud/trixie/latest/SHA512SUMS"
+            )
+        case .debianARM64:
+            return URL(
+                string: "https://cloud.debian.org/images/cloud/bookworm/latest/SHA512SUMS"
+            )
+        case .openSUSETumbleweedARM64:
+            return URL(
+                string:
+                    "https://download.opensuse.org/ports/aarch64/tumbleweed/appliances/openSUSE-Tumbleweed-Minimal-VM.aarch64-Cloud.qcow2.sha256"
+            )
+        default:
+            return nil
+        }
+    }
+
+    public var cloudChecksumAlgorithm: ChecksumAlgorithm {
+        switch self {
+        case .ubuntuARM64, .ubuntuLatestARM64, .fedoraARM64, .openSUSETumbleweedARM64:
+            return .sha256
+        case .debianTrixieARM64, .debianARM64:
+            return .sha512
+        default:
+            return .none
+        }
     }
 
     public func downloadURL(edition: LinuxEdition = .desktop) -> URL? {
@@ -940,59 +1122,236 @@ public enum OSProvisionPreset: String, Codable, CaseIterable, Identifiable, Send
                         "https://cdimage.ubuntu.com/ubuntu/releases/24.04.5/release/ubuntu-24.04.5-live-server-arm64.iso"
                 )
             }
+        case .ubuntuLatestARM64:
+            switch edition {
+            case .desktop:
+                return URL(
+                    string:
+                        "https://cdimage.ubuntu.com/releases/25.10/release/ubuntu-25.10-desktop-arm64.iso"
+                )
+            case .terminal:
+                return URL(
+                    string:
+                        "https://cdimage.ubuntu.com/releases/25.10/release/ubuntu-25.10-live-server-arm64.iso"
+                )
+            }
         case .fedoraARM64:
             switch edition {
             case .desktop:
                 return URL(
                     string:
-                        "https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/42/Workstation/aarch64/iso/Fedora-Workstation-Live-42-1.1.aarch64.iso"
+                        "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Workstation/aarch64/iso/Fedora-Workstation-Live-42-1.1.aarch64.iso"
                 )
             case .terminal:
                 return URL(
                     string:
-                        "https://archives.fedoraproject.org/pub/archive/fedora/linux/releases/42/Server/aarch64/iso/Fedora-Server-dvd-aarch64-42-1.1.iso"
+                        "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Server/aarch64/iso/Fedora-Server-dvd-aarch64-42-1.1.iso"
                 )
             }
+        case .debianTrixieARM64:
+            return URL(
+                string:
+                    "https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/debian-13.8.0-arm64-netinst.iso"
+            )
         case .debianARM64:
             return URL(
                 string:
                     "https://cdimage.debian.org/cdimage/archive/12.13.0/arm64/iso-cd/debian-12.13.0-arm64-netinst.iso"
+            )
+        case .archARM64:
+            return URL(string: "https://release.archboot.com/aarch64/latest/iso/")
+        case .nixosARM64:
+            switch edition {
+            case .desktop:
+                return URL(
+                    string:
+                        "https://channels.nixos.org/nixos-25.05/latest-nixos-graphical-aarch64-linux.iso"
+                )
+            case .terminal:
+                return URL(
+                    string:
+                        "https://channels.nixos.org/nixos-25.05/latest-nixos-minimal-aarch64-linux.iso"
+                )
+            }
+        case .openSUSETumbleweedARM64:
+            return URL(
+                string:
+                    "https://download.opensuse.org/ports/aarch64/tumbleweed/iso/openSUSE-Tumbleweed-DVD-aarch64-Current.iso"
             )
         case .customLinux, .windows11ARM64, .macOS:
             return nil
         }
     }
 
-    public func cacheFilename(edition: LinuxEdition = .desktop) -> String? {
-        downloadURL(edition: edition)?.lastPathComponent
+    public func isoChecksumURL(edition: LinuxEdition = .desktop) -> URL? {
+        switch self {
+        case .alpineAgentOS:
+            return URL(
+                string:
+                    "https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-virt-3.21.3-aarch64.iso.sha256"
+            )
+        case .ubuntuARM64:
+            return URL(
+                string: "https://cdimage.ubuntu.com/ubuntu/releases/24.04.5/release/SHA256SUMS"
+            )
+        case .ubuntuLatestARM64:
+            return URL(string: "https://cdimage.ubuntu.com/releases/25.10/release/SHA256SUMS")
+        case .fedoraARM64:
+            switch edition {
+            case .desktop:
+                return URL(
+                    string:
+                        "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Workstation/aarch64/iso/Fedora-Workstation-42-1.1-aarch64-CHECKSUM"
+                )
+            case .terminal:
+                return URL(
+                    string:
+                        "https://download.fedoraproject.org/pub/fedora/linux/releases/42/Server/aarch64/iso/Fedora-Server-42-1.1-aarch64-CHECKSUM"
+                )
+            }
+        case .debianTrixieARM64:
+            return URL(
+                string: "https://cdimage.debian.org/debian-cd/current/arm64/iso-cd/SHA256SUMS"
+            )
+        case .debianARM64:
+            return URL(
+                string:
+                    "https://cdimage.debian.org/cdimage/archive/12.13.0/arm64/iso-cd/SHA256SUMS"
+            )
+        case .nixosARM64:
+            switch edition {
+            case .desktop:
+                return URL(
+                    string:
+                        "https://channels.nixos.org/nixos-25.05/latest-nixos-graphical-aarch64-linux.iso.sha256"
+                )
+            case .terminal:
+                return URL(
+                    string:
+                        "https://channels.nixos.org/nixos-25.05/latest-nixos-minimal-aarch64-linux.iso.sha256"
+                )
+            }
+        case .openSUSETumbleweedARM64:
+            return URL(
+                string:
+                    "https://download.opensuse.org/ports/aarch64/tumbleweed/iso/openSUSE-Tumbleweed-DVD-aarch64-Current.iso.sha256"
+            )
+        default:
+            return nil
+        }
     }
 
-    public func estimatedDownloadSizeText(edition: LinuxEdition = .desktop) -> String? {
+    public func downloadURL(mode: LinuxProvisionMode, edition: LinuxEdition = .desktop) -> URL? {
+        switch mode {
+        case .expressCloud:
+            return cloudImageURL
+        case .installerISO:
+            return downloadURL(edition: edition)
+        case .localISO:
+            return nil
+        }
+    }
+
+    public func checksumURL(mode: LinuxProvisionMode, edition: LinuxEdition = .desktop) -> URL? {
+        switch mode {
+        case .expressCloud:
+            return cloudChecksumURL
+        case .installerISO:
+            return isoChecksumURL(edition: edition)
+        case .localISO:
+            return nil
+        }
+    }
+
+    public func checksumAlgorithm(mode: LinuxProvisionMode) -> ChecksumAlgorithm {
+        switch mode {
+        case .expressCloud:
+            return cloudChecksumAlgorithm
+        case .installerISO:
+            return isoChecksumURL(edition: .desktop) != nil ? .sha256 : .none
+        case .localISO:
+            return .none
+        }
+    }
+
+    public func cacheFilename(edition: LinuxEdition = .desktop) -> String? {
+        if self == .archARM64 { return "archboot-aarch64-latest.iso" }
+        return downloadURL(edition: edition)?.lastPathComponent
+    }
+
+    public func cacheFilename(
+        mode: LinuxProvisionMode,
+        edition: LinuxEdition = .desktop
+    ) -> String? {
+        switch mode {
+        case .expressCloud:
+            return cloudImageURL?.lastPathComponent
+        case .installerISO:
+            return cacheFilename(edition: edition)
+        case .localISO:
+            return nil
+        }
+    }
+
+    public func estimatedDownloadSizeText(
+        mode: LinuxProvisionMode = .installerISO,
+        edition: LinuxEdition = .desktop
+    ) -> String? {
+        if mode == .expressCloud {
+            switch self {
+            case .ubuntuARM64: return "~620 MB"
+            case .ubuntuLatestARM64: return "~640 MB"
+            case .fedoraARM64: return "~460 MB"
+            case .debianTrixieARM64: return "~350 MB"
+            case .debianARM64: return "~310 MB"
+            case .alpineAgentOS: return "~95 MB"
+            case .openSUSETumbleweedARM64: return "~380 MB"
+            default: return nil
+            }
+        }
         switch self {
         case .alpineAgentOS: return "~76 MB"
         case .ubuntuARM64: return edition == .desktop ? "~3.7 GB" : "~3.6 GB"
+        case .ubuntuLatestARM64: return edition == .desktop ? "~3.8 GB" : "~2.8 GB"
         case .fedoraARM64: return edition == .desktop ? "~2.2 GB" : "~2.7 GB"
+        case .debianTrixieARM64: return "~620 MB"
         case .debianARM64: return "~530 MB"
+        case .archARM64: return "~980 MB"
+        case .nixosARM64: return edition == .desktop ? "~2.4 GB" : "~1.1 GB"
+        case .openSUSETumbleweedARM64: return "~4.4 GB"
         case .macOS: return "~14 GB"
         case .customLinux, .windows11ARM64: return nil
         }
     }
 
-    public func sourceSummary(edition: LinuxEdition = .desktop) -> String {
-        if let cachedSize = BaseOSStore.cachedSizeText(for: self, edition: edition) {
+    public func sourceSummary(
+        mode: LinuxProvisionMode = .installerISO,
+        edition: LinuxEdition = .desktop
+    ) -> String {
+        if let cachedSize = BaseOSStore.cachedSizeText(for: self, mode: mode, edition: edition) {
             return "Already cached on this Mac · \(cachedSize)"
+        }
+        if mode == .expressCloud && supportsExpressCloud {
+            let size = estimatedDownloadSizeText(mode: .expressCloud, edition: edition) ?? ""
+            return "Instant cloud image with auto account & guest tools · \(size)"
         }
         switch self {
         case .alpineAgentOS:
-            return "Downloads Alpine Linux ARM64 · \(estimatedDownloadSizeText(edition: edition) ?? "~62 MB")"
-        case .ubuntuARM64:
-            return "Downloads from Ubuntu · \(estimatedDownloadSizeText(edition: edition) ?? "~2.6 GB")"
+            return "Downloads Alpine Linux ARM64 · \(estimatedDownloadSizeText(edition: edition) ?? "~76 MB")"
+        case .ubuntuARM64, .ubuntuLatestARM64:
+            return "Downloads from Ubuntu · \(estimatedDownloadSizeText(edition: edition) ?? "~3.7 GB")"
         case .fedoraARM64:
-            return "Downloads from Fedora · \(estimatedDownloadSizeText(edition: edition) ?? "~2.3 GB")"
-        case .debianARM64:
-            return "Downloads from Debian · \(estimatedDownloadSizeText(edition: edition) ?? "~650 MB")"
+            return "Downloads from Fedora · \(estimatedDownloadSizeText(edition: edition) ?? "~2.2 GB")"
+        case .debianTrixieARM64, .debianARM64:
+            return "Downloads from Debian · \(estimatedDownloadSizeText(edition: edition) ?? "~600 MB")"
+        case .archARM64:
+            return "Downloads Archboot ARM64 UEFI installer · ~980 MB"
+        case .nixosARM64:
+            return "Downloads from NixOS · \(estimatedDownloadSizeText(edition: edition) ?? "~1.1 GB")"
+        case .openSUSETumbleweedARM64:
+            return "Downloads from openSUSE · \(estimatedDownloadSizeText(edition: edition) ?? "~4.4 GB")"
         case .customLinux:
-            return "Select an ARM64 .iso, existing disk image, or Linux kernel"
+            return "Select an ARM64 .iso, existing raw disk image, or Linux kernel"
         case .windows11ARM64:
             return "Use a Windows 11 ARM64 .iso or download official media"
         case .macOS:
@@ -1030,6 +1389,9 @@ public enum BaseOSStoreError: LocalizedError {
     case insecureRedirect
     case incompleteDownload
     case invalidDeletePath
+    case checksumMismatch(expected: String, actual: String)
+    case checksumNotFound(String)
+    case directoryResolveFailed
 
     public var errorDescription: String? {
         switch self {
@@ -1043,7 +1405,130 @@ public enum BaseOSStoreError: LocalizedError {
             return "Base image download was empty or incomplete."
         case .invalidDeletePath:
             return "Refused to delete a file outside the Bobrvm image cache."
+        case .checksumMismatch(let expected, let actual):
+            return "Downloaded image failed integrity verification (expected \(expected.prefix(12))…, got \(actual.prefix(12))…)."
+        case .checksumNotFound(let filename):
+            return "Could not find checksum entry for \(filename) in upstream manifest."
+        case .directoryResolveFailed:
+            return "Could not resolve the latest ARM64 image from the upstream release directory."
         }
+    }
+}
+
+public enum ChecksumManifestParser {
+    /// Parses GNU (`<hex>  <filename>` / `<hex> *<filename>`), BSD/Fedora
+    /// (`SHA256 (<filename>) = <hex>`), and single-digest checksum files.
+    public static func parse(
+        manifest: String,
+        filename: String,
+        algorithm: ChecksumAlgorithm
+    ) -> String? {
+        let expectedLen = algorithm.hexLength
+        guard expectedLen > 0 else { return nil }
+
+        var soleDigest: String?
+        var nonCommentLines = 0
+
+        for rawLine in manifest.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            nonCommentLines += 1
+
+            // BSD / Fedora format: SHA256 (filename) = <hex>
+            if let eqRange = line.range(of: ") = "),
+                let openIdx = line.firstIndex(of: "("),
+                openIdx < eqRange.lowerBound
+            {
+                let entryName = String(line[line.index(after: openIdx)..<eqRange.lowerBound])
+                let digest = String(line[eqRange.upperBound...])
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if isValidHex(digest, expectedLength: expectedLen),
+                    entryName == filename || entryName.hasSuffix("/\(filename)")
+                        || entryName.hasSuffix(filename)
+                {
+                    return digest.lowercased()
+                }
+                continue
+            }
+
+            // GNU format: <hex> [* ]<filename> or bare <hex>
+            let parts = line.split(maxSplits: 1, whereSeparator: { $0 == " " || $0 == "\t" })
+            guard let first = parts.first else { continue }
+            let token = String(first)
+            guard isValidHex(token, expectedLength: expectedLen) else { continue }
+
+            if parts.count == 2 {
+                let rest = String(parts[1])
+                    .trimmingCharacters(in: CharacterSet(charactersIn: " \t*"))
+                let base = URL(fileURLWithPath: rest).lastPathComponent
+                if rest == filename || base == filename {
+                    return token.lowercased()
+                }
+            }
+            if soleDigest == nil { soleDigest = token.lowercased() }
+        }
+
+        return nonCommentLines == 1 ? soleDigest : nil
+    }
+
+    public static func verifyFile(at url: URL, expectedHex: String, algorithm: ChecksumAlgorithm) throws {
+        guard algorithm != .none else { return }
+        let normalizedExpected = expectedHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard isValidHex(normalizedExpected, expectedLength: algorithm.hexLength) else {
+            throw BaseOSStoreError.checksumMismatch(expected: normalizedExpected, actual: "<invalid>")
+        }
+
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+
+        let actual: String
+        switch algorithm {
+        case .none:
+            return
+        case .sha256:
+            var hasher = SHA256()
+            while true {
+                let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        case .sha512:
+            var hasher = SHA512()
+            while true {
+                let chunk = try handle.read(upToCount: 1024 * 1024) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+            actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+
+        guard actual == normalizedExpected else {
+            throw BaseOSStoreError.checksumMismatch(expected: normalizedExpected, actual: actual)
+        }
+    }
+
+    static func isValidHex(_ string: String, expectedLength: Int) -> Bool {
+        guard string.utf8.count == expectedLength else { return false }
+        return string.utf8.allSatisfy { b in
+            (0x30...0x39).contains(b) || (0x41...0x46).contains(b) || (0x61...0x66).contains(b)
+        }
+    }
+
+    static func findLatestArchbootISO(in html: String) -> String? {
+        let pattern = #"href="([^"]+-aarch64\.iso)""#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let nsHTML = html as NSString
+        let matches = regex.matches(
+            in: html,
+            range: NSRange(location: 0, length: nsHTML.length)
+        )
+        let hrefs = matches.compactMap { match -> String? in
+            guard match.numberOfRanges >= 2 else { return nil }
+            return nsHTML.substring(with: match.range(at: 1))
+        }
+        return hrefs.first(where: { !$0.contains("latest") && !$0.contains("local") })
+            ?? hrefs.first
     }
 }
 
@@ -1052,12 +1537,17 @@ public enum BaseOSStore {
         DiskManager.appSupportDir.appendingPathComponent("BaseImages", isDirectory: true)
     }
 
+    public static var resumeDirectory: URL {
+        baseImagesDirectory.appendingPathComponent(".resume", isDirectory: true)
+    }
+
     public static var restoreImagesDirectory: URL {
         DiskManager.appSupportDir.appendingPathComponent("RestoreImages", isDirectory: true)
     }
 
     public static func cachedImageURL(
         for preset: OSProvisionPreset,
+        mode: LinuxProvisionMode = .installerISO,
         edition: LinuxEdition = .desktop
     ) -> URL? {
         let fm = FileManager.default
@@ -1084,7 +1574,7 @@ public enum BaseOSStore {
             return sorted.first
         }
 
-        guard let filename = preset.cacheFilename(edition: edition) else { return nil }
+        guard let filename = preset.cacheFilename(mode: mode, edition: edition) else { return nil }
         let candidate = baseImagesDirectory.appendingPathComponent(filename)
         guard fm.fileExists(atPath: candidate.path) else { return nil }
         return candidate
@@ -1092,16 +1582,28 @@ public enum BaseOSStore {
 
     public static func isCached(
         preset: OSProvisionPreset,
+        mode: LinuxProvisionMode = .installerISO,
         edition: LinuxEdition = .desktop
     ) -> Bool {
-        cachedImageURL(for: preset, edition: edition) != nil
+        cachedImageURL(for: preset, mode: mode, edition: edition) != nil
+    }
+
+    public static func hasResumeData(
+        for preset: OSProvisionPreset,
+        mode: LinuxProvisionMode = .installerISO,
+        edition: LinuxEdition = .desktop
+    ) -> Bool {
+        guard let filename = preset.cacheFilename(mode: mode, edition: edition) else { return false }
+        let path = resumeDirectory.appendingPathComponent("\(filename).resume").path
+        return FileManager.default.fileExists(atPath: path)
     }
 
     public static func cachedSizeBytes(
         for preset: OSProvisionPreset,
+        mode: LinuxProvisionMode = .installerISO,
         edition: LinuxEdition = .desktop
     ) -> Int64? {
-        guard let url = cachedImageURL(for: preset, edition: edition) else { return nil }
+        guard let url = cachedImageURL(for: preset, mode: mode, edition: edition) else { return nil }
         let values = try? url.resourceValues(forKeys: [.fileSizeKey, .totalFileAllocatedSizeKey])
         guard let size = values?.fileSize ?? values?.totalFileAllocatedSize else { return nil }
         return Int64(size)
@@ -1109,9 +1611,10 @@ public enum BaseOSStore {
 
     public static func cachedSizeText(
         for preset: OSProvisionPreset,
+        mode: LinuxProvisionMode = .installerISO,
         edition: LinuxEdition = .desktop
     ) -> String? {
-        guard let bytes = cachedSizeBytes(for: preset, edition: edition) else { return nil }
+        guard let bytes = cachedSizeBytes(for: preset, mode: mode, edition: edition) else { return nil }
         return ByteFormatting.formatBytes(bytes)
     }
 
@@ -1135,29 +1638,86 @@ public enum BaseOSStore {
 
     public static func downloadBaseImage(
         for preset: OSProvisionPreset,
+        mode: LinuxProvisionMode = .installerISO,
         edition: LinuxEdition = .desktop,
+        statusUpdate: (@MainActor (String) -> Void)? = nil,
         progress: @escaping @MainActor (Double) -> Void
     ) async throws -> URL {
-        if let existing = cachedImageURL(for: preset, edition: edition) {
+        if let existing = cachedImageURL(for: preset, mode: mode, edition: edition) {
             await progress(1.0)
             return existing
         }
-        guard let sourceURL = preset.downloadURL(edition: edition),
-            let filename = preset.cacheFilename(edition: edition)
+        guard var sourceURL = preset.downloadURL(mode: mode, edition: edition),
+            let cacheName = preset.cacheFilename(mode: mode, edition: edition)
         else {
             throw BaseOSStoreError.downloadNotSupported(preset)
+        }
+
+        var upstreamFilename = sourceURL.lastPathComponent
+        if sourceURL.absoluteString.hasSuffix("/") {
+            await statusUpdate?("Resolving latest \(preset.displayName) release…")
+            let listing = try await fetchHTTPSString(from: sourceURL)
+            guard let href = ChecksumManifestParser.findLatestArchbootISO(in: listing) else {
+                throw BaseOSStoreError.directoryResolveFailed
+            }
+            let base = URL(fileURLWithPath: href).lastPathComponent
+            upstreamFilename = base
+            guard let resolved = URL(string: base, relativeTo: sourceURL)?.absoluteURL else {
+                throw BaseOSStoreError.directoryResolveFailed
+            }
+            sourceURL = resolved
         }
 
         try FileManager.default.createDirectory(
             at: baseImagesDirectory,
             withIntermediateDirectories: true
         )
-        let destination = baseImagesDirectory.appendingPathComponent(filename)
+        let destination = baseImagesDirectory.appendingPathComponent(cacheName)
+        let resumeFileURL = resumeDirectory.appendingPathComponent("\(cacheName).resume")
+        let checksumURL = preset.checksumURL(mode: mode, edition: edition)
+        let checksumAlgo = preset.checksumAlgorithm(mode: mode)
+
+        var expectedDigest: String?
+        if let checksumURL, checksumAlgo != .none {
+            await statusUpdate?("Fetching checksum manifest…")
+            if let manifest = try? await fetchHTTPSString(from: checksumURL) {
+                expectedDigest = ChecksumManifestParser.parse(
+                    manifest: manifest,
+                    filename: upstreamFilename,
+                    algorithm: checksumAlgo
+                )
+            }
+        }
+
+        let resuming = FileManager.default.fileExists(atPath: resumeFileURL.path)
+        await statusUpdate?(
+            resuming
+                ? "Resuming \(preset.displayName) download…"
+                : "Downloading \(preset.displayName)…"
+        )
+
         return try await BaseImageDownloader.download(
             from: sourceURL,
             to: destination,
+            resumeDataURL: resumeFileURL,
+            expectedChecksum: expectedDigest,
+            checksumAlgorithm: expectedDigest != nil ? checksumAlgo : .none,
+            statusUpdate: statusUpdate,
             progress: progress
         )
+    }
+
+    private static func fetchHTTPSString(from url: URL) async throws -> String {
+        guard url.scheme?.lowercased() == "https" else {
+            throw BaseOSStoreError.insecureRedirect
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 30
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw BaseOSStoreError.httpFailure(http.statusCode)
+        }
+        return String(decoding: data, as: UTF8.self)
     }
 
     private static func scanDirectory(
@@ -1200,11 +1760,16 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
     private struct State {
         var continuation: CheckedContinuation<URL, Error>?
         var session: URLSession?
+        var task: URLSessionDownloadTask?
         var finished = false
         var cancelled = false
     }
 
     private let destination: URL
+    private let resumeDataURL: URL?
+    private let expectedChecksum: String?
+    private let checksumAlgorithm: ChecksumAlgorithm
+    private let statusUpdate: (@MainActor (String) -> Void)?
     private let progress: @MainActor (Double) -> Void
     private let sessionConfiguration: URLSessionConfiguration
     private let state = OSAllocatedUnfairLock(initialState: State())
@@ -1214,10 +1779,18 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
 
     init(
         destination: URL,
+        resumeDataURL: URL? = nil,
+        expectedChecksum: String? = nil,
+        checksumAlgorithm: ChecksumAlgorithm = .none,
         configuration: URLSessionConfiguration? = nil,
+        statusUpdate: (@MainActor (String) -> Void)? = nil,
         progress: @escaping @MainActor (Double) -> Void
     ) {
         self.destination = destination
+        self.resumeDataURL = resumeDataURL
+        self.expectedChecksum = expectedChecksum
+        self.checksumAlgorithm = checksumAlgorithm
+        self.statusUpdate = statusUpdate
         if let configuration {
             self.sessionConfiguration = configuration
         } else {
@@ -1232,7 +1805,11 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
     static func download(
         from source: URL,
         to destination: URL,
+        resumeDataURL: URL? = nil,
+        expectedChecksum: String? = nil,
+        checksumAlgorithm: ChecksumAlgorithm = .none,
         configuration: URLSessionConfiguration? = nil,
+        statusUpdate: (@MainActor (String) -> Void)? = nil,
         progress: @escaping @MainActor (Double) -> Void
     ) async throws -> URL {
         try Task.checkCancellation()
@@ -1241,7 +1818,11 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
         }
         let downloader = BaseImageDownloader(
             destination: destination,
+            resumeDataURL: resumeDataURL,
+            expectedChecksum: expectedChecksum,
+            checksumAlgorithm: checksumAlgorithm,
             configuration: configuration,
+            statusUpdate: statusUpdate,
             progress: progress
         )
         return try await downloader.start(source: source)
@@ -1264,7 +1845,18 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
                         delegateQueue: queue
                     )
                     s.session = session
-                    session.downloadTask(with: source).resume()
+
+                    let downloadTask: URLSessionDownloadTask
+                    if let resumeDataURL,
+                        let resumeData = try? Data(contentsOf: resumeDataURL),
+                        !resumeData.isEmpty
+                    {
+                        downloadTask = session.downloadTask(withResumeData: resumeData)
+                    } else {
+                        downloadTask = session.downloadTask(with: source)
+                    }
+                    s.task = downloadTask
+                    downloadTask.resume()
                     return false
                 }
                 if shouldCancel {
@@ -1272,12 +1864,35 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
                 }
             }
         } onCancel: {
-            let sessionToCancel = self.state.withLock { s -> URLSession? in
+            let pair = self.state.withLock { s -> (URLSession?, URLSessionDownloadTask?) in
                 s.cancelled = true
-                return s.session
+                return (s.session, s.task)
             }
-            sessionToCancel?.invalidateAndCancel()
+            if let task = pair.1, let resumeDataURL = self.resumeDataURL {
+                task.cancel { data in
+                    if let data, !data.isEmpty {
+                        Self.saveResumeData(data, to: resumeDataURL)
+                    }
+                    pair.0?.invalidateAndCancel()
+                }
+            } else {
+                pair.0?.invalidateAndCancel()
+            }
         }
+    }
+
+    private static func saveResumeData(_ data: Data, to url: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? data.write(to: url, options: .atomic)
+    }
+
+    private func clearResumeData() {
+        guard let resumeDataURL else { return }
+        try? FileManager.default.removeItem(at: resumeDataURL)
     }
 
     func urlSession(
@@ -1327,6 +1942,7 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
         if let http = downloadTask.response as? HTTPURLResponse,
             !(200..<300).contains(http.statusCode)
         {
+            clearResumeData()
             finish(.failure(BaseOSStoreError.httpFailure(http.statusCode)))
             return
         }
@@ -1344,6 +1960,27 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
                 finish(.failure(CancellationError()))
                 return
             }
+
+            if let expectedChecksum, checksumAlgorithm != .none {
+                if let statusUpdate {
+                    Task { @MainActor in
+                        statusUpdate("Verifying image integrity…")
+                    }
+                }
+                do {
+                    try ChecksumManifestParser.verifyFile(
+                        at: location,
+                        expectedHex: expectedChecksum,
+                        algorithm: checksumAlgorithm
+                    )
+                } catch {
+                    clearResumeData()
+                    try? fm.removeItem(at: location)
+                    finish(.failure(error))
+                    return
+                }
+            }
+
             try fm.createDirectory(
                 at: destination.deletingLastPathComponent(),
                 withIntermediateDirectories: true
@@ -1352,6 +1989,7 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
                 try fm.removeItem(at: destination)
             }
             try fm.moveItem(at: location, to: destination)
+            clearResumeData()
             Task { @MainActor in
                 progress(1.0)
             }
@@ -1367,10 +2005,17 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
         didCompleteWithError error: Error?
     ) {
         if let error {
+            let nsError = error as NSError
+            if let resumeDataURL,
+                let resumeData = nsError.userInfo[NSURLSessionDownloadTaskResumeData] as? Data,
+                !resumeData.isEmpty
+            {
+                Self.saveResumeData(resumeData, to: resumeDataURL)
+            }
             let isCancelled =
                 state.withLock { $0.cancelled }
                 || (error as? URLError)?.code == .cancelled
-                || (error as NSError).code == NSURLErrorCancelled
+                || nsError.code == NSURLErrorCancelled
             finish(.failure(isCancelled ? CancellationError() : error))
         }
     }
@@ -1382,12 +2027,1096 @@ final class BaseImageDownloader: NSObject, URLSessionDownloadDelegate, @unchecke
             let session = s.session
             let continuation = s.continuation
             s.session = nil
+            s.task = nil
             s.continuation = nil
             return (session, continuation)
         }
         guard let (session, continuation) = pair else { return }
         session?.finishTasksAndInvalidate()
         continuation?.resume(with: result)
+    }
+}
+
+// MARK: - Pure-Swift QCOW2 v2/v3 -> Sparse Raw Converter
+
+public enum QCOW2ConverterError: LocalizedError {
+    case invalidMagic
+    case unsupportedVersion(UInt32)
+    case backingFileUnsupported
+    case encryptedImageUnsupported
+    case invalidClusterBits(UInt32)
+    case corruptImage
+    case unsupportedFeature
+    case unsupportedCompression(UInt8)
+    case outOfBoundsOffset
+    case decompressionFailed
+    case ioError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidMagic: return "The image is not a valid QCOW2 file."
+        case .unsupportedVersion(let v): return "Unsupported QCOW2 version \(v)."
+        case .backingFileUnsupported: return "QCOW2 images with external backing files are not supported."
+        case .encryptedImageUnsupported: return "Encrypted QCOW2 images are not supported."
+        case .invalidClusterBits(let b): return "Invalid QCOW2 cluster size (\(b) bits)."
+        case .corruptImage: return "The QCOW2 image header is marked corrupt."
+        case .unsupportedFeature: return "The QCOW2 image uses an unsupported incompatible feature."
+        case .unsupportedCompression(let c): return "Unsupported QCOW2 compression type (\(c))."
+        case .outOfBoundsOffset: return "QCOW2 table or cluster offset exceeds file bounds."
+        case .decompressionFailed: return "Failed to decompress a QCOW2 cluster."
+        case .ioError(let msg): return "Disk conversion failed: \(msg)"
+        }
+    }
+}
+
+public enum QCOW2Converter {
+    private static let magic: [UInt8] = [0x51, 0x46, 0x49, 0xFB] // "QFI\xfb"
+    private static let incompatDirty: UInt64 = 1 << 0
+    private static let incompatCorrupt: UInt64 = 1 << 1
+    private static let incompatExternalData: UInt64 = 1 << 2
+    private static let incompatCompressionType: UInt64 = 1 << 3
+    private static let incompatExtendedL2: UInt64 = 1 << 4
+    private static let incompatSupportedMask: UInt64 = incompatDirty | incompatCompressionType
+    private static let l2CompressedFlag: UInt64 = 1 << 62
+    private static let l2ZeroFlag: UInt64 = 1 << 0
+    private static let l2OffsetMask: UInt64 = 0x00FF_FFFF_FFFF_FE00
+
+    public static func isQCOW2File(at url: URL) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let prefix = try? handle.read(upToCount: 4), prefix.count == 4 else { return false }
+        return Array(prefix) == magic
+    }
+
+    /// Converts a QCOW2 v2/v3 image at `sourceURL` into a sparse raw disk at `destinationURL`,
+    /// growing the logical size to at least `minSizeBytes`.
+    public static func convertToRaw(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        minSizeBytes: UInt64 = 0,
+        progress: (@MainActor (Double) -> Void)? = nil
+    ) async throws {
+        try await Task.detached(priority: .userInitiated) {
+            try convertToRawSync(
+                from: sourceURL,
+                to: destinationURL,
+                minSizeBytes: minSizeBytes,
+                progress: progress
+            )
+        }.value
+    }
+
+    public static func convertToRawSync(
+        from sourceURL: URL,
+        to destinationURL: URL,
+        minSizeBytes: UInt64 = 0,
+        progress: (@MainActor (Double) -> Void)? = nil
+    ) throws {
+        let inFD = open(sourceURL.path, O_RDONLY)
+        guard inFD >= 0 else {
+            throw QCOW2ConverterError.ioError("Unable to open \(sourceURL.lastPathComponent)")
+        }
+        defer { close(inFD) }
+
+        var st = stat()
+        guard fstat(inFD, &st) == 0, st.st_size >= 72 else {
+            throw QCOW2ConverterError.invalidMagic
+        }
+        let fileSize = UInt64(st.st_size)
+
+        var header = [UInt8](repeating: 0, count: min(128, Int(fileSize)))
+        try readExact(fd: inFD, buffer: &header, offset: 0)
+
+        guard Array(header[0..<4]) == magic else { throw QCOW2ConverterError.invalidMagic }
+        let version = readBE32(header, 4)
+        guard version == 2 || version == 3 else {
+            throw QCOW2ConverterError.unsupportedVersion(version)
+        }
+        if readBE64(header, 8) != 0 || readBE32(header, 16) != 0 {
+            throw QCOW2ConverterError.backingFileUnsupported
+        }
+        let clusterBits = readBE32(header, 20)
+        guard clusterBits >= 9 && clusterBits <= 21 else {
+            throw QCOW2ConverterError.invalidClusterBits(clusterBits)
+        }
+        let clusterSize = 1 << Int(clusterBits)
+        let virtualSize = readBE64(header, 24)
+        if readBE32(header, 32) != 0 {
+            throw QCOW2ConverterError.encryptedImageUnsupported
+        }
+        let l1Size = Int(readBE32(header, 36))
+        let l1Offset = readBE64(header, 40)
+
+        var compressionType: UInt8 = 0
+        if version == 3 {
+            guard header.count >= 104 else { throw QCOW2ConverterError.invalidMagic }
+            let incompat = readBE64(header, 72)
+            if (incompat & incompatCorrupt) != 0 { throw QCOW2ConverterError.corruptImage }
+            if (incompat & incompatExternalData) != 0 || (incompat & incompatExtendedL2) != 0
+                || (incompat & ~incompatSupportedMask) != 0
+            {
+                throw QCOW2ConverterError.unsupportedFeature
+            }
+            let headerLen = readBE32(header, 100)
+            guard headerLen >= 104 && UInt64(headerLen) <= fileSize else {
+                throw QCOW2ConverterError.invalidMagic
+            }
+            if (incompat & incompatCompressionType) != 0 {
+                guard headerLen >= 105 && header.count >= 105 else {
+                    throw QCOW2ConverterError.invalidMagic
+                }
+                compressionType = header[104]
+                guard compressionType == 0 else {
+                    throw QCOW2ConverterError.unsupportedCompression(compressionType)
+                }
+            }
+        }
+
+        if l1Size > 0 {
+            let l1Bytes = UInt64(l1Size) * 8
+            guard l1Offset != 0,
+                (l1Offset & UInt64(clusterSize - 1)) == 0,
+                l1Offset <= fileSize,
+                l1Bytes <= fileSize - l1Offset
+            else {
+                throw QCOW2ConverterError.outOfBoundsOffset
+            }
+        }
+
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: destinationURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        let outFD = open(destinationURL.path, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR)
+        guard outFD >= 0 else {
+            throw QCOW2ConverterError.ioError("Could not create \(destinationURL.lastPathComponent)")
+        }
+        var succeeded = false
+        defer {
+            close(outFD)
+            if !succeeded { try? fm.removeItem(at: destinationURL) }
+        }
+
+        let outputSize = max(virtualSize, minSizeBytes)
+        guard ftruncate(outFD, off_t(outputSize)) == 0 else {
+            throw QCOW2ConverterError.ioError("Could not resize output raw disk")
+        }
+
+        let totalClusters: UInt64 =
+            virtualSize == 0 ? 0 : (virtualSize - 1) / UInt64(clusterSize) + 1
+        if totalClusters == 0 || l1Size == 0 {
+            fsync(outFD)
+            succeeded = true
+            if let progress { Task { @MainActor in progress(1.0) } }
+            return
+        }
+
+        let l2EntriesPerTable = clusterSize / 8
+        let maxL1Needed = Int((totalClusters - 1) / UInt64(l2EntriesPerTable) + 1)
+        let l1Count = min(l1Size, maxL1Needed)
+        var l1Buf = [UInt8](repeating: 0, count: l1Count * 8)
+        try readExact(fd: inFD, buffer: &l1Buf, offset: l1Offset)
+
+        var l2Buf = [UInt8](repeating: 0, count: clusterSize)
+        var clusterBuf = [UInt8](repeating: 0, count: clusterSize)
+        var compBuf = [UInt8](repeating: 0, count: clusterSize + 4096)
+        let csizeShift = UInt64(62 - (Int(clusterBits) - 8))
+        let offsetMask = (UInt64(1) << csizeShift) - 1
+        let csizeMask = (UInt64(1) << (62 - csizeShift)) - 1
+
+        var doneClusters: UInt64 = 0
+        var lastProgressNs: UInt64 = 0
+
+        for l1Idx in 0..<l1Count {
+            if Task.isCancelled { throw CancellationError() }
+            let l1Entry = readBE64(l1Buf, l1Idx * 8)
+            let l2Offset = l1Entry & l2OffsetMask
+            let baseCluster = UInt64(l1Idx) * UInt64(l2EntriesPerTable)
+            let tableClusters = Int(min(totalClusters - baseCluster, UInt64(l2EntriesPerTable)))
+
+            if l2Offset == 0 {
+                doneClusters += UInt64(tableClusters)
+                reportProgress(progress, done: doneClusters, total: totalClusters, lastNs: &lastProgressNs)
+                continue
+            }
+
+            guard (l2Offset & UInt64(clusterSize - 1)) == 0,
+                l2Offset <= fileSize,
+                UInt64(clusterSize) <= fileSize - l2Offset
+            else {
+                throw QCOW2ConverterError.outOfBoundsOffset
+            }
+            try readExact(fd: inFD, buffer: &l2Buf, offset: l2Offset)
+
+            for l2Idx in 0..<tableClusters {
+                let entry = readBE64(l2Buf, l2Idx * 8)
+                let virtOffset = (baseCluster + UInt64(l2Idx)) * UInt64(clusterSize)
+                let validBytes = Int(min(UInt64(clusterSize), virtualSize - virtOffset))
+
+                if (entry & l2CompressedFlag) != 0 {
+                    let hostOffset = entry & offsetMask
+                    let nbCSectors = ((entry >> csizeShift) & csizeMask) + 1
+                    guard hostOffset < fileSize else { throw QCOW2ConverterError.outOfBoundsOffset }
+                    let rawSpan = nbCSectors * 512
+                    let sectorOffset = hostOffset & 511
+                    guard rawSpan > sectorOffset else { throw QCOW2ConverterError.outOfBoundsOffset }
+                    let maxCompBytes = rawSpan - sectorOffset
+                    let readLen = Int(min(min(maxCompBytes, fileSize - hostOffset), UInt64(compBuf.count)))
+                    guard readLen > 0 else { throw QCOW2ConverterError.decompressionFailed }
+
+                    try readExact(fd: inFD, buffer: &compBuf, count: readLen, offset: hostOffset)
+                    let decodedCount = clusterBuf.withUnsafeMutableBufferPointer { dst in
+                        compBuf.withUnsafeBufferPointer { src in
+                            compression_decode_buffer(
+                                dst.baseAddress!,
+                                clusterSize,
+                                src.baseAddress!,
+                                readLen,
+                                nil,
+                                COMPRESSION_ZLIB
+                            )
+                        }
+                    }
+                    guard decodedCount == clusterSize else {
+                        throw QCOW2ConverterError.decompressionFailed
+                    }
+                    if !isAllZero(clusterBuf, count: validBytes) {
+                        try writeExact(fd: outFD, buffer: clusterBuf, count: validBytes, offset: virtOffset)
+                    }
+                    continue
+                }
+
+                if (entry & l2ZeroFlag) != 0 { continue }
+                let hostOffset = entry & l2OffsetMask
+                if hostOffset == 0 { continue }
+                guard (hostOffset & UInt64(clusterSize - 1)) == 0, hostOffset < fileSize else {
+                    throw QCOW2ConverterError.outOfBoundsOffset
+                }
+                let avail = Int(min(UInt64(validBytes), fileSize - hostOffset))
+                try readExact(fd: inFD, buffer: &clusterBuf, count: avail, offset: hostOffset)
+                if avail < validBytes {
+                    for i in avail..<validBytes { clusterBuf[i] = 0 }
+                }
+                if !isAllZero(clusterBuf, count: validBytes) {
+                    try writeExact(fd: outFD, buffer: clusterBuf, count: validBytes, offset: virtOffset)
+                }
+            }
+
+            doneClusters += UInt64(tableClusters)
+            reportProgress(progress, done: doneClusters, total: totalClusters, lastNs: &lastProgressNs)
+        }
+
+        fsync(outFD)
+        succeeded = true
+        if let progress { Task { @MainActor in progress(1.0) } }
+    }
+
+    private static func reportProgress(
+        _ progress: (@MainActor (Double) -> Void)?,
+        done: UInt64,
+        total: UInt64,
+        lastNs: inout UInt64
+    ) {
+        guard let progress, total > 0 else { return }
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard done >= total || now &- lastNs >= 100_000_000 else { return }
+        lastNs = now
+        let fraction = min(1.0, Double(done) / Double(total))
+        Task { @MainActor in progress(fraction) }
+    }
+
+    private static func isAllZero(_ buf: [UInt8], count: Int) -> Bool {
+        for i in 0..<count where buf[i] != 0 { return false }
+        return true
+    }
+
+    private static func readExact(
+        fd: Int32,
+        buffer: inout [UInt8],
+        count: Int? = nil,
+        offset: UInt64
+    ) throws {
+        let target = count ?? buffer.count
+        var done = 0
+        while done < target {
+            let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                let ptr = raw.baseAddress!.advanced(by: done)
+                return pread(fd, ptr, target - done, off_t(offset) + off_t(done))
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw QCOW2ConverterError.ioError("pread failed (errno \(errno))")
+            }
+            if n == 0 { throw QCOW2ConverterError.outOfBoundsOffset }
+            done += n
+        }
+    }
+
+    private static func writeExact(
+        fd: Int32,
+        buffer: [UInt8],
+        count: Int,
+        offset: UInt64
+    ) throws {
+        var done = 0
+        while done < count {
+            let n = buffer.withUnsafeBytes { raw -> Int in
+                let ptr = raw.baseAddress!.advanced(by: done)
+                return pwrite(fd, ptr, count - done, off_t(offset) + off_t(done))
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                throw QCOW2ConverterError.ioError("pwrite failed (errno \(errno))")
+            }
+            done += n
+        }
+    }
+
+    private static func readBE32(_ buf: [UInt8], _ off: Int) -> UInt32 {
+        (UInt32(buf[off]) << 24) | (UInt32(buf[off + 1]) << 16)
+            | (UInt32(buf[off + 2]) << 8) | UInt32(buf[off + 3])
+    }
+
+    private static func readBE64(_ buf: [UInt8], _ off: Int) -> UInt64 {
+        (UInt64(readBE32(buf, off)) << 32) | UInt64(readBE32(buf, off + 4))
+    }
+}
+
+// MARK: - macOS Keychain Guest Account Credential Store
+
+public struct GuestCredentials: Codable, Equatable, Sendable {
+    public var username: String
+    public var password: String
+
+    public init(username: String, password: String) {
+        self.username = username
+        self.password = password
+    }
+}
+
+public enum GuestCredentialStore {
+    private static let service = "as.polymath.bobrvm.guest-account"
+
+    public static func generatePassword() -> String {
+        let alphabet = Array("abcdefghjkmnpqrstuvwxyz23456789")
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        var chars: [Character] = []
+        chars.reserveCapacity(19)
+        for (idx, b) in bytes.enumerated() {
+            if idx > 0 && idx % 4 == 0 { chars.append("-") }
+            chars.append(alphabet[Int(b) % alphabet.count])
+        }
+        return String(chars)
+    }
+
+    public static func discoverHostSSHPublicKeys() -> [String] {
+        let sshDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".ssh")
+        let names = ["id_ed25519.pub", "id_ecdsa.pub", "id_rsa.pub"]
+        var keys: [String] = []
+        for name in names {
+            let url = sshDir.appendingPathComponent(name)
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { keys.append(trimmed) }
+        }
+        return keys
+    }
+
+    public static func save(_ credentials: GuestCredentials, for vmID: UUID) {
+        guard let data = try? JSONEncoder().encode(credentials) else { return }
+        let account = vmID.uuidString
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let attributes: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            _ = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    public static func load(for vmID: UUID) -> GuestCredentials? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: vmID.uuidString,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else { return nil }
+        return try? JSONDecoder().decode(GuestCredentials.self, from: data)
+    }
+
+    public static func delete(for vmID: UUID) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: vmID.uuidString,
+        ]
+        _ = SecItemDelete(query as CFDictionary)
+    }
+}
+
+// MARK: - Linux NoCloud (`cidata`) Seed ISO & Guest Tools Setup Builder
+
+public struct LinuxCloudInitConfig: Equatable, Sendable {
+    public var instanceID: String
+    public var hostname: String
+    public var username: String
+    public var password: String?
+    public var sshAuthorizedKeys: [String]
+    public var enableSharedFolder: Bool
+    public var sharedMountPoint: String
+    public var installGuestTools: Bool
+    public var enableVenusShim: Bool
+
+    public init(
+        instanceID: String,
+        hostname: String,
+        username: String,
+        password: String? = nil,
+        sshAuthorizedKeys: [String] = [],
+        enableSharedFolder: Bool = true,
+        sharedMountPoint: String = "/mnt/shared",
+        installGuestTools: Bool = true,
+        enableVenusShim: Bool = false
+    ) {
+        self.instanceID = instanceID
+        self.hostname = hostname
+        self.username = username
+        self.password = password
+        self.sshAuthorizedKeys = sshAuthorizedKeys
+        self.enableSharedFolder = enableSharedFolder
+        self.sharedMountPoint = sharedMountPoint
+        self.installGuestTools = installGuestTools
+        self.enableVenusShim = enableVenusShim
+    }
+}
+
+public enum LinuxCloudInitBuilder {
+    public static var cloudInitDirectory: URL {
+        DiskManager.appSupportDir.appendingPathComponent("cloud-init", isDirectory: true)
+    }
+
+    public static var guestToolsDirectory: URL {
+        DiskManager.appSupportDir.appendingPathComponent("guest-tools", isDirectory: true)
+    }
+
+    public static let guestToolsInstallScript: String = """
+    #!/bin/sh
+    set -eu
+    SHARED_MOUNT="${BOBRVM_SHARED_MOUNT:-/mnt/shared}"
+    INSTALL_VENUS_SHIM="${BOBRVM_VENUS_SHIM:-0}"
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --venus-shim) INSTALL_VENUS_SHIM=1 ;;
+            --shared-mount) shift; [ "$#" -gt 0 ] && SHARED_MOUNT="$1" ;;
+        esac
+        shift
+    done
+    has_cmd() { command -v "$1" >/dev/null 2>&1; }
+    enable_svc() {
+        if has_cmd systemctl && [ -d /run/systemd/system ]; then
+            systemctl enable --now "$1" >/dev/null 2>&1 || true
+        elif has_cmd rc-update; then
+            rc-update add "$1" default >/dev/null 2>&1 || true
+            rc-service "$1" start >/dev/null 2>&1 || true
+        fi
+    }
+    if [ ! -f /etc/NIXOS ]; then
+        if has_cmd apt-get; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq || true
+            apt-get install -y -qq qemu-guest-agent spice-vdagent || apt-get install -y -qq qemu-guest-agent || true
+            enable_svc qemu-guest-agent
+            enable_svc spice-vdagentd || enable_svc spice-vdagent
+        elif has_cmd dnf; then
+            dnf install -y -q qemu-guest-agent spice-vdagent || dnf install -y -q qemu-guest-agent || true
+            enable_svc qemu-guest-agent
+            enable_svc spice-vdagentd
+        elif has_cmd zypper; then
+            zypper --non-interactive install -y qemu-guest-agent spice-vdagent || zypper --non-interactive install -y qemu-guest-agent || true
+            enable_svc qemu-guest-agent
+            enable_svc spice-vdagentd
+        elif has_cmd pacman; then
+            pacman -Sy --noconfirm --needed qemu-guest-agent spice-vdagent || true
+            enable_svc qemu-guest-agent
+            enable_svc spice-vdagentd
+        elif has_cmd apk; then
+            apk add --no-cache qemu-guest-agent || true
+            enable_svc qemu-guest-agent
+        fi
+    fi
+    mkdir -p "$SHARED_MOUNT"
+    FS_TYPE="9p"
+    FS_OPTS="trans=virtio,version=9p2000.L,msize=1048576,nofail"
+    if grep -q virtiofs /proc/filesystems 2>/dev/null || modprobe virtiofs 2>/dev/null; then
+        if mount -t virtiofs host "$SHARED_MOUNT" 2>/dev/null; then
+            FS_TYPE="virtiofs"
+            FS_OPTS="defaults,nofail"
+        fi
+    fi
+    if [ "$FS_TYPE" = "9p" ]; then
+        modprobe 9p 2>/dev/null || true
+        modprobe 9pnet_virtio 2>/dev/null || true
+        mount -t 9p -o "$FS_OPTS" host "$SHARED_MOUNT" 2>/dev/null || true
+    fi
+    if [ -w /etc/fstab ] && ! grep -q "[[:space:]]${SHARED_MOUNT}[[:space:]]" /etc/fstab; then
+        FSTAB_OPTS="$FS_OPTS"
+        [ -d /run/systemd/system ] && FSTAB_OPTS="${FSTAB_OPTS},x-systemd.automount"
+        printf 'host %s %s %s 0 0\\n' "$SHARED_MOUNT" "$FS_TYPE" "$FSTAB_OPTS" >> /etc/fstab
+    fi
+    if [ "$INSTALL_VENUS_SHIM" = "1" ] && [ "$(getconf PAGESIZE 2>/dev/null || echo 4096)" = "4096" ]; then
+        for cc_bin in cc gcc clang; do
+            if has_cmd "$cc_bin"; then
+                mkdir -p /usr/local/lib/bobrvm /usr/local/bin
+                src="$(mktemp /tmp/bobrvm-venus.XXXXXX.c)"
+                cat >"$src" <<'CEOF'
+    #define _GNU_SOURCE
+    #include <stdarg.h>
+    #include <stdint.h>
+    #include <sys/syscall.h>
+    #include <unistd.h>
+    #define APPLE_PAGE 0x4000UL
+    #define SHIM_IOC(d,t,n,s) (((unsigned)(d)<<30)|((unsigned)(s)<<16)|((unsigned)(t)<<8)|(unsigned)(n))
+    struct drm_virtgpu_resource_create_blob {
+        uint32_t blob_mem, blob_flags, bo_handle, res_handle;
+        uint64_t size; uint32_t pad, cmd_size; uint64_t cmd, blob_id;
+    };
+    #define DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB SHIM_IOC(3U,'d',0x4a,sizeof(struct drm_virtgpu_resource_create_blob))
+    static int fds[16], cnt;
+    int ioctl(int fd, unsigned long req, ...) {
+        va_list ap; va_start(ap, req); void *arg = va_arg(ap, void *); va_end(ap);
+        if (req == DRM_IOCTL_VIRTGPU_RESOURCE_CREATE_BLOB && arg) {
+            struct drm_virtgpu_resource_create_blob *b = arg;
+            int seen = 0; for (int i = 0; i < cnt; i++) if (fds[i] == fd) seen = 1;
+            if (!seen && cnt < 16) fds[cnt++] = fd;
+            if (b->blob_mem == 2u) b->size = (b->size + APPLE_PAGE - 1) & ~(APPLE_PAGE - 1);
+        }
+        return (int)syscall(SYS_ioctl, fd, req, arg);
+    }
+    void *mmap(void *a, size_t len, int p, int fl, int fd, off_t off) {
+        if (fd >= 0) for (int i = 0; i < cnt; i++) if (fds[i] == fd) { len = (len + APPLE_PAGE - 1) & ~(APPLE_PAGE - 1); break; }
+        return (void *)syscall(SYS_mmap, a, len, p, fl, fd, off);
+    }
+    void *mmap64(void *a, size_t len, int p, int fl, int fd, off_t off) __attribute__((alias("mmap")));
+    CEOF
+                if "$cc_bin" -shared -fPIC -O2 -o /usr/local/lib/bobrvm/venus_align_shim.so "$src" 2>/dev/null; then
+                    printf '#!/bin/sh\\nexport MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"\\nexport GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"\\nexport LD_PRELOAD="/usr/local/lib/bobrvm/venus_align_shim.so${LD_PRELOAD:+:$LD_PRELOAD}"\\nexec "$@"\\n' >/usr/local/bin/bobrvm-venus-run
+                    chmod 0755 /usr/local/bin/bobrvm-venus-run
+                fi
+                rm -f "$src"
+                break
+            fi
+        done
+    fi
+    """
+
+    public static func yamlSingleQuoted(_ value: String) -> String {
+        let cleaned = value.unicodeScalars.filter { $0.value != 0 && $0.value != 0x0A && $0.value != 0x0D }
+        let escaped = String(String.UnicodeScalarView(cleaned)).replacingOccurrences(of: "'", with: "''")
+        return "'\(escaped)'"
+    }
+
+    public static func sanitizeHostname(_ name: String) -> String {
+        var out = ""
+        for scalar in name.lowercased().unicodeScalars {
+            if out.count >= 48 { break }
+            let v = scalar.value
+            if (0x61...0x7A).contains(v) || (0x30...0x39).contains(v) {
+                out.unicodeScalars.append(scalar)
+            } else if !out.isEmpty && !out.hasSuffix("-") {
+                out.append("-")
+            }
+        }
+        let trimmed = out.trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        return trimmed.isEmpty ? "bobrvm-vm" : trimmed
+    }
+
+    public static func sanitizeUsername(_ name: String) -> String {
+        var out = ""
+        for scalar in name.lowercased().unicodeScalars {
+            if out.count >= 32 { break }
+            let v = scalar.value
+            if (0x61...0x7A).contains(v) || (0x30...0x39).contains(v) || v == 0x5F || v == 0x2D {
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        while out.hasPrefix("-") { out.removeFirst() }
+        return out.isEmpty ? "bobrvm" : out
+    }
+
+    public static func generateMetaData(config: LinuxCloudInitConfig) -> String {
+        let host = sanitizeHostname(config.hostname)
+        return """
+        instance-id: \(yamlSingleQuoted(config.instanceID))
+        local-hostname: \(yamlSingleQuoted(host))
+
+        """
+    }
+
+    public static func generateNetworkConfig() -> String {
+        """
+        version: 2
+        ethernets:
+          id0:
+            match:
+              name: "en*"
+            dhcp4: true
+            optional: true
+          id1:
+            match:
+              name: "eth*"
+            dhcp4: true
+            optional: true
+
+        """
+    }
+
+    public static func generateUserData(config: LinuxCloudInitConfig) -> String {
+        let user = sanitizeUsername(config.username)
+        let host = sanitizeHostname(config.hostname)
+        let hasPassword = !(config.password ?? "").isEmpty
+
+        var lines: [String] = [
+            "#cloud-config",
+            "hostname: \(yamlSingleQuoted(host))",
+            "manage_etc_hosts: true",
+            "growpart:",
+            "  mode: auto",
+            "  devices: ['/']",
+            "resize_rootfs: true",
+            "ssh_pwauth: \(hasPassword ? "true" : "false")",
+            "users:",
+            "  - default",
+            "  - name: \(yamlSingleQuoted(user))",
+            "    groups: [sudo, wheel, adm, video, render]",
+            "    sudo: ALL=(ALL) NOPASSWD:ALL",
+            "    shell: /bin/bash",
+            "    lock_passwd: \(hasPassword ? "false" : "true")",
+        ]
+
+        let trimmedKeys = config.sshAuthorizedKeys
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !trimmedKeys.isEmpty {
+            lines.append("    ssh_authorized_keys:")
+            for key in trimmedKeys {
+                lines.append("      - \(yamlSingleQuoted(key))")
+            }
+        }
+
+        if let password = config.password, !password.isEmpty {
+            lines.append("chpasswd:")
+            lines.append("  expire: false")
+            lines.append("  list:")
+            lines.append("    - \(yamlSingleQuoted("\(user):\(password)"))")
+        }
+
+        if config.installGuestTools {
+            let b64 = Data(guestToolsInstallScript.utf8).base64EncodedString()
+            lines.append("write_files:")
+            lines.append("  - path: /usr/local/bin/bobrvm-setup-guest-tools.sh")
+            lines.append("    permissions: '0755'")
+            lines.append("    encoding: b64")
+            lines.append("    content: |")
+            var idx = b64.startIndex
+            while idx < b64.endIndex {
+                let end = b64.index(idx, offsetBy: 76, limitedBy: b64.endIndex) ?? b64.endIndex
+                lines.append("      \(b64[idx..<end])")
+                idx = end
+            }
+        }
+
+        lines.append("runcmd:")
+        if config.installGuestTools {
+            var cmd = "[sh, /usr/local/bin/bobrvm-setup-guest-tools.sh"
+            if config.enableVenusShim { cmd += ", --venus-shim" }
+            if config.enableSharedFolder && !config.sharedMountPoint.isEmpty {
+                cmd += ", --shared-mount, \(yamlSingleQuoted(config.sharedMountPoint))"
+            }
+            cmd += "]"
+            lines.append("  - \(cmd)")
+        } else if config.enableSharedFolder && !config.sharedMountPoint.isEmpty {
+            let mp = yamlSingleQuoted(config.sharedMountPoint)
+            lines.append("  - [mkdir, -p, \(mp)]")
+            lines.append(
+                "  - [sh, -c, 'mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \(config.sharedMountPoint) || true']"
+            )
+        }
+
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    /// Builds an in-memory ISO9660 + Joliet + Rock Ridge NoCloud `cidata` image.
+    public static func buildCloudInitISOData(config: LinuxCloudInitConfig) throws -> Data {
+        let files: [(String, Data)] = [
+            ("install-guest-tools.sh", Data(guestToolsInstallScript.utf8)),
+            ("meta-data", Data(generateMetaData(config: config).utf8)),
+            ("network-config", Data(generateNetworkConfig().utf8)),
+            ("user-data", Data(generateUserData(config: config).utf8)),
+        ]
+        return try PureISO9660Writer.build(volumeLabel: "cidata", files: files)
+    }
+
+    /// Writes a NoCloud `cidata` seed ISO to Bobrvm's managed cloud-init directory.
+    public static func writeSeedISO(
+        config: LinuxCloudInitConfig,
+        vmName: String,
+        vmID: UUID = UUID()
+    ) throws -> URL {
+        let data = try buildCloudInitISOData(config: config)
+        let fm = FileManager.default
+        try fm.createDirectory(at: cloudInitDirectory, withIntermediateDirectories: true)
+        let safePrefix = DiskManager.safeFilename(vmName)
+        let outputURL = cloudInitDirectory.appendingPathComponent(
+            "\(safePrefix)-\(vmID.uuidString.prefix(8))-cidata.iso"
+        )
+        try data.write(to: outputURL, options: .atomic)
+        return outputURL
+    }
+
+    /// Writes a standalone Linux Guest Tools setup ISO (`BOBRVM_TOOLS`) mountable on any Linux VM.
+    public static func writeGuestToolsISO(vmID: UUID = UUID()) throws -> URL {
+        let readme = """
+        Bobrvm Linux Guest Tools Setup
+        ==============================
+        Run inside the Linux guest:
+          sudo mkdir -p /mnt/bobrvm-tools && sudo mount -o ro /dev/sr0 /mnt/bobrvm-tools
+          sudo sh /mnt/bobrvm-tools/install-guest-tools.sh
+        (Use /dev/vdb if mounted as a virtio block device.)
+        """
+        let files: [(String, Data)] = [
+            ("README.txt", Data(readme.utf8)),
+            ("install-guest-tools.sh", Data(guestToolsInstallScript.utf8)),
+        ]
+        let data = try PureISO9660Writer.build(volumeLabel: "BOBRVM_TOOLS", files: files)
+        let fm = FileManager.default
+        try fm.createDirectory(at: guestToolsDirectory, withIntermediateDirectories: true)
+        let outputURL = guestToolsDirectory.appendingPathComponent(
+            "bobrvm-guest-tools-\(vmID.uuidString.prefix(8)).iso"
+        )
+        try data.write(to: outputURL, options: .atomic)
+        return outputURL
+    }
+}
+
+/// Pure-Swift ECMA-119 ISO9660 + Joliet Level 3 + Rock Ridge (`SP`/`NM`) writer.
+enum PureISO9660Writer {
+    private static let sectorSize = 2048
+    private static let pvdLBA: UInt32 = 16
+    private static let svdLBA: UInt32 = 17
+    private static let termLBA: UInt32 = 18
+    private static let primaryLPathLBA: UInt32 = 19
+    private static let primaryMPathLBA: UInt32 = 20
+    private static let primaryRootLBA: UInt32 = 21
+    private static let jolietLPathLBA: UInt32 = 22
+    private static let jolietMPathLBA: UInt32 = 23
+    private static let jolietRootLBA: UInt32 = 24
+    private static let firstDataLBA: UInt32 = 25
+
+    static func build(volumeLabel: String, files: [(String, Data)]) throws -> Data {
+        var fileLBAs: [UInt32] = []
+        var nextLBA = firstDataLBA
+        for (_, data) in files {
+            fileLBAs.append(nextLBA)
+            let sectors = data.isEmpty ? 0 : UInt32((data.count + sectorSize - 1) / sectorSize)
+            nextLBA += sectors
+        }
+
+        var image = [UInt8](repeating: 0, count: Int(nextLBA) * sectorSize)
+
+        writePVD(&image, lba: pvdLBA, label: volumeLabel, totalSectors: nextLBA)
+        writeJolietSVD(&image, lba: svdLBA, label: volumeLabel, totalSectors: nextLBA)
+
+        let termOff = Int(termLBA) * sectorSize
+        image[termOff] = 0xFF
+        copyASCII(&image, at: termOff + 1, "CD001")
+        image[termOff + 6] = 0x01
+
+        writePathTable(&image, lba: primaryLPathLBA, rootLBA: primaryRootLBA, bigEndian: false)
+        writePathTable(&image, lba: primaryMPathLBA, rootLBA: primaryRootLBA, bigEndian: true)
+        writePathTable(&image, lba: jolietLPathLBA, rootLBA: jolietRootLBA, bigEndian: false)
+        writePathTable(&image, lba: jolietMPathLBA, rootLBA: jolietRootLBA, bigEndian: true)
+
+        writePrimaryRootDir(&image, files: files, lbas: fileLBAs)
+        writeJolietRootDir(&image, files: files, lbas: fileLBAs)
+
+        for (idx, (_, data)) in files.enumerated() where !data.isEmpty {
+            let start = Int(fileLBAs[idx]) * sectorSize
+            image.replaceSubrange(start..<(start + data.count), with: data)
+        }
+
+        return Data(image)
+    }
+
+    private static func writePVD(
+        _ img: inout [UInt8],
+        lba: UInt32,
+        label: String,
+        totalSectors: UInt32
+    ) {
+        let base = Int(lba) * sectorSize
+        img[base] = 0x01
+        copyASCII(&img, at: base + 1, "CD001")
+        img[base + 6] = 0x01
+        writeSpacePadded(&img, at: base + 8, length: 32, "LINUX")
+        writeSpacePadded(&img, at: base + 40, length: 32, label)
+        writeBoth32(&img, at: base + 80, totalSectors)
+        writeBoth16(&img, at: base + 120, 1)
+        writeBoth16(&img, at: base + 124, 1)
+        writeBoth16(&img, at: base + 128, UInt16(sectorSize))
+        writeBoth32(&img, at: base + 132, 10)
+        writeLE32(&img, at: base + 140, primaryLPathLBA)
+        writeBE32(&img, at: base + 148, primaryMPathLBA)
+        writeRootRecord(&img, at: base + 156, rootLBA: primaryRootLBA)
+        writeSpacePadded(&img, at: base + 190, length: 128, label)
+        writeSpacePadded(&img, at: base + 318, length: 128, "BOBRVM")
+        writeSpacePadded(&img, at: base + 446, length: 128, "BOBRVM")
+        writeSpacePadded(&img, at: base + 574, length: 128, "BOBRVM CLOUD-INIT")
+        writeTimestamp(&img, at: base + 813)
+        writeTimestamp(&img, at: base + 830)
+        img[base + 881] = 0x01
+    }
+
+    private static func writeJolietSVD(
+        _ img: inout [UInt8],
+        lba: UInt32,
+        label: String,
+        totalSectors: UInt32
+    ) {
+        let base = Int(lba) * sectorSize
+        img[base] = 0x02
+        copyASCII(&img, at: base + 1, "CD001")
+        img[base + 6] = 0x01
+        writeUCS2SpacePadded(&img, at: base + 8, length: 32, "LINUX")
+        writeUCS2SpacePadded(&img, at: base + 40, length: 32, label)
+        writeBoth32(&img, at: base + 80, totalSectors)
+        img[base + 88] = 0x25
+        img[base + 89] = 0x2F
+        img[base + 90] = 0x45
+        writeBoth16(&img, at: base + 120, 1)
+        writeBoth16(&img, at: base + 124, 1)
+        writeBoth16(&img, at: base + 128, UInt16(sectorSize))
+        writeBoth32(&img, at: base + 132, 10)
+        writeLE32(&img, at: base + 140, jolietLPathLBA)
+        writeBE32(&img, at: base + 148, jolietMPathLBA)
+        writeRootRecord(&img, at: base + 156, rootLBA: jolietRootLBA)
+        writeUCS2SpacePadded(&img, at: base + 190, length: 128, label)
+        writeUCS2SpacePadded(&img, at: base + 318, length: 128, "BOBRVM")
+        writeUCS2SpacePadded(&img, at: base + 446, length: 128, "BOBRVM")
+        writeUCS2SpacePadded(&img, at: base + 574, length: 128, "BOBRVM CLOUD-INIT")
+        writeTimestamp(&img, at: base + 813)
+        writeTimestamp(&img, at: base + 830)
+        img[base + 881] = 0x01
+    }
+
+    private static func writePathTable(
+        _ img: inout [UInt8],
+        lba: UInt32,
+        rootLBA: UInt32,
+        bigEndian: Bool
+    ) {
+        let base = Int(lba) * sectorSize
+        img[base] = 1
+        img[base + 1] = 0
+        if bigEndian {
+            writeBE32(&img, at: base + 2, rootLBA)
+            writeBE16(&img, at: base + 6, 1)
+        } else {
+            writeLE32(&img, at: base + 2, rootLBA)
+            writeLE16(&img, at: base + 6, 1)
+        }
+    }
+
+    private static func writePrimaryRootDir(
+        _ img: inout [UInt8],
+        files: [(String, Data)],
+        lbas: [UInt32]
+    ) {
+        var cursor = Int(primaryRootLBA) * sectorSize
+        let suspSP: [UInt8] = [0x53, 0x50, 7, 1, 0xBE, 0xEF, 0]
+        cursor += writeDirEntry(
+            &img, at: cursor, fileID: [0x00], lba: primaryRootLBA,
+            size: UInt32(sectorSize), flags: 0x02, systemUse: suspSP
+        )
+        cursor += writeDirEntry(
+            &img, at: cursor, fileID: [0x01], lba: primaryRootLBA,
+            size: UInt32(sectorSize), flags: 0x02, systemUse: []
+        )
+        for (idx, (name, data)) in files.enumerated() {
+            let shortID = Array(makeShortName(name, index: idx).utf8)
+            let nameBytes = Array(name.utf8)
+            let nmEntry: [UInt8] = [0x4E, 0x4D, UInt8(5 + nameBytes.count), 1, 0] + nameBytes
+            cursor += writeDirEntry(
+                &img, at: cursor, fileID: shortID, lba: lbas[idx],
+                size: UInt32(data.count), flags: 0x00, systemUse: nmEntry
+            )
+        }
+    }
+
+    private static func writeJolietRootDir(
+        _ img: inout [UInt8],
+        files: [(String, Data)],
+        lbas: [UInt32]
+    ) {
+        var cursor = Int(jolietRootLBA) * sectorSize
+        cursor += writeDirEntry(
+            &img, at: cursor, fileID: [0x00], lba: jolietRootLBA,
+            size: UInt32(sectorSize), flags: 0x02, systemUse: []
+        )
+        cursor += writeDirEntry(
+            &img, at: cursor, fileID: [0x01], lba: jolietRootLBA,
+            size: UInt32(sectorSize), flags: 0x02, systemUse: []
+        )
+        for (idx, (name, data)) in files.enumerated() {
+            var ucs2: [UInt8] = []
+            for ch in "\(name);1".utf8 {
+                ucs2.append(0)
+                ucs2.append(ch)
+            }
+            cursor += writeDirEntry(
+                &img, at: cursor, fileID: ucs2, lba: lbas[idx],
+                size: UInt32(data.count), flags: 0x00, systemUse: []
+            )
+        }
+    }
+
+    private static func writeRootRecord(_ img: inout [UInt8], at off: Int, rootLBA: UInt32) {
+        img[off] = 34
+        writeBoth32(&img, at: off + 2, rootLBA)
+        writeBoth32(&img, at: off + 10, UInt32(sectorSize))
+        writeDirTimestamp(&img, at: off + 18)
+        img[off + 25] = 0x02
+        writeBoth16(&img, at: off + 28, 1)
+        img[off + 32] = 1
+        img[off + 33] = 0x00
+    }
+
+    private static func writeDirEntry(
+        _ img: inout [UInt8],
+        at off: Int,
+        fileID: [UInt8],
+        lba: UInt32,
+        size: UInt32,
+        flags: UInt8,
+        systemUse: [UInt8]
+    ) -> Int {
+        let padAfterID = (fileID.count & 1) == 0 ? 1 : 0
+        var total = 33 + fileID.count + padAfterID + systemUse.count
+        if (total & 1) != 0 { total += 1 }
+        img[off] = UInt8(total)
+        writeBoth32(&img, at: off + 2, lba)
+        writeBoth32(&img, at: off + 10, size)
+        writeDirTimestamp(&img, at: off + 18)
+        img[off + 25] = flags
+        writeBoth16(&img, at: off + 28, 1)
+        img[off + 32] = UInt8(fileID.count)
+        img.replaceSubrange((off + 33)..<(off + 33 + fileID.count), with: fileID)
+        if !systemUse.isEmpty {
+            let suOff = off + 33 + fileID.count + padAfterID
+            img.replaceSubrange(suOff..<(suOff + systemUse.count), with: systemUse)
+        }
+        return total
+    }
+
+    private static func makeShortName(_ name: String, index: Int) -> String {
+        var chars: [Character] = []
+        for ch in name.uppercased() {
+            if chars.count >= 8 || ch == "." { break }
+            if ch.isASCII && (ch.isLetter || ch.isNumber) {
+                chars.append(ch)
+            } else {
+                chars.append("_")
+            }
+        }
+        if chars.isEmpty { chars = ["F"] }
+        if name.count > 8 && chars.count >= 7 {
+            chars = Array(chars.prefix(6)) + ["~", Character("\(index % 10)")]
+        }
+        return String(chars) + ";1"
+    }
+
+    private static func copyASCII(_ img: inout [UInt8], at off: Int, _ s: String) {
+        let bytes = Array(s.utf8)
+        img.replaceSubrange(off..<(off + bytes.count), with: bytes)
+    }
+
+    private static func writeSpacePadded(_ img: inout [UInt8], at off: Int, length: Int, _ s: String) {
+        for i in 0..<length { img[off + i] = 0x20 }
+        let bytes = Array(s.utf8.prefix(length))
+        img.replaceSubrange(off..<(off + bytes.count), with: bytes)
+    }
+
+    private static func writeUCS2SpacePadded(_ img: inout [UInt8], at off: Int, length: Int, _ s: String) {
+        var i = 0
+        while i + 1 < length {
+            img[off + i] = 0x00
+            img[off + i + 1] = 0x20
+            i += 2
+        }
+        let maxChars = length / 2
+        for (idx, b) in s.utf8.prefix(maxChars).enumerated() {
+            img[off + idx * 2] = 0x00
+            img[off + idx * 2 + 1] = b
+        }
+    }
+
+    private static func writeTimestamp(_ img: inout [UInt8], at off: Int) {
+        copyASCII(&img, at: off, "2026010100000000")
+        img[off + 16] = 0
+    }
+
+    private static func writeDirTimestamp(_ img: inout [UInt8], at off: Int) {
+        img[off] = 126
+        img[off + 1] = 1
+        img[off + 2] = 1
+    }
+
+    private static func writeLE16(_ img: inout [UInt8], at off: Int, _ v: UInt16) {
+        img[off] = UInt8(v & 0xFF)
+        img[off + 1] = UInt8(v >> 8)
+    }
+
+    private static func writeBE16(_ img: inout [UInt8], at off: Int, _ v: UInt16) {
+        img[off] = UInt8(v >> 8)
+        img[off + 1] = UInt8(v & 0xFF)
+    }
+
+    private static func writeBoth16(_ img: inout [UInt8], at off: Int, _ v: UInt16) {
+        writeLE16(&img, at: off, v)
+        writeBE16(&img, at: off + 2, v)
+    }
+
+    private static func writeLE32(_ img: inout [UInt8], at off: Int, _ v: UInt32) {
+        img[off] = UInt8(v & 0xFF)
+        img[off + 1] = UInt8((v >> 8) & 0xFF)
+        img[off + 2] = UInt8((v >> 16) & 0xFF)
+        img[off + 3] = UInt8((v >> 24) & 0xFF)
+    }
+
+    private static func writeBE32(_ img: inout [UInt8], at off: Int, _ v: UInt32) {
+        img[off] = UInt8((v >> 24) & 0xFF)
+        img[off + 1] = UInt8((v >> 16) & 0xFF)
+        img[off + 2] = UInt8((v >> 8) & 0xFF)
+        img[off + 3] = UInt8(v & 0xFF)
+    }
+
+    private static func writeBoth32(_ img: inout [UInt8], at off: Int, _ v: UInt32) {
+        writeLE32(&img, at: off, v)
+        writeBE32(&img, at: off + 4, v)
     }
 }
 

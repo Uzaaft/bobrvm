@@ -132,7 +132,10 @@ public final class VMManager: ObservableObject {
                 throttleBackgroundFps: stored.effectiveThrottleBackgroundFps,
                 displaySizingMode: stored.effectiveDisplaySizingMode,
                 virtioDriversISOPath: Self.existingOptionalPath(stored.virtioDriversISOPath),
-                unattendedISOPath: Self.existingOptionalPath(stored.unattendedISOPath)
+                unattendedISOPath: Self.existingOptionalPath(stored.unattendedISOPath),
+                cloudInitSeedISOPath: Self.existingOptionalPath(stored.cloudInitSeedISOPath),
+                prefersConsoleWindow: stored.prefersConsoleWindow ?? false,
+                distroPresetID: stored.distroPresetID
             )
             vms.append(instance)
             snapshotsByVM[instance.id] = Self.loadSnapshotsFromDisk(for: instance.id)
@@ -162,6 +165,7 @@ public final class VMManager: ObservableObject {
 
     @discardableResult
     public func createVM(
+        id: UUID = UUID(),
         name: String,
         config: VMConfig,
         ssh: SSHSettings = SSHSettings(),
@@ -173,7 +177,10 @@ public final class VMManager: ObservableObject {
         throttleBackgroundFps: Bool = AppPreferences.defaultThrottleBackgroundFps,
         displaySizingMode: DisplaySizingMode = .matchWindow,
         virtioDriversISOPath: String? = nil,
-        unattendedISOPath: String? = nil
+        unattendedISOPath: String? = nil,
+        cloudInitSeedISOPath: String? = nil,
+        prefersConsoleWindow: Bool = false,
+        distroPresetID: String? = nil
     ) throws -> VMInstance {
         guard guestSystem != .macOS, let app else {
             throw BobrvmError.invalidArgument
@@ -181,6 +188,7 @@ public final class VMManager: ObservableObject {
 
         let resolvedVirtioISO = Self.existingOptionalPath(virtioDriversISOPath)
         let resolvedUnattendedISO = Self.existingOptionalPath(unattendedISOPath)
+        let resolvedCloudInitISO = Self.existingOptionalPath(cloudInitSeedISOPath)
         let config = Self.applyingAuxiliaryOpticalMedia(
             to: GuestHardwareDefaults.resolve(for: guestSystem).applying(to: config),
             guestSystem: guestSystem,
@@ -193,6 +201,7 @@ public final class VMManager: ObservableObject {
         let vm = selectedBackend == .hypervisor ? try app.createVM(config: runtimeConfig) : nil
         do {
             let instance = VMInstance(
+                id: id,
                 name: name,
                 config: config,
                 ssh: ssh,
@@ -206,7 +215,10 @@ public final class VMManager: ObservableObject {
                 throttleBackgroundFps: throttleBackgroundFps,
                 displaySizingMode: displaySizingMode,
                 virtioDriversISOPath: resolvedVirtioISO,
-                unattendedISOPath: resolvedUnattendedISO
+                unattendedISOPath: resolvedUnattendedISO,
+                cloudInitSeedISOPath: resolvedCloudInitISO,
+                prefersConsoleWindow: prefersConsoleWindow,
+                distroPresetID: distroPresetID
             )
             try VMStorage.saveVM(instance)
             vms.append(instance)
@@ -375,7 +387,10 @@ public final class VMManager: ObservableObject {
                 throttleBackgroundFps: instance.throttleBackgroundFps,
                 displaySizingMode: instance.displaySizingMode,
                 virtioDriversISOPath: resolvedVirtioISO,
-                unattendedISOPath: clonedUnattendedPath
+                unattendedISOPath: clonedUnattendedPath,
+                cloudInitSeedISOPath: nil,
+                prefersConsoleWindow: instance.prefersConsoleWindow,
+                distroPresetID: instance.distroPresetID
             )
             do {
                 try VMStorage.saveVM(duplicated)
@@ -397,10 +412,78 @@ public final class VMManager: ObservableObject {
         }
     }
 
-    public func deleteVM(_ instance: VMInstance) async {
+    /// Returns whether `path` is inside Bobrvm's managed application support directory
+    /// and outside the shared base/restore image caches.
+    public nonisolated static func isManagedVMArtifactPath(_ path: String) -> Bool {
+        let candidate = URL(fileURLWithPath: path)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        let appSupportRoot =
+            DiskManager.appSupportDir
+            .standardizedFileURL.resolvingSymlinksInPath().path + "/"
+        guard candidate.hasPrefix(appSupportRoot) else { return false }
+
+        let protectedRoots = [
+            BaseOSStore.baseImagesDirectory,
+            BaseOSStore.restoreImagesDirectory,
+        ].map { $0.standardizedFileURL.resolvingSymlinksInPath().path + "/" }
+        return !protectedRoots.contains(where: { candidate.hasPrefix($0) })
+    }
+
+    /// Returns managed on-disk VM artifacts (`.raw` disk, `_vars.fd`, macOS bundle,
+    /// Apple Virtualization state dir) owned exclusively by `instance`.
+    public func managedDiskArtifacts(for instance: VMInstance) -> [URL] {
+        let fm = FileManager.default
+        let otherVMs = vms.filter { $0.id != instance.id }
+        let sharedPaths = Set(
+            otherVMs.flatMap { vm -> [String] in
+                [vm.config.diskPath, vm.config.varsPath]
+                    .compactMap { $0 }
+                    .map {
+                        URL(fileURLWithPath: $0).standardizedFileURL.resolvingSymlinksInPath().path
+                    }
+            }
+        )
+
+        var urls: [URL] = []
+        var seen = Set<String>()
+
+        func appendIfOwned(_ path: String?) {
+            guard let path, !path.isEmpty, Self.isManagedVMArtifactPath(path) else { return }
+            let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
+            guard !sharedPaths.contains(resolved.path),
+                fm.fileExists(atPath: resolved.path),
+                seen.insert(resolved.path).inserted
+            else { return }
+            urls.append(resolved)
+        }
+
+        if instance.guestSystem == .macOS {
+            let bundleURL = DiskManager.macOSBundleURL(id: instance.id)
+            if fm.fileExists(atPath: bundleURL.path) {
+                urls.append(bundleURL)
+                seen.insert(bundleURL.standardizedFileURL.resolvingSymlinksInPath().path)
+            }
+        } else {
+            appendIfOwned(instance.config.diskPath)
+            appendIfOwned(instance.config.varsPath)
+            let vzDir = DiskManager.appSupportDir
+                .appendingPathComponent("virtualization", isDirectory: true)
+                .appendingPathComponent(instance.id.uuidString, isDirectory: true)
+            if fm.fileExists(atPath: vzDir.path) {
+                urls.append(vzDir)
+            }
+        }
+
+        return urls
+    }
+
+    public func deleteVM(_ instance: VMInstance, deleteDiskFiles: Bool = true) async {
+        let artifactsToDelete = deleteDiskFiles ? managedDiskArtifacts(for: instance) : []
+
         vms.removeAll { $0.id == instance.id }
         snapshotsByVM.removeValue(forKey: instance.id)
         VMStorage.deleteVM(id: instance.id)
+        GuestCredentialStore.delete(for: instance.id)
         await instance.destroyForDeletion()
 
         let fm = FileManager.default
@@ -408,15 +491,29 @@ public final class VMManager: ObservableObject {
         if fm.fileExists(atPath: vmSnapshotsDir.path) {
             try? fm.removeItem(at: vmSnapshotsDir)
         }
-        if let unattendedPath = instance.unattendedISOPath {
-            let unattendedURL = URL(fileURLWithPath: unattendedPath)
-                .standardizedFileURL.resolvingSymlinksInPath()
-            let managedRoot =
-                WindowsUnattendedBuilder.unattendedDirectory
-                .standardizedFileURL.resolvingSymlinksInPath().path + "/"
-            if unattendedURL.path.hasPrefix(managedRoot) {
-                try? fm.removeItem(at: unattendedURL)
+
+        let managedSeedDirs = [
+            WindowsUnattendedBuilder.unattendedDirectory,
+            LinuxCloudInitBuilder.cloudInitDirectory,
+            LinuxCloudInitBuilder.guestToolsDirectory,
+        ]
+        for candidate in [
+            instance.unattendedISOPath,
+            instance.cloudInitSeedISOPath,
+            instance.isoPath,
+        ].compactMap({ $0 }) {
+            let url = URL(fileURLWithPath: candidate).standardizedFileURL.resolvingSymlinksInPath()
+            let inSeedDir = managedSeedDirs.contains { dir in
+                let root = dir.standardizedFileURL.resolvingSymlinksInPath().path + "/"
+                return url.path.hasPrefix(root)
             }
+            if inSeedDir {
+                try? fm.removeItem(at: url)
+            }
+        }
+
+        for artifactURL in artifactsToDelete {
+            try? fm.removeItem(at: artifactURL)
         }
     }
 
@@ -590,6 +687,57 @@ public final class VMManager: ObservableObject {
             virtioDriversISOPath: instance.virtioDriversISOPath,
             unattendedISOPath: nil
         )
+    }
+
+    /// Detaches and removes a managed NoCloud `cidata` seed ISO after initial provisioning.
+    public func ejectCloudInitSeed(for instance: VMInstance) throws {
+        guard instance.guestSystem == .linux else {
+            throw BobrvmError.invalidArgument
+        }
+        let seedPath = instance.cloudInitSeedISOPath
+        var newConfig = instance.config
+        let nextISOPath: String?
+        if let seedPath, instance.isoPath == seedPath || newConfig.isoPath == seedPath {
+            newConfig.isoPath = nil
+            nextISOPath = nil
+        } else {
+            nextISOPath = instance.isoPath
+        }
+        try replaceVM(
+            instance,
+            name: instance.name,
+            config: newConfig,
+            ssh: instance.ssh,
+            isoPath: nextISOPath,
+            retinaEnabled: instance.retinaEnabled,
+            backend: instance.backend,
+            fpsLimit: instance.fpsLimit,
+            throttleBackgroundFps: instance.throttleBackgroundFps,
+            displaySizingMode: instance.displaySizingMode,
+            virtioDriversISOPath: instance.virtioDriversISOPath,
+            unattendedISOPath: instance.unattendedISOPath,
+            cloudInitSeedISOPath: nil
+        )
+        if let seedPath {
+            let url = URL(fileURLWithPath: seedPath).standardizedFileURL.resolvingSymlinksInPath()
+            let root =
+                LinuxCloudInitBuilder.cloudInitDirectory
+                .standardizedFileURL.resolvingSymlinksInPath().path + "/"
+            if url.path.hasPrefix(root) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+    }
+
+    /// Generates and attaches a `BOBRVM_TOOLS` ISO containing `install-guest-tools.sh`.
+    @discardableResult
+    public func mountGuestToolsISO(for instance: VMInstance) throws -> URL {
+        guard instance.guestSystem == .linux else {
+            throw BobrvmError.invalidArgument
+        }
+        let isoURL = try LinuxCloudInitBuilder.writeGuestToolsISO(vmID: instance.id)
+        try updateISO(instance, path: isoURL.path)
+        return isoURL
     }
 
     @discardableResult
@@ -946,7 +1094,8 @@ public final class VMManager: ObservableObject {
         throttleBackgroundFps: Bool,
         displaySizingMode: DisplaySizingMode,
         virtioDriversISOPath: String?,
-        unattendedISOPath: String?
+        unattendedISOPath: String?,
+        cloudInitSeedISOPath: String?? = nil
     ) throws {
         guard instance.state == .stopped else {
             throw BobrvmError.invalidState
@@ -959,6 +1108,12 @@ public final class VMManager: ObservableObject {
         guard let app else { throw BobrvmError.invalidArgument }
         let resolvedVirtioISO = Self.existingOptionalPath(virtioDriversISOPath)
         let resolvedUnattendedISO = Self.existingOptionalPath(unattendedISOPath)
+        let resolvedCloudInitISO =
+            if let explicit = cloudInitSeedISOPath {
+                Self.existingOptionalPath(explicit)
+            } else {
+                instance.cloudInitSeedISOPath
+            }
         let resolvedConfig = Self.applyingAuxiliaryOpticalMedia(
             to: config,
             guestSystem: instance.guestSystem,
@@ -988,7 +1143,10 @@ public final class VMManager: ObservableObject {
             throttleBackgroundFps: throttleBackgroundFps,
             displaySizingMode: displaySizingMode,
             virtioDriversISOPath: resolvedVirtioISO,
-            unattendedISOPath: resolvedUnattendedISO
+            unattendedISOPath: resolvedUnattendedISO,
+            cloudInitSeedISOPath: resolvedCloudInitISO,
+            prefersConsoleWindow: instance.prefersConsoleWindow,
+            distroPresetID: instance.distroPresetID
         )
 
         do {
@@ -1089,6 +1247,9 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
     @Published public private(set) var displaySizingMode: DisplaySizingMode
     @Published public private(set) var virtioDriversISOPath: String?
     @Published public private(set) var unattendedISOPath: String?
+    @Published public private(set) var cloudInitSeedISOPath: String?
+    public let prefersConsoleWindow: Bool
+    public let distroPresetID: String?
     public let guestSystem: GuestSystem
     public let backend: VMBackend
     public let creationDate: Date
@@ -1169,7 +1330,10 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
         throttleBackgroundFps: Bool = false,
         displaySizingMode: DisplaySizingMode = .matchWindow,
         virtioDriversISOPath: String? = nil,
-        unattendedISOPath: String? = nil
+        unattendedISOPath: String? = nil,
+        cloudInitSeedISOPath: String? = nil,
+        prefersConsoleWindow: Bool = false,
+        distroPresetID: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -1184,6 +1348,9 @@ public final class VMInstance: ObservableObject, Identifiable, Hashable {
         self.displaySizingMode = displaySizingMode
         self.virtioDriversISOPath = virtioDriversISOPath
         self.unattendedISOPath = unattendedISOPath
+        self.cloudInitSeedISOPath = cloudInitSeedISOPath
+        self.prefersConsoleWindow = prefersConsoleWindow
+        self.distroPresetID = distroPresetID
         self.guestSystem = guestSystem
         self.backend = backend ?? VMBackend.defaultValue(for: guestSystem)
         self.creationDate = creationDate
@@ -1503,6 +1670,9 @@ enum VMStorage {
         let displaySizingMode: DisplaySizingMode?
         let virtioDriversISOPath: String?
         let unattendedISOPath: String?
+        let cloudInitSeedISOPath: String?
+        let prefersConsoleWindow: Bool?
+        let distroPresetID: String?
 
         var effectiveGuestSystem: GuestSystem {
             guestSystem ?? .linux
@@ -1625,6 +1795,9 @@ enum VMStorage {
             self.displaySizingMode = instance.displaySizingMode
             self.virtioDriversISOPath = instance.virtioDriversISOPath
             self.unattendedISOPath = instance.unattendedISOPath
+            self.cloudInitSeedISOPath = instance.cloudInitSeedISOPath
+            self.prefersConsoleWindow = instance.prefersConsoleWindow
+            self.distroPresetID = instance.distroPresetID
         }
     }
 

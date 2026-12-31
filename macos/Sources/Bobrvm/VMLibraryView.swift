@@ -93,7 +93,7 @@ struct VMLibraryHomeView: View {
                         restart: { restart(vm) },
                         duplicate: { duplicate(vm) },
                         edit: { vmManager.vmPendingEdit = vm },
-                        delete: { delete(vm) }
+                        delete: { confirmDelete(vm) }
                     )
                 }
             }
@@ -120,7 +120,7 @@ struct VMLibraryHomeView: View {
                         restart: { restart(vm) },
                         duplicate: { duplicate(vm) },
                         edit: { vmManager.vmPendingEdit = vm },
-                        delete: { delete(vm) }
+                        delete: { confirmDelete(vm) }
                     )
                 }
             }
@@ -174,7 +174,10 @@ struct VMLibraryHomeView: View {
             } else if vm.state == .paused {
                 vm.resume()
             }
-            openWindow(id: "vm-display", value: vm.id)
+            let windowID = CreateVMView.preferredWindowID(
+                isTerminalOnly: vm.prefersConsoleWindow
+            )
+            openWindow(id: windowID, value: vm.id)
         } catch {
             startError = error.localizedDescription
         }
@@ -184,7 +187,10 @@ struct VMLibraryHomeView: View {
         Task { @MainActor in
             do {
                 if try await vmManager.restartVM(vm) {
-                    openWindow(id: "vm-display", value: vm.id)
+                    let windowID = CreateVMView.preferredWindowID(
+                        isTerminalOnly: vm.prefersConsoleWindow
+                    )
+                    openWindow(id: windowID, value: vm.id)
                 }
             } catch {
                 startError = error.localizedDescription
@@ -198,6 +204,10 @@ struct VMLibraryHomeView: View {
         } catch {
             presentNativeError(error, title: "Could Not Duplicate Virtual Machine")
         }
+    }
+
+    private func confirmDelete(_ vm: VMInstance) {
+        VMDeleteConfirmation.present(for: vm, vmManager: vmManager)
     }
 }
 
@@ -405,7 +415,9 @@ struct VMOverviewView: View {
     @EnvironmentObject private var vmManager: VMManager
     @Environment(\.openWindow) private var openWindow
     @State private var startError: String?
+    @State private var mediaNotice: String?
     @State private var showingSnapshotsPopover = false
+    @State private var revealSavedPassword = false
     let delete: () -> Void
 
     var body: some View {
@@ -438,7 +450,9 @@ struct VMOverviewView: View {
                     }
                 }
 
-                Button(role: .destructive, action: delete) {
+                Button(role: .destructive) {
+                    VMDeleteConfirmation.present(for: vmInstance, vmManager: vmManager)
+                } label: {
                     Label("Delete", systemImage: "trash")
                 }
                 .help("Delete virtual machine")
@@ -622,6 +636,39 @@ struct VMOverviewView: View {
                             middleTruncate: true
                         )
                     }
+                    if vmInstance.guestSystem != .macOS && vmInstance.state == .stopped {
+                        Divider()
+                        HStack(spacing: 8) {
+                            if let seedPath = vmInstance.cloudInitSeedISOPath,
+                                vmInstance.isoPath == seedPath
+                            {
+                                Button("Eject Cloud-Init Seed", systemImage: "eject") {
+                                    ejectCloudInitSeed()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            } else if vmInstance.isoPath != nil {
+                                Button("Eject Media", systemImage: "eject") {
+                                    ejectOpticalMedia()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            if vmInstance.guestSystem == .linux {
+                                Button("Mount Guest Tools", systemImage: "wrench.and.screwdriver") {
+                                    mountGuestTools()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("Mount BOBRVM_TOOLS ISO with install-guest-tools.sh")
+                            }
+                        }
+                        if let mediaNotice {
+                            Text(mediaNotice)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 DetailPanel(title: "Identity", systemImage: "info.circle") {
@@ -629,6 +676,33 @@ struct VMOverviewView: View {
                     DetailRow(label: "Backend", value: vmInstance.backend.displayName)
                     DetailRow(label: "Created", value: creationDateText)
                     DetailRow(label: "Identifier", value: shortIdentifier)
+                    if let creds = GuestCredentialStore.load(for: vmInstance.id) {
+                        Divider()
+                        DetailRow(label: "Guest User", value: creds.username)
+                        HStack(spacing: 6) {
+                            Text("Password")
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 6)
+                            Text(revealSavedPassword ? creds.password : "••••••••••••")
+                                .font(.system(.callout, design: .monospaced))
+                                .textSelection(.enabled)
+                            Button {
+                                revealSavedPassword.toggle()
+                            } label: {
+                                Image(systemName: revealSavedPassword ? "eye.slash" : "eye")
+                            }
+                            .buttonStyle(.borderless)
+                            .help(revealSavedPassword ? "Hide password" : "Reveal password")
+                            Button {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(creds.password, forType: .string)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Copy password")
+                        }
+                    }
                 }
             }
 
@@ -683,12 +757,15 @@ struct VMOverviewView: View {
         switch vmInstance.state {
         case .stopped: return "Start"
         case .paused: return "Resume"
-        case .running: return "Open Display"
+        case .running: return vmInstance.prefersConsoleWindow ? "Open Console" : "Open Display"
         }
     }
 
     private var primaryIcon: String {
-        vmInstance.state == .running ? "macwindow" : "play.fill"
+        if vmInstance.state == .running {
+            return vmInstance.prefersConsoleWindow ? "terminal" : "macwindow"
+        }
+        return "play.fill"
     }
 
     private var memoryText: String {
@@ -766,10 +843,90 @@ struct VMOverviewView: View {
             } else if vmInstance.state == .paused {
                 vmInstance.resume()
             }
-            openWindow(id: "vm-display", value: vmInstance.id)
+            let windowID = CreateVMView.preferredWindowID(
+                isTerminalOnly: vmInstance.prefersConsoleWindow
+            )
+            openWindow(id: windowID, value: vmInstance.id)
         } catch {
             startError = error.localizedDescription
         }
+    }
+
+    private func ejectOpticalMedia() {
+        do {
+            try vmManager.updateISO(vmInstance, path: nil)
+            mediaNotice = "Ejected optical media."
+        } catch {
+            startError = error.localizedDescription
+        }
+    }
+
+    private func ejectCloudInitSeed() {
+        do {
+            try vmManager.ejectCloudInitSeed(for: vmInstance)
+            mediaNotice = "Ejected and removed cloud-init seed ISO."
+        } catch {
+            startError = error.localizedDescription
+        }
+    }
+
+    private func mountGuestTools() {
+        do {
+            _ = try vmManager.mountGuestToolsISO(for: vmInstance)
+            mediaNotice =
+                "Mounted BOBRVM_TOOLS ISO. In guest: sudo mount -o ro /dev/vdb /mnt && sudo sh /mnt/install-guest-tools.sh"
+        } catch {
+            startError = error.localizedDescription
+        }
+    }
+}
+
+@MainActor
+private enum VMDeleteConfirmation {
+    static func present(for vm: VMInstance, vmManager: VMManager) {
+        let managedArtifacts = vmManager.managedDiskArtifacts(for: vm)
+        let totalAllocatedBytes: Int64 = managedArtifacts.reduce(0) { acc, url in
+            let values = try? url.resourceValues(forKeys: [.totalFileAllocatedSizeKey, .fileSizeKey])
+            return acc + Int64(values?.totalFileAllocatedSize ?? values?.fileSize ?? 0)
+        }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Delete \"\(vm.name)\"?"
+
+        let stopPrefix = vm.state == .stopped ? "" : "The virtual machine will be stopped. "
+        if managedArtifacts.isEmpty {
+            alert.informativeText =
+                stopPrefix
+                + "The saved configuration and snapshots will be removed. External disk images remain untouched."
+        } else {
+            alert.informativeText =
+                stopPrefix
+                + "The saved configuration, snapshots, and any generated seed ISOs will be removed."
+        }
+
+        var deleteDisksCheckbox: NSButton?
+        if !managedArtifacts.isEmpty {
+            let sizeText = ByteFormatting.formatBytes(totalAllocatedBytes)
+            let checkbox = NSButton(
+                checkboxWithTitle: "Also delete virtual disk and firmware files (\(sizeText))",
+                target: nil,
+                action: nil
+            )
+            checkbox.state = .on
+            alert.accessoryView = checkbox
+            deleteDisksCheckbox = checkbox
+        }
+
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons[0].hasDestructiveAction = true
+        alert.buttons[1].keyEquivalent = "\r"
+        alert.buttons[0].keyEquivalent = ""
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let shouldDeleteDisks = deleteDisksCheckbox?.state == .on
+        Task { await vmManager.deleteVM(vm, deleteDiskFiles: shouldDeleteDisks) }
     }
 }
 
