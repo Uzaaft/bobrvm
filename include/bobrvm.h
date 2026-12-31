@@ -291,6 +291,30 @@ bobrvm_error_e bobrvm_disk_grow_raw(const char* path, uint64_t size_bytes);
 
 bobrvm_error_e bobrvm_disk_logical_size(const char* path, uint64_t* out_size_bytes);
 
+typedef struct {
+    char kernel_path[1024];
+    char initrd_path[1024];
+    char cmdline[1024];
+    uint64_t kernel_size_bytes;
+    uint64_t initrd_size_bytes;
+    uint32_t boot_partition_index;
+    bool has_initrd;
+} bobrvm_linux_boot_info_s;
+
+/**
+ * Inspect a raw ARM64 Linux disk image (GPT + ext4/FAT + BLS), extract and
+ * decompress its kernel Image and initrd into output_dir, and populate
+ * out_info with the extracted paths and tuned fast-boot cmdline.
+ * Returns BOBRVM_ERROR_UNSUPPORTED_FORMAT when the image layout is not
+ * supported for direct-kernel boot (caller should fall back to UEFI).
+ */
+bobrvm_error_e bobrvm_extract_linux_boot(
+    const char* raw_disk_path,
+    const char* output_dir,
+    const char* file_prefix,
+    bobrvm_linux_boot_info_s* out_info
+);
+
 /** Sanitize a VM name for use as a filename without allocating. */
 bobrvm_error_e bobrvm_filename_sanitize(
     const char* input,

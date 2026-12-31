@@ -11,6 +11,7 @@ const disk = lib.disk;
 const macos_runtime = lib.runtime.macos;
 const linux_gui_vz = lib.runtime.linux_gui_vz;
 const Inventory = @import("inventory.zig");
+const boot_extract = @import("cli/boot_extract.zig");
 
 const log = std.log.scoped(.main);
 
@@ -149,6 +150,53 @@ pub export fn bobrvm_disk_logical_size(
     const out = out_size_bytes orelse return 1;
     out.* = disk.logicalSize(std.mem.span(path_ptr)) catch |err| return diskErrorCode(err);
     return 0;
+}
+
+pub export fn bobrvm_extract_linux_boot(
+    raw_disk_path: ?[*:0]const u8,
+    output_dir: ?[*:0]const u8,
+    file_prefix: ?[*:0]const u8,
+    out_info: ?*boot_extract.CLinuxBootInfo,
+) c_int {
+    const disk_ptr = raw_disk_path orelse return 1;
+    const out_dir_ptr = output_dir orelse return 1;
+    const info = out_info orelse return 1;
+
+    const disk_slice = std.mem.span(disk_ptr);
+    const out_dir_slice = std.mem.span(out_dir_ptr);
+    const prefix_slice = if (file_prefix) |p| std.mem.span(p) else "";
+    if (disk_slice.len == 0 or out_dir_slice.len == 0) return 1;
+
+    var extracted = boot_extract.extractFromRawImage(std.heap.c_allocator, disk_slice, .{
+        .output_dir = out_dir_slice,
+        .file_prefix = prefix_slice,
+        .overwrite = true,
+    }) catch |err| return switch (err) {
+        error.InvalidPath => 1,
+        error.OutOfMemory => 2,
+        error.UnsupportedLayout, error.InvalidKernelImage, error.DecompressionFailed => 12,
+        else => 9,
+    };
+    defer extracted.deinit(std.heap.c_allocator);
+
+    info.* = .{};
+    if (!copyCString(&info.kernel_path, extracted.kernel_path)) return 1;
+    if (extracted.initrd_path) |ip| {
+        if (!copyCString(&info.initrd_path, ip)) return 1;
+        info.has_initrd = true;
+    }
+    if (!copyCString(&info.cmdline, extracted.cmdline)) return 1;
+    info.kernel_size_bytes = extracted.kernel_size_bytes;
+    info.initrd_size_bytes = extracted.initrd_size_bytes;
+    info.boot_partition_index = extracted.boot_partition_index;
+    return 0;
+}
+
+fn copyCString(dst: []u8, src: []const u8) bool {
+    if (src.len + 1 > dst.len) return false;
+    @memcpy(dst[0..src.len], src);
+    dst[src.len] = 0;
+    return true;
 }
 
 pub export fn bobrvm_filename_sanitize(

@@ -122,11 +122,18 @@ static void test_filename_sanitization(void) {
 
 static void test_disk_errors(void) {
     uint64_t size = 0;
+    bobrvm_linux_boot_info_s boot_info = {0};
 
     assert(bobrvm_disk_create_sparse(NULL, 4096) == BOBRVM_ERROR_INVALID_ARGUMENT);
     assert(bobrvm_disk_grow_raw(NULL, 4096) == BOBRVM_ERROR_INVALID_ARGUMENT);
     assert(bobrvm_disk_logical_size(NULL, &size) == BOBRVM_ERROR_INVALID_ARGUMENT);
     assert(bobrvm_disk_logical_size("/missing", NULL) == BOBRVM_ERROR_INVALID_ARGUMENT);
+    assert(bobrvm_extract_linux_boot(NULL, "/tmp", NULL, &boot_info) ==
+           BOBRVM_ERROR_INVALID_ARGUMENT);
+    assert(bobrvm_extract_linux_boot("/tmp/x.raw", NULL, NULL, &boot_info) ==
+           BOBRVM_ERROR_INVALID_ARGUMENT);
+    assert(bobrvm_extract_linux_boot("/tmp/x.raw", "/tmp", NULL, NULL) ==
+           BOBRVM_ERROR_INVALID_ARGUMENT);
 }
 
 static void test_disk_operations(void) {
@@ -151,6 +158,11 @@ static void test_disk_operations(void) {
     assert(size == 8192);
     assert(bobrvm_disk_grow_raw(path, 4096) == BOBRVM_ERROR_CANNOT_SHRINK);
     assert(bobrvm_disk_grow_raw(unsupported, 4096) == BOBRVM_ERROR_UNSUPPORTED_FORMAT);
+    {
+        bobrvm_linux_boot_info_s boot_info = {0};
+        assert(bobrvm_extract_linux_boot(path, directory, NULL, &boot_info) ==
+               BOBRVM_ERROR_UNSUPPORTED_FORMAT);
+    }
 
     assert(unlink(path) == 0);
     assert(rmdir(directory) == 0);
