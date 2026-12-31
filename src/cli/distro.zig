@@ -454,7 +454,11 @@ pub fn verifyFileChecksum(
 
 /// Download (resumable over HTTPS) and verify a distro image into the local cache.
 /// Returns an owned path to the cached file.
-pub fn ensureCachedImage(alloc: Allocator, spec: ImageSpec) ![]u8 {
+pub fn ensureCachedImage(
+    alloc: Allocator,
+    spec: ImageSpec,
+    environ: std.process.Environ,
+) ![]u8 {
     if (!std.mem.startsWith(u8, spec.url, "https://")) return error.InsecureUrl;
 
     const cache_dir = try imageCacheDir(alloc);
@@ -471,7 +475,7 @@ pub fn ensureCachedImage(alloc: Allocator, spec: ImageSpec) ![]u8 {
 
     // Support directory-index distros like Archboot latest/iso/.
     if (std.mem.endsWith(u8, spec.url, "/")) {
-        const listing = try fetchHttpsText(alloc, spec.url);
+        const listing = try fetchHttpsText(alloc, environ, spec.url);
         defer alloc.free(listing);
         const match = findLatestIsoHref(listing) orelse return error.DirectoryResolveFailed;
         const base = std.fs.path.basename(match);
@@ -493,12 +497,12 @@ pub fn ensureCachedImage(alloc: Allocator, spec: ImageSpec) ![]u8 {
     defer alloc.free(part_path);
 
     log.info("downloading {s} -> {s}", .{ effective_url, dest_path });
-    try runCurlDownload(alloc, effective_url, part_path);
+    try runCurlDownload(alloc, environ, effective_url, part_path);
 
     if (spec.checksum_url) |cs_url| {
         if (spec.checksum_algo != .none) {
             log.info("verifying {s} checksum...", .{@tagName(spec.checksum_algo)});
-            const manifest = try fetchHttpsText(alloc, cs_url);
+            const manifest = try fetchHttpsText(alloc, environ, cs_url);
             defer alloc.free(manifest);
             const expected = parseChecksumManifest(
                 manifest,
@@ -606,8 +610,16 @@ pub fn findLatestIsoHref(html: []const u8) ?[]const u8 {
     return null;
 }
 
-fn runCurlDownload(alloc: Allocator, url: []const u8, output_path: []const u8) !void {
-    _ = alloc;
+fn runCurlDownload(
+    alloc: Allocator,
+    environ: std.process.Environ,
+    url: []const u8,
+    output_path: []const u8,
+) !void {
+    var io_impl = std.Io.Threaded.init(alloc, .{ .environ = environ });
+    defer io_impl.deinit();
+    const io = io_impl.io();
+
     const argv = [_][]const u8{
         "curl",
         "--fail",
@@ -623,22 +635,31 @@ fn runCurlDownload(alloc: Allocator, url: []const u8, output_path: []const u8) !
         output_path,
         url,
     };
-    var child = try std.process.spawn(global.io(), .{
+    var child = try std.process.spawn(io, .{
         .argv = &argv,
         .stdin = .ignore,
         .stdout = .inherit,
         .stderr = .inherit,
     });
-    const term = try child.wait(global.io());
+    const term = try child.wait(io);
     switch (term) {
         .exited => |code| if (code != 0) return error.DownloadFailed,
         else => return error.DownloadFailed,
     }
 }
 
-fn fetchHttpsText(alloc: Allocator, url: []const u8) ![]u8 {
+fn fetchHttpsText(
+    alloc: Allocator,
+    environ: std.process.Environ,
+    url: []const u8,
+) ![]u8 {
     if (!std.mem.startsWith(u8, url, "https://")) return error.InsecureUrl;
-    const result = try std.process.run(alloc, global.io(), .{
+
+    var io_impl = std.Io.Threaded.init(alloc, .{ .environ = environ });
+    defer io_impl.deinit();
+    const io = io_impl.io();
+
+    const result = try std.process.run(alloc, io, .{
         .argv = &.{
             "curl",
             "--silent",

@@ -93,7 +93,7 @@ pub fn dispatch(alloc: Allocator, minimal: std.process.Init.Minimal) !void {
         .status => try executeCtlVerb(alloc, .status, &args),
         .halt => try executeCtlVerb(alloc, .halt, &args),
         .suspend_vm => try executeCtlVerb(alloc, .@"suspend", &args),
-        .create => try create.execute(alloc, &args),
+        .create => try create.execute(alloc, &args, minimal.environ),
         .list => try list.execute(alloc, &args),
         .info => try start.executeInfo(alloc, &args),
         .start => try start.execute(alloc, &args),

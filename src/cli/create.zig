@@ -182,7 +182,11 @@ pub fn parseArgs(alloc: Allocator, args: anytype) !?ParsedArgs {
     return parsed;
 }
 
-pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
+pub fn execute(
+    alloc: Allocator,
+    args: *std.process.Args.Iterator,
+    environ: std.process.Environ,
+) !void {
     const parsed = (parseArgs(alloc, args) catch |err| {
         if (err == error.MissingName) printHelpTo(std.posix.STDERR_FILENO);
         return err;
@@ -211,7 +215,7 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
     if (parsed.distro_name) |dname| {
         const d = distro.find(dname) orelse return error.UnknownDistro;
         const mode = parsed.distro_mode orelse d.defaultMode();
-        const result = try provisionDistro(arena, vm_name, d, mode, parsed, &config);
+        const result = try provisionDistro(arena, vm_name, d, mode, parsed, environ, &config);
         provisioned_mode = mode;
         provisioned_distro_id = d.id;
         provisioned_user = result.username;
@@ -315,6 +319,7 @@ fn provisionDistro(
     d: *const distro.Distro,
     mode: distro.Mode,
     parsed: ParsedArgs,
+    environ: std.process.Environ,
     config: *Config,
 ) !ProvisionResult {
     const spec = d.imageForMode(mode) orelse return error.UnsupportedDistroMode;
@@ -345,7 +350,7 @@ fn provisionDistro(
     else
         try std.fmt.allocPrint(arena, "{s}/{s}.raw", .{ disks_dir, vm_name });
 
-    const cached_image = try distro.ensureCachedImage(arena, spec);
+    const cached_image = try distro.ensureCachedImage(arena, spec, environ);
 
     var result = ProvisionResult{};
     switch (mode) {
