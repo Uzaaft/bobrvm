@@ -29,6 +29,7 @@ pub const CapType = enum(u8) {
     isr_cfg = 3,
     device_cfg = 4,
     pci_cfg = 5,
+    shared_memory_cfg = 8,
 };
 
 /// Virtio PCI capability structure (16 bytes).
@@ -48,6 +49,14 @@ pub const VirtioPciCap = extern struct {
 pub const VirtioPciNotifyCap = extern struct {
     cap: VirtioPciCap,
     notify_off_multiplier: u32 = 0,
+};
+
+/// Virtio PCI 64-bit capability structure for shared memory regions (24 bytes,
+/// virtio 1.2 section 4.1.4.7).
+pub const VirtioPciCap64 = extern struct {
+    cap: VirtioPciCap,
+    offset_hi: u32 = 0,
+    length_hi: u32 = 0,
 };
 
 /// Common configuration structure offsets.
@@ -87,6 +96,13 @@ pub const BAR_DEVICE_CFG_SIZE: u32 = 0x100; // 256 bytes for device config
 
 /// Total BAR0 size (4KB minimum for PCI).
 pub const BAR0_SIZE: u32 = 0x1000;
+/// BAR index for the optional 64-bit shared-memory BAR (uses BAR4 + BAR5).
+pub const SHM_BAR_INDEX: u8 = 4;
+pub const BAR4_CONFIG_OFFSET: u8 = 0x20;
+pub const BAR5_CONFIG_OFFSET: u8 = 0x24;
+/// 64-bit prefetchable memory BAR flags: type=10b (64-bit) | prefetchable=1.
+pub const BAR_TYPE_64BIT_PREFETCH: u32 = 0x0C;
+const shm_bar_min_size: u64 = 0x4000;
 const pci_vendor_id: u16 = 0x1AF4;
 const pci_device_id_modern_base: u16 = 0x1040;
 const pci_subsystem_id_modern_base: u16 = 0x0040;
@@ -579,6 +595,15 @@ pub const VirtioPciDevice = struct {
     /// BAR0 address (assigned by OS/firmware).
     bar0_addr: u32,
 
+    /// Optional shared-memory region exposed via VIRTIO_PCI_CAP_SHARED_MEMORY_CFG
+    /// and a 64-bit prefetchable BAR at BAR4/BAR5.
+    shm_id: u8 = 0,
+    shm_size: u64 = 0,
+    bar4_size: u64 = 0,
+    bar4_addr: u64 = 0,
+    bar4_callback: ?*const fn (addr: u64, userdata: ?*anyopaque) void = null,
+    bar4_userdata: ?*anyopaque = null,
+
     const AllocationLayout = struct {
         transport_offset: usize,
         transport: VirtioPciTransport.AllocationLayout,
@@ -715,8 +740,74 @@ pub const VirtioPciDevice = struct {
         // ISR status capability
         cap_offset = self.addCapability(cap_offset, .isr_cfg, BAR_ISR_OFFSET, BAR_ISR_SIZE, false);
 
-        // Device-specific configuration capability (last in chain, next=0)
-        _ = self.addCapability(cap_offset, .device_cfg, BAR_DEVICE_CFG_OFFSET, @intCast(self.transport.device_config.len), true);
+        const has_shm = self.shm_size != 0;
+        // Device-specific configuration capability
+        cap_offset = self.addCapability(
+            cap_offset,
+            .device_cfg,
+            BAR_DEVICE_CFG_OFFSET,
+            @intCast(self.transport.device_config.len),
+            !has_shm,
+        );
+
+        if (has_shm) {
+            _ = self.addSharedMemoryCapability(cap_offset, self.shm_id, self.shm_size);
+        }
+    }
+
+    fn addSharedMemoryCapability(self: *VirtioPciDevice, offset: u8, shm_id: u8, length: u64) u8 {
+        const cap_len: u8 = @sizeOf(VirtioPciCap64);
+        assert(cap_len == 24);
+        self.config[offset + 0] = PCI_CAP_ID_VNDR;
+        self.config[offset + 1] = 0; // end of capability chain
+        self.config[offset + 2] = cap_len;
+        self.config[offset + 3] = @backingInt(CapType.shared_memory_cfg);
+        self.config[offset + 4] = SHM_BAR_INDEX;
+        self.config[offset + 5] = shm_id;
+        self.config[offset + 6] = 0;
+        self.config[offset + 7] = 0;
+        self.setConfigU32At(offset + 8, 0); // offset_lo
+        self.setConfigU32At(offset + 12, @truncate(length)); // length_lo
+        self.setConfigU32At(offset + 16, 0); // offset_hi
+        self.setConfigU32At(offset + 20, @truncate(length >> 32)); // length_hi
+        return offset + cap_len;
+    }
+
+    /// Expose a virtio shared memory region (e.g. VIRTIO_GPU_SHM_ID_HOST_VISIBLE = 1)
+    /// via VIRTIO_PCI_CAP_SHARED_MEMORY_CFG backed by a 64-bit prefetchable BAR at BAR4/BAR5.
+    pub fn setShmRegion(self: *VirtioPciDevice, shm_id: u8, size: u64, initial_bar_addr: u64) void {
+        assert(size > 0);
+        const min_size = @max(size, shm_bar_min_size);
+        const bar_size = std.math.ceilPowerOfTwo(u64, min_size) catch unreachable;
+        const mask64 = ~(bar_size - 1);
+        const aligned_addr = initial_bar_addr & mask64;
+
+        self.shm_id = shm_id;
+        self.shm_size = size;
+        self.bar4_size = bar_size;
+        self.bar4_addr = aligned_addr;
+
+        self.setConfigU32(
+            BAR4_CONFIG_OFFSET,
+            (@as(u32, @truncate(aligned_addr)) & ~@as(u32, 0xF)) | BAR_TYPE_64BIT_PREFETCH,
+        );
+        self.setConfigU32(BAR5_CONFIG_OFFSET, @truncate(aligned_addr >> 32));
+        self.buildCapabilities();
+    }
+
+    /// Register a callback invoked whenever firmware/OS assigns or relocates BAR4/BAR5.
+    pub fn setBar4Callback(
+        self: *VirtioPciDevice,
+        callback: *const fn (addr: u64, userdata: ?*anyopaque) void,
+        userdata: ?*anyopaque,
+    ) void {
+        self.bar4_callback = callback;
+        self.bar4_userdata = userdata;
+    }
+
+    /// Get the currently assigned 64-bit BAR4 address (0 if no SHM region).
+    pub fn getBar4Addr(self: *const VirtioPciDevice) u64 {
+        return self.bar4_addr;
     }
 
     fn addCapability(self: *VirtioPciDevice, offset: u8, cap_type: CapType, bar_offset: u32, length: u32, is_last: bool) u8 {
@@ -777,6 +868,10 @@ pub const VirtioPciDevice = struct {
         assert(size == 1 or size == 2 or size == 4);
         if (@as(usize, offset) + size > self.config.len) return;
 
+        if (self.bar4_size != 0) {
+            if (self.writeBar4Config(offset, size, value)) return;
+        }
+
         switch (config_policy.writeType0(&self.config, offset, size, value)) {
             .none => {},
             .bar0_probe => log.debug("BAR0 sizing: returning 0xFFFFF000 (4KB)", .{}),
@@ -788,6 +883,56 @@ pub const VirtioPciDevice = struct {
                 );
             },
         }
+    }
+
+    fn writeBar4Config(self: *VirtioPciDevice, offset: u12, size: u8, value: u64) bool {
+        const start: usize = offset;
+        const end: usize = start + size;
+        if (end <= BAR4_CONFIG_OFFSET or start >= BAR5_CONFIG_OFFSET + 4) return false;
+
+        const mask64 = ~(self.bar4_size - 1);
+        const mask_lo: u32 = @truncate(mask64);
+        const mask_hi: u32 = @truncate(mask64 >> 32);
+
+        if (offset == BAR4_CONFIG_OFFSET and size == 4 and
+            @as(u32, @truncate(value)) == std.math.maxInt(u32))
+        {
+            self.setConfigU32(
+                BAR4_CONFIG_OFFSET,
+                (mask_lo & ~@as(u32, 0xF)) | BAR_TYPE_64BIT_PREFETCH,
+            );
+            log.debug("device {} BAR4 low sizing: 0x{x}", .{ self.transport.device_id, mask_lo });
+            return true;
+        }
+        if (offset == BAR5_CONFIG_OFFSET and size == 4 and
+            @as(u32, @truncate(value)) == std.math.maxInt(u32))
+        {
+            self.setConfigU32(BAR5_CONFIG_OFFSET, mask_hi);
+            log.debug("device {} BAR5 high sizing: 0x{x}", .{ self.transport.device_id, mask_hi });
+            return true;
+        }
+
+        for (0..size) |index| {
+            const byte_offset = start + index;
+            if (byte_offset >= BAR4_CONFIG_OFFSET and byte_offset < BAR5_CONFIG_OFFSET + 4) {
+                self.config[byte_offset] = @truncate(value >> @intCast(index * 8));
+            }
+        }
+        const raw_lo: u32 = @truncate(self.readConfig(BAR4_CONFIG_OFFSET, 4));
+        const raw_hi: u32 = @truncate(self.readConfig(BAR5_CONFIG_OFFSET, 4));
+        const assigned_lo = (raw_lo & mask_lo) & ~@as(u32, 0xF);
+        const assigned_hi = raw_hi & mask_hi;
+        self.setConfigU32(BAR4_CONFIG_OFFSET, assigned_lo | BAR_TYPE_64BIT_PREFETCH);
+        self.setConfigU32(BAR5_CONFIG_OFFSET, assigned_hi);
+        self.bar4_addr = (@as(u64, assigned_hi) << 32) | assigned_lo;
+        log.debug(
+            "device {} BAR4/5 assigned to 0x{x}",
+            .{ self.transport.device_id, self.bar4_addr },
+        );
+        if (self.bar4_callback) |cb| {
+            cb(self.bar4_addr, self.bar4_userdata);
+        }
+        return start >= BAR4_CONFIG_OFFSET and end <= BAR5_CONFIG_OFFSET + 4;
     }
 
     /// Read from BAR0 MMIO region.
@@ -1070,4 +1215,74 @@ test "VirtioPciDevice BAR sizing" {
     // Read back should show size mask
     const bar0 = dev.readConfig(0x10, 4);
     try std.testing.expectEqual(@as(u64, 0xFFFFF000), bar0);
+}
+
+test "VirtioPciDevice SHM capability and 64-bit BAR4/5 sizing and relocation" {
+    const State = struct {
+        last_addr: u64 = 0,
+        calls: usize = 0,
+
+        fn onBar4(addr: u64, userdata: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(userdata));
+            self.last_addr = addr;
+            self.calls += 1;
+        }
+    };
+
+    const dev = try VirtioPciDevice.init(std.testing.allocator, 16, 0, 2, 16);
+    defer dev.deinit();
+
+    const shm_size: u64 = 512 * 1024 * 1024; // 512 MiB
+    const initial_base: u64 = 0x1_8000_0000;
+    dev.setShmRegion(1, shm_size, initial_base);
+
+    var state = State{};
+    dev.setBar4Callback(State.onBar4, &state);
+
+    // Walk PCI capability chain to find VIRTIO_PCI_CAP_SHARED_MEMORY_CFG (type 8).
+    var ptr: u8 = @truncate(dev.readConfig(0x34, 1));
+    var found_shm = false;
+    while (ptr != 0) {
+        const cap_vndr: u8 = @truncate(dev.readConfig(ptr, 1));
+        const cap_next: u8 = @truncate(dev.readConfig(ptr + 1, 1));
+        const cap_len: u8 = @truncate(dev.readConfig(ptr + 2, 1));
+        const cfg_type: u8 = @truncate(dev.readConfig(ptr + 3, 1));
+        try std.testing.expectEqual(PCI_CAP_ID_VNDR, cap_vndr);
+        if (cfg_type == @backingInt(CapType.shared_memory_cfg)) {
+            found_shm = true;
+            try std.testing.expectEqual(@as(u8, 24), cap_len);
+            try std.testing.expectEqual(SHM_BAR_INDEX, @as(u8, @truncate(dev.readConfig(ptr + 4, 1))));
+            try std.testing.expectEqual(@as(u8, 1), @as(u8, @truncate(dev.readConfig(ptr + 5, 1))));
+            const off_lo: u64 = dev.readConfig(ptr + 8, 4);
+            const len_lo: u64 = dev.readConfig(ptr + 12, 4);
+            const off_hi: u64 = dev.readConfig(ptr + 16, 4);
+            const len_hi: u64 = dev.readConfig(ptr + 20, 4);
+            try std.testing.expectEqual(@as(u64, 0), off_lo | (off_hi << 32));
+            try std.testing.expectEqual(shm_size, len_lo | (len_hi << 32));
+        }
+        ptr = cap_next;
+    }
+    try std.testing.expect(found_shm);
+
+    // Initial BAR4/BAR5 reads back 64-bit prefetchable type bits + initial address.
+    try std.testing.expectEqual(@as(u64, 0x8000_000C), dev.readConfig(BAR4_CONFIG_OFFSET, 4));
+    try std.testing.expectEqual(@as(u64, 0x0000_0001), dev.readConfig(BAR5_CONFIG_OFFSET, 4));
+    try std.testing.expectEqual(initial_base, dev.getBar4Addr());
+
+    // Size probe on BAR4/BAR5 must return 512 MiB mask without altering bar4_addr.
+    dev.writeConfig(BAR4_CONFIG_OFFSET, 4, 0xFFFF_FFFF);
+    dev.writeConfig(BAR5_CONFIG_OFFSET, 4, 0xFFFF_FFFF);
+    try std.testing.expectEqual(@as(u64, 0xE000_000C), dev.readConfig(BAR4_CONFIG_OFFSET, 4));
+    try std.testing.expectEqual(@as(u64, 0xFFFF_FFFF), dev.readConfig(BAR5_CONFIG_OFFSET, 4));
+    try std.testing.expectEqual(initial_base, dev.getBar4Addr());
+    try std.testing.expectEqual(@as(usize, 0), state.calls);
+
+    // OS relocates BAR4/BAR5 to 0x2_4000_0000 (aligned to 512 MiB -> 0x2_4000_0000).
+    dev.writeConfig(BAR4_CONFIG_OFFSET, 4, 0x4000_0000);
+    dev.writeConfig(BAR5_CONFIG_OFFSET, 4, 0x0000_0002);
+    try std.testing.expectEqual(@as(u64, 0x2_4000_0000), dev.getBar4Addr());
+    try std.testing.expectEqual(@as(u64, 0x4000_000C), dev.readConfig(BAR4_CONFIG_OFFSET, 4));
+    try std.testing.expectEqual(@as(u64, 0x0000_0002), dev.readConfig(BAR5_CONFIG_OFFSET, 4));
+    try std.testing.expectEqual(@as(u64, 0x2_4000_0000), state.last_addr);
+    try std.testing.expect(state.calls >= 1);
 }

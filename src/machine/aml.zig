@@ -348,6 +348,24 @@ pub const Resource = struct {
         try aml.appendInt(u32, length);
     }
 
+    /// QWordMemory(ResourceProducer, PosDecode, MinFixed, MaxFixed,
+    /// Cacheable/NonCacheable, ReadWrite, ...) with a CPU-side translation offset.
+    pub fn qwordMemory(
+        aml: *Aml,
+        min: u64,
+        length: u64,
+        translation: u64,
+        cacheable: bool,
+    ) Error!void {
+        const type_flags: u8 = if (cacheable) 0x03 else 0x01;
+        try aml.raw(&.{ 0x8A, 0x2B, 0x00, 0x00, GENERAL_FLAGS_PRODUCER_FIXED, type_flags });
+        try aml.appendInt(u64, 0);
+        try aml.appendInt(u64, min);
+        try aml.appendInt(u64, min + length - 1);
+        try aml.appendInt(u64, translation);
+        try aml.appendInt(u64, length);
+    }
+
     /// QWordMemory(ResourceConsumer, PosDecode, MinFixed, MaxFixed,
     /// NonCacheable, ReadWrite, ...) — a fixed reservation such as ECAM.
     pub fn qwordMemoryConsumer(aml: *Aml, min: u64, length: u64) Error!void {

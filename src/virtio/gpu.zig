@@ -966,6 +966,14 @@ pub const Gpu = struct {
         self.transport.setShmRegion(1, base, size);
     }
 
+    /// Update the guest physical base of the host-visible SHM window when
+    /// firmware or the guest OS relocates the virtio-pci 64-bit SHM BAR.
+    pub fn updateHostVisibleBase(self: *Gpu, base: u64) void {
+        if (self.host_visible_size == 0) return;
+        self.host_visible_base = base;
+        self.transport.setShmRegion(1, base, self.host_visible_size);
+    }
+
     /// Set frame ready callback.
     pub fn setFrameCallback(self: *Gpu, frame_ready: FrameReady) void {
         self.frame_ready = frame_ready;

@@ -172,6 +172,18 @@ pub const MemoryLayout = struct {
     pub const PCI_IO_BASE: u64 = PCI_MMIO_BASE + PCI_MMIO_SIZE;
     pub const PCI_IO_SIZE: u64 = 0x1_0000;
 
+    /// PCIe 64-bit prefetchable MMIO aperture size (for large SHM BARs such as
+    /// virtio-gpu host-visible memory).
+    pub const PCI_MMIO64_SIZE: u64 = 4 * 1024 * 1024 * 1024; // 4GB
+
+    /// 64-bit PCI MMIO base above guest RAM, aligned to 2 GiB so even a max-sized
+    /// 2 GiB GPU SHM BAR aligns cleanly at the start of the window.
+    pub fn pciMmio64Base(ram_size: u64) u64 {
+        const gb: u64 = 1 << 30;
+        const align_bytes: u64 = 2 * gb;
+        return std.mem.alignForward(u64, RAM_BASE + ram_size + gb, align_bytes);
+    }
+
     /// RAM starts at 1GB
     pub const RAM_BASE: u64 = 0x4000_0000;
 
@@ -3703,6 +3715,8 @@ pub const Machine = struct {
             .ecam_size = MemoryLayout.ECAM_SIZE,
             .pci_mmio_base = MemoryLayout.PCI_MMIO_BASE,
             .pci_mmio_size = MemoryLayout.PCI_MMIO_SIZE,
+            .pci_mmio64_base = MemoryLayout.pciMmio64Base(self.config.ram_size),
+            .pci_mmio64_size = MemoryLayout.PCI_MMIO64_SIZE,
             .pci_io_base = MemoryLayout.PCI_IO_BASE,
             .pci_io_size = MemoryLayout.PCI_IO_SIZE,
             .pci_intx_gsiv_base = 32 + 48,
@@ -3859,6 +3873,8 @@ pub const Machine = struct {
             .pcie_ecam_size = MemoryLayout.ECAM_SIZE,
             .pcie_mmio_base = MemoryLayout.PCI_MMIO_BASE,
             .pcie_mmio_size = MemoryLayout.PCI_MMIO_SIZE,
+            .pcie_mmio64_base = MemoryLayout.pciMmio64Base(self.config.ram_size),
+            .pcie_mmio64_size = MemoryLayout.PCI_MMIO64_SIZE,
             .pcie_io_base = MemoryLayout.PCI_IO_BASE,
             .pcie_io_size = MemoryLayout.PCI_IO_SIZE,
             .fw_cfg_base = MemoryLayout.FW_CFG_BASE,
@@ -4048,8 +4064,7 @@ pub const Machine = struct {
             // presence makes the guest kernel set VIRTGPU_PARAM_HOST_VISIBLE.
             if (self.config.enable_virgl) {
                 if (self.hv_vm) |vm| {
-                    const gb: u64 = 1 << 30;
-                    const hv_base = std.mem.alignForward(u64, MemoryLayout.RAM_BASE + self.config.ram_size + gb, gb);
+                    const hv_base = MemoryLayout.pciMmio64Base(self.config.ram_size);
                     self.gpu.?.setHostVisible(
                         hv_base,
                         self.config.gpu_memory_bytes,
@@ -4844,13 +4859,31 @@ pub const Machine = struct {
         self.pci_gpu.?.bar0_addr = bar0_addr;
         self.pci_gpu.?.transport.setDeviceConfig(std.mem.asBytes(&gpu_dev.config));
         self.pci_gpu.?.transport.setNotifyCallback(pciGpuNotify, self);
+        if (gpu_dev.host_visible_size > 0) {
+            // Expose VIRTIO_GPU_SHM_ID_HOST_VISIBLE (1) over PCI BAR4/BAR5 so
+            // UEFI guests discover VIRTGPU_PARAM_HOST_VISIBLE for Venus.
+            self.pci_gpu.?.setShmRegion(1, gpu_dev.host_visible_size, gpu_dev.host_visible_base);
+            self.pci_gpu.?.setBar4Callback(pciGpuShmBarAssigned, self);
+        }
         gpu_dev.transport.setIrqCallback(
             virtio.mmio.Irq.initRaw(pciGpuBackendIrq, self),
         );
 
         const ecam_dev = pci.PciDevice{ .config = self.pci_gpu.?.config, .present = true };
         try self.ecam_host.?.addDevice(2, 0, ecam_dev);
-        log.info("initialized virtio-pci-gpu at PCI 00:02.0, BAR0=0x{x}", .{bar0_addr});
+        log.info("initialized virtio-pci-gpu at PCI 00:02.0, BAR0=0x{x} SHM=0x{x} ({}MB)", .{
+            bar0_addr,
+            self.pci_gpu.?.getBar4Addr(),
+            gpu_dev.host_visible_size / (1024 * 1024),
+        });
+    }
+
+    fn pciGpuShmBarAssigned(addr: u64, userdata: ?*anyopaque) void {
+        const self: *Machine = @ptrCast(@alignCast(userdata));
+        if (addr == 0) return;
+        if (self.gpu) |gpu_dev| {
+            gpu_dev.updateHostVisibleBase(addr);
+        }
     }
 
     fn pciBlockNotify(queue_idx: u32, userdata: ?*anyopaque) void {
@@ -5169,6 +5202,9 @@ pub const Machine = struct {
                     var end = std.mem.alignForward(usize, write_end, 4);
                     if (ecam_addr.reg < 0x14 and write_end > 0x10) {
                         end = @max(end, 0x14);
+                    }
+                    if (ecam_addr.reg < 0x28 and write_end > 0x20) {
+                        end = @max(end, 0x28);
                     }
                     const cfg = device.configBytes();
                     ecam.updateConfigRange(

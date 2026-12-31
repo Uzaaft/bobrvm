@@ -31,6 +31,9 @@ pub const Layout = struct {
     ecam_size: u64,
     pci_mmio_base: u64,
     pci_mmio_size: u64,
+    /// Optional 64-bit prefetchable PCI MMIO aperture for large BARs (e.g. GPU SHM).
+    pci_mmio64_base: u64 = 0,
+    pci_mmio64_size: u64 = 0,
     pci_io_base: u64,
     pci_io_size: u64,
     /// GSIV of slot 0 INTA#; slot s pin p routes to base + (s + p) % 4.
@@ -420,6 +423,9 @@ fn appendPciHostBridge(sb: *Aml, layout: Layout) Error!void {
     defer crs.deinit();
     try Aml.Resource.wordBusNumber(&crs, 0, ecamBusMax(layout));
     try Aml.Resource.dwordMemory(&crs, @intCast(layout.pci_mmio_base), @intCast(layout.pci_mmio_size), 0);
+    if (layout.pci_mmio64_size > 0) {
+        try Aml.Resource.qwordMemory(&crs, layout.pci_mmio64_base, layout.pci_mmio64_size, 0, true);
+    }
     try Aml.Resource.dwordIo(&crs, 0, @intCast(layout.pci_io_size), @intCast(layout.pci_io_base));
     try body.resourceTemplate("_CRS", crs.items());
 

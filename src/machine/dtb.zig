@@ -86,6 +86,9 @@ pub const DtbConfig = struct {
     pcie_mmio_base: u64 = 0x1000_0000,
     /// PCIe MMIO size.
     pcie_mmio_size: u64 = 0x2bff_0000,
+    /// Optional 64-bit prefetchable PCIe MMIO aperture (for large SHM BARs).
+    pcie_mmio64_base: u64 = 0,
+    pcie_mmio64_size: u64 = 0,
     /// PCI I/O port window (CPU address of port 0).
     pcie_io_base: u64 = 0x3bff_0000,
     pcie_io_size: u64 = 0x1_0000,
@@ -347,11 +350,11 @@ pub const DtbBuilder = struct {
         const bus_range = [_]u32{ 0, bus_max };
         try self.prop_u32_array("bus-range", &bus_range);
 
-        // Ranges: PCI I/O ports, then 32-bit MMIO.
+        // Ranges: PCI I/O ports, 32-bit MMIO, and optional 64-bit prefetchable MMIO.
         // Format: phys.hi phys.mid phys.lo cpu_addr.hi cpu_addr.lo size.hi size.lo
         // phys.hi bits: ss=00 (config), 01 (I/O), 10 (32-bit MMIO), 11 (64-bit MMIO)
-        //              n=0 (non-prefetchable), p=0 (non-relocatable)
-        const ranges = [_]u32{
+        //              p=1 (0x40000000) for prefetchable
+        var ranges_buf: [21]u32 = .{
             0x01000000, // flags: I/O space
             0, // PCI addr high
             0, // PCI addr low (port 0)
@@ -366,8 +369,16 @@ pub const DtbBuilder = struct {
             @truncate(config.pcie_mmio_base), // CPU addr low
             @truncate(config.pcie_mmio_size >> 32), // size high
             @truncate(config.pcie_mmio_size), // size low
+            0x43000000, // flags: 64-bit MMIO, prefetchable
+            @truncate(config.pcie_mmio64_base >> 32), // PCI addr high
+            @truncate(config.pcie_mmio64_base), // PCI addr low
+            @truncate(config.pcie_mmio64_base >> 32), // CPU addr high
+            @truncate(config.pcie_mmio64_base), // CPU addr low
+            @truncate(config.pcie_mmio64_size >> 32), // size high
+            @truncate(config.pcie_mmio64_size), // size low
         };
-        try self.prop_u32_array("ranges", &ranges);
+        const ranges_len: usize = if (config.pcie_mmio64_size > 0) 21 else 14;
+        try self.prop_u32_array("ranges", ranges_buf[0..ranges_len]);
 
         // MSI parent (use GIC)
         try self.prop_u32("msi-parent", 0x8001);
