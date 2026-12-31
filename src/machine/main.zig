@@ -541,6 +541,7 @@ pub const Machine = struct {
     snd: ?*virtio.Snd = null,
     snd_slot: u8 = 0,
     audio: ?*CoreAudio = null,
+    usb_scroll_accum_y: i32 = 0,
 
     /// Virtio 9p shared folder (present with config.shared_dir).
     p9: ?*virtio.P9 = null,
@@ -1183,6 +1184,28 @@ pub const Machine = struct {
         }
         const mouse = self.mouse orelse return;
         mouse.injectScroll(dx, dy) catch {};
+        self.signalHostPoll(HostPoll.mouse);
+    }
+
+    /// Inject high-resolution scroll motion (120 units per legacy detent). Thread-safe.
+    pub fn injectScrollHiRes(self: *Machine, dx_hi_res: i32, dy_hi_res: i32) void {
+        if (self.xhci) |usb| {
+            self.machine_lock.lockUncancelable(global.io());
+            self.usb_scroll_accum_y +|= dy_hi_res;
+            const detents = @divTrunc(self.usb_scroll_accum_y, virtio.input.HI_RES_UNITS_PER_DETENT);
+            self.usb_scroll_accum_y = @rem(
+                self.usb_scroll_accum_y,
+                virtio.input.HI_RES_UNITS_PER_DETENT,
+            );
+            if (detents != 0) {
+                usb.devices[1].?.tablet.implementation.scroll(detents);
+            }
+            self.machine_lock.unlock(global.io());
+            if (detents != 0) self.signalHostPoll(HostPoll.xhci);
+            return;
+        }
+        const mouse = self.mouse orelse return;
+        mouse.injectScrollHiRes(dx_hi_res, dy_hi_res) catch {};
         self.signalHostPoll(HostPoll.mouse);
     }
 

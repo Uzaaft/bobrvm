@@ -46,10 +46,15 @@ pub const EventType = enum(u16) {
 pub const RelCode = enum(u16) {
     x = 0x00,
     y = 0x01,
-    wheel = 0x08,
     hwheel = 0x06,
+    wheel = 0x08,
+    wheel_hi_res = 0x0B,
+    hwheel_hi_res = 0x0C,
     _,
 };
+
+/// Standard Linux evdev high-resolution scroll units per legacy wheel detent.
+pub const HI_RES_UNITS_PER_DETENT: i32 = 120;
 
 /// Evdev absolute axis codes.
 pub const AbsCode = enum(u16) {
@@ -230,6 +235,11 @@ pub const Input = struct {
     abs_max_x: i32 = 32767,
     abs_max_y: i32 = 32767,
 
+    // Sub-detent accumulators for legacy REL_WHEEL / REL_HWHEEL emission
+    // alongside REL_WHEEL_HI_RES / REL_HWHEEL_HI_RES (120 units per detent).
+    wheel_accum_x: i32 = 0,
+    wheel_accum_y: i32 = 0,
+
     pub const Error = Allocator.Error;
     pub const QUEUE_SIZE: u16 = 64;
 
@@ -272,6 +282,24 @@ pub const Input = struct {
 
     pub fn deinit(self: *Input) void {
         self.alloc.destroy(self);
+    }
+
+    /// Reset device state, ring cursors, pending host events, and scroll accumulators.
+    pub fn reset(self: *Input) void {
+        self.events_mutex.lockUncancelable(global.io());
+        self.pending_head = 0;
+        self.pending_count = 0;
+        self.pending_flag.store(false, .release);
+        self.wheel_accum_x = 0;
+        self.wheel_accum_y = 0;
+        self.events_mutex.unlock(global.io());
+
+        self.event_last_avail = 0;
+        self.status_last_avail = 0;
+        self.abs_x = 0;
+        self.abs_y = 0;
+        self.config = .{};
+        self.transport.reset();
     }
 
     /// Set guest memory accessor.
@@ -368,13 +396,21 @@ pub const Input = struct {
         try self.queueSyn();
     }
 
-    /// Inject scroll wheel event.
+    /// Inject discrete scroll wheel event (legacy detents, also emits hi-res units).
     pub fn injectScroll(self: *Input, dx: i32, dy: i32) !void {
+        if (dx == 0 and dy == 0) return;
+        const hi_x: i32 = dx *| HI_RES_UNITS_PER_DETENT;
+        const hi_y: i32 = dy *| HI_RES_UNITS_PER_DETENT;
         if (dy != 0) {
             try self.queueEvent(.{
                 .type = @backingInt(EventType.rel),
                 .code = @backingInt(RelCode.wheel),
                 .value = dy,
+            });
+            try self.queueEvent(.{
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.wheel_hi_res),
+                .value = hi_y,
             });
         }
         if (dx != 0) {
@@ -383,23 +419,81 @@ pub const Input = struct {
                 .code = @backingInt(RelCode.hwheel),
                 .value = dx,
             });
+            try self.queueEvent(.{
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.hwheel_hi_res),
+                .value = hi_x,
+            });
         }
-        if (dx != 0 or dy != 0) {
-            try self.queueSyn();
+        try self.queueSyn();
+    }
+
+    /// Inject high-resolution scroll motion (120 units per legacy detent).
+    /// Emits REL_WHEEL_HI_RES / REL_HWHEEL_HI_RES on every motion and pairs
+    /// legacy REL_WHEEL / REL_HWHEEL detents whenever accumulated motion
+    /// crosses a 120-unit boundary.
+    pub fn injectScrollHiRes(self: *Input, dx_hi_res: i32, dy_hi_res: i32) !void {
+        if (dx_hi_res == 0 and dy_hi_res == 0) return;
+
+        self.events_mutex.lockUncancelable(global.io());
+        defer self.events_mutex.unlock(global.io());
+
+        if (dy_hi_res != 0) {
+            self.wheel_accum_y +|= dy_hi_res;
+            const detents_y = @divTrunc(self.wheel_accum_y, HI_RES_UNITS_PER_DETENT);
+            self.wheel_accum_y = @rem(self.wheel_accum_y, HI_RES_UNITS_PER_DETENT);
+            if (detents_y != 0) {
+                self.queueEventLocked(.{
+                    .type = @backingInt(EventType.rel),
+                    .code = @backingInt(RelCode.wheel),
+                    .value = detents_y,
+                });
+            }
+            self.queueEventLocked(.{
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.wheel_hi_res),
+                .value = dy_hi_res,
+            });
         }
+        if (dx_hi_res != 0) {
+            self.wheel_accum_x +|= dx_hi_res;
+            const detents_x = @divTrunc(self.wheel_accum_x, HI_RES_UNITS_PER_DETENT);
+            self.wheel_accum_x = @rem(self.wheel_accum_x, HI_RES_UNITS_PER_DETENT);
+            if (detents_x != 0) {
+                self.queueEventLocked(.{
+                    .type = @backingInt(EventType.rel),
+                    .code = @backingInt(RelCode.hwheel),
+                    .value = detents_x,
+                });
+            }
+            self.queueEventLocked(.{
+                .type = @backingInt(EventType.rel),
+                .code = @backingInt(RelCode.hwheel_hi_res),
+                .value = dx_hi_res,
+            });
+        }
+        self.queueEventLocked(.{
+            .type = @backingInt(EventType.syn),
+            .code = 0,
+            .value = 0,
+        });
     }
 
     pub const PENDING_EVENTS_MAX: usize = 1024;
 
-    fn queueEvent(self: *Input, event: InputEvent) !void {
-        self.events_mutex.lockUncancelable(global.io());
-        defer self.events_mutex.unlock(global.io());
+    fn queueEventLocked(self: *Input, event: InputEvent) void {
         // Bound the queue so a wedged guest can't grow it forever.
         if (self.pending_count >= self.pending_events.len) return;
         const tail = (self.pending_head + self.pending_count) % self.pending_events.len;
         self.pending_events[tail] = event;
         self.pending_count += 1;
         self.pending_flag.store(true, .release);
+    }
+
+    fn queueEvent(self: *Input, event: InputEvent) !void {
+        self.events_mutex.lockUncancelable(global.io());
+        defer self.events_mutex.unlock(global.io());
+        self.queueEventLocked(event);
     }
 
     fn queueSyn(self: *Input) !void {
@@ -424,6 +518,10 @@ pub const Input = struct {
     pub fn write(self: *Input, offset: u12, value: u32) void {
         if (offset >= @backingInt(mmio.Reg.config)) {
             self.writeConfig(offset - @backingInt(mmio.Reg.config), value);
+            return;
+        }
+        if (offset == @backingInt(mmio.Reg.status) and value == 0) {
+            self.reset();
             return;
         }
         self.transport.write(offset, value);
@@ -519,8 +617,8 @@ pub const Input = struct {
                     return 0x113 / 8 + 1;
                 },
                 .rel => {
-                    // REL_X, REL_Y, REL_HWHEEL, REL_WHEEL
-                    inline for ([_]u16{ 0x00, 0x01, 0x06, 0x08 }) |code| {
+                    // REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES
+                    inline for ([_]u16{ 0x00, 0x01, 0x06, 0x08, 0x0B, 0x0C }) |code| {
                         self.config.data[code / 8] |= @as(u8, 1) << @intCast(code % 8);
                     }
                     return 2;
@@ -540,8 +638,8 @@ pub const Input = struct {
                     return 1;
                 },
                 .rel => {
-                    // REL_HWHEEL, REL_WHEEL
-                    inline for ([_]u16{ 0x06, 0x08 }) |code| {
+                    // REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES
+                    inline for ([_]u16{ 0x06, 0x08, 0x0B, 0x0C }) |code| {
                         self.config.data[code / 8] |= @as(u8, 1) << @intCast(code % 8);
                     }
                     return 2;
@@ -994,4 +1092,58 @@ test "Input EVENT_IDX re-checks avail.idx after setAvailEvent on concurrent buff
     // Buffer 0 got EV_KEY, buffer 1 got EV_SYN.
     try std.testing.expectEqual(@as(u16, 1), std.mem.readInt(u16, race.mem[0x800..0x802], .little));
     try std.testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, race.mem[0x810..0x812], .little));
+}
+
+test "Input hi-res scroll advertises evbits and accumulates legacy detents" {
+    const input = try Input.init(std.testing.allocator, .tablet);
+    defer input.deinit();
+
+    input.config.subsel = @backingInt(EventType.rel);
+    try std.testing.expectEqual(@as(u8, 2), input.getEvBits());
+    inline for ([_]u16{ 0x06, 0x08, 0x0B, 0x0C }) |code| {
+        try std.testing.expect(input.config.data[code / 8] &
+            (@as(u8, 1) << @intCast(code % 8)) != 0);
+    }
+
+    // Two +50 hi-res scrolls emit REL_WHEEL_HI_RES without a legacy detent yet.
+    try input.injectScrollHiRes(0, 50);
+    try std.testing.expectEqual(@as(usize, 2), input.pending_count);
+    try std.testing.expectEqual(@as(u16, @backingInt(RelCode.wheel_hi_res)), input.pending_events[0].code);
+    try std.testing.expectEqual(@as(i32, 50), input.pending_events[0].value);
+    try std.testing.expectEqual(@as(u16, @backingInt(EventType.syn)), input.pending_events[1].type);
+
+    try input.injectScrollHiRes(0, 50);
+    try std.testing.expectEqual(@as(usize, 4), input.pending_count);
+    try std.testing.expectEqual(@as(i32, 100), input.wheel_accum_y);
+
+    // Third +50 crosses 120: emits REL_WHEEL (+1) + REL_WHEEL_HI_RES (+50) + SYN, leaves +30.
+    try input.injectScrollHiRes(0, 50);
+    try std.testing.expectEqual(@as(usize, 7), input.pending_count);
+    try std.testing.expectEqual(@as(u16, @backingInt(RelCode.wheel)), input.pending_events[4].code);
+    try std.testing.expectEqual(@as(i32, 1), input.pending_events[4].value);
+    try std.testing.expectEqual(@as(u16, @backingInt(RelCode.wheel_hi_res)), input.pending_events[5].code);
+    try std.testing.expectEqual(@as(i32, 50), input.pending_events[5].value);
+    try std.testing.expectEqual(@as(i32, 30), input.wheel_accum_y);
+}
+
+test "Input reset clears pending events, cursors, and scroll accumulators" {
+    const input = try Input.init(std.testing.allocator, .tablet);
+    defer input.deinit();
+
+    try input.injectAbsolute(500, 700);
+    try input.injectScrollHiRes(40, -60);
+    input.event_last_avail = 9;
+    input.status_last_avail = 3;
+    input.config.select = 1;
+
+    input.reset();
+    try std.testing.expectEqual(@as(usize, 0), input.pending_count);
+    try std.testing.expect(!input.pending_flag.load(.acquire));
+    try std.testing.expectEqual(@as(u16, 0), input.event_last_avail);
+    try std.testing.expectEqual(@as(u16, 0), input.status_last_avail);
+    try std.testing.expectEqual(@as(i32, 0), input.abs_x);
+    try std.testing.expectEqual(@as(i32, 0), input.abs_y);
+    try std.testing.expectEqual(@as(i32, 0), input.wheel_accum_x);
+    try std.testing.expectEqual(@as(i32, 0), input.wheel_accum_y);
+    try std.testing.expectEqual(@as(u8, 0), input.config.select);
 }

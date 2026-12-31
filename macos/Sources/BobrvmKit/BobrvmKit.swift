@@ -1817,6 +1817,11 @@ public final class Surface {
         bobrvm_surface_mouse_scroll(h, dx, dy)
     }
 
+    public func sendMouseScrollHiRes(dx: Int32, dy: Int32) {
+        guard let h = handle else { return }
+        bobrvm_surface_mouse_scroll_hi_res(h, dx, dy)
+    }
+
     func destroy() {
         if let h = handle {
             bobrvm_surface_destroy(h)

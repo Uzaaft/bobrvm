@@ -213,6 +213,7 @@ static void test_null_handles(void) {
     bobrvm_surface_mouse_button(NULL, BOBRVM_MOUSE_LEFT, false);
     bobrvm_surface_mouse_pos(NULL, 0.0, 0.0);
     bobrvm_surface_mouse_scroll(NULL, 0.0, 0.0);
+    bobrvm_surface_mouse_scroll_hi_res(NULL, 0, 0);
     bobrvm_surface_destroy(NULL);
 }
 

@@ -559,6 +559,13 @@ void bobrvm_surface_mouse_pos(bobrvm_surface_t surface, double x, double y);
 
 void bobrvm_surface_mouse_scroll(bobrvm_surface_t surface, double dx, double dy);
 
+/** High-resolution scroll deltas (120 units per legacy mouse wheel detent). */
+void bobrvm_surface_mouse_scroll_hi_res(
+    bobrvm_surface_t surface,
+    int32_t dx_hi_res,
+    int32_t dy_hi_res
+);
+
 /** Running helper status. Queries the authenticated control socket; may block
  * for the socket timeout. Call off the UI thread. */
 typedef enum {

@@ -544,6 +544,29 @@ struct EditVMView: View {
                 } header: {
                     LockableSectionHeader(title: "Audio", isLocked: isRunning)
                 }
+
+                Section {
+                    Toggle(
+                        "Swap Command and Control keys",
+                        isOn: Binding(
+                            get: { VMInputPreferences.swapCommandAndControl(for: vmInstance.id) },
+                            set: { VMInputPreferences.setSwapCommandAndControl($0, for: vmInstance.id) }
+                        )
+                    )
+                    Toggle(
+                        "Natural scrolling",
+                        isOn: Binding(
+                            get: { VMInputPreferences.naturalScrolling(for: vmInstance.id) },
+                            set: { VMInputPreferences.setNaturalScrolling($0, for: vmInstance.id) }
+                        )
+                    )
+                } header: {
+                    Text("Keyboard & Trackpad")
+                } footer: {
+                    Text(
+                        "Applies immediately to keyboard shortcuts and trackpad scrolling inside the virtual machine."
+                    )
+                }
             }
         }
         .formStyle(.grouped)

@@ -35,6 +35,11 @@ public final class VMSurfaceView: NSView {
     private var lastAppliedFpsLimit: UInt32?
     private var scrollPendingX: Double = 0
     private var scrollPendingY: Double = 0
+    private var pressedKeyCodes: Set<UInt16> = []
+    private var lastCapsLockActive = false
+    private var swapCommandAndControl = false
+    private var naturalScrolling = true
+    private var inputPreferencesObserver: NSObjectProtocol?
     private var telemetryTimer: DispatchSourceTimer?
     private var lastReportedTelemetry: TelemetrySample?
     private var pendingTelemetryResetWorkItem: DispatchWorkItem?
@@ -82,6 +87,7 @@ public final class VMSurfaceView: NSView {
         didSet {
             guard oldValue != agentMaskMessage else { return }
             if isInputBlocked {
+                releaseAllPressedKeys()
                 if window?.firstResponder === self {
                     window?.makeFirstResponder(nil)
                 }
@@ -173,6 +179,9 @@ public final class VMSurfaceView: NSView {
         guestResizeWorkItem?.cancel()
         pendingTelemetryResetWorkItem?.cancel()
         telemetryTimer?.cancel()
+        if let inputPreferencesObserver {
+            NotificationCenter.default.removeObserver(inputPreferencesObserver)
+        }
         for observer in windowObservers {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -212,6 +221,10 @@ public final class VMSurfaceView: NSView {
         lastAppliedFpsLimit = nil
         scrollPendingX = 0
         scrollPendingY = 0
+        pressedKeyCodes.removeAll()
+        lastCapsLockActive = NSEvent.modifierFlags.contains(.capsLock)
+        syncInputPreferences()
+        installInputPreferencesObserver()
 
         surface = newSurface
         vmInstance.surface = newSurface
@@ -249,6 +262,8 @@ public final class VMSurfaceView: NSView {
         lastAppliedFpsLimit = nil
         scrollPendingX = 0
         scrollPendingY = 0
+        releaseAllPressedKeys()
+        removeInputPreferencesObserver()
         surface = nil
         vmInstance?.surface = nil
         vmInstance = nil
@@ -298,6 +313,9 @@ public final class VMSurfaceView: NSView {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
+                    if name == NSWindow.didResignKeyNotification {
+                        self.releaseAllPressedKeys()
+                    }
                     self.updateHostRefreshRate(notifyUnchanged: false)
                     self.applyEffectiveFpsLimit()
                 }
@@ -571,21 +589,191 @@ public final class VMSurfaceView: NSView {
 
     public override func becomeFirstResponder() -> Bool {
         guard !isInputBlocked else { return false }
+        lastCapsLockActive = NSEvent.modifierFlags.contains(.capsLock)
         surface?.setFocus(true)
         return super.becomeFirstResponder()
     }
 
     public override func resignFirstResponder() -> Bool {
+        releaseAllPressedKeys()
         surface?.setFocus(false)
         return super.resignFirstResponder()
     }
 
     // MARK: - Keyboard Input
 
+    static let keyCodeLeftCommand: UInt16 = 0x37
+    static let keyCodeRightCommand: UInt16 = 0x36
+    static let keyCodeLeftShift: UInt16 = 0x38
+    static let keyCodeRightShift: UInt16 = 0x3C
+    static let keyCodeCapsLock: UInt16 = 0x39
+    static let keyCodeLeftOption: UInt16 = 0x3A
+    static let keyCodeRightOption: UInt16 = 0x3D
+    static let keyCodeLeftControl: UInt16 = 0x3B
+    static let keyCodeRightControl: UInt16 = 0x3E
+
+    private static let deviceLeftControlMask: UInt = 0x0000_0001
+    private static let deviceLeftShiftMask: UInt = 0x0000_0002
+    private static let deviceRightShiftMask: UInt = 0x0000_0004
+    private static let deviceLeftCommandMask: UInt = 0x0000_0008
+    private static let deviceRightCommandMask: UInt = 0x0000_0010
+    private static let deviceLeftOptionMask: UInt = 0x0000_0020
+    private static let deviceRightOptionMask: UInt = 0x0000_0040
+    private static let deviceRightControlMask: UInt = 0x0000_2000
+
+    static let hiResUnitsPerPoint: Double = 3.0
+    static let hiResUnitsPerDiscreteLine: Double = 120.0
+
+    static func mappedKeyCode(_ keyCode: UInt16, swapCommandAndControl: Bool) -> UInt16 {
+        guard swapCommandAndControl else { return keyCode }
+        switch keyCode {
+        case keyCodeLeftCommand: return keyCodeLeftControl
+        case keyCodeLeftControl: return keyCodeLeftCommand
+        case keyCodeRightCommand: return keyCodeRightControl
+        case keyCodeRightControl: return keyCodeRightCommand
+        default: return keyCode
+        }
+    }
+
+    /// Resolve whether the specific modifier key identified by `keyCode` is
+    /// currently pressed according to `flags`. Uses device-dependent left/right
+    /// masks when present so simultaneous left+right modifiers never stick, and
+    /// falls back to the device-independent modifier flag for synthetic events.
+    /// Returns `nil` for non-modifier keys and Caps Lock (`0x39`).
+    static func modifierPressedState(
+        for keyCode: UInt16,
+        flags: NSEvent.ModifierFlags
+    ) -> Bool? {
+        let raw = flags.rawValue
+        let spec: (flag: NSEvent.ModifierFlags, specific: UInt, pair: UInt)
+        switch keyCode {
+        case keyCodeLeftShift:
+            spec = (.shift, deviceLeftShiftMask, deviceLeftShiftMask | deviceRightShiftMask)
+        case keyCodeRightShift:
+            spec = (.shift, deviceRightShiftMask, deviceLeftShiftMask | deviceRightShiftMask)
+        case keyCodeLeftControl:
+            spec = (
+                .control, deviceLeftControlMask, deviceLeftControlMask | deviceRightControlMask
+            )
+        case keyCodeRightControl:
+            spec = (
+                .control, deviceRightControlMask, deviceLeftControlMask | deviceRightControlMask
+            )
+        case keyCodeLeftOption:
+            spec = (.option, deviceLeftOptionMask, deviceLeftOptionMask | deviceRightOptionMask)
+        case keyCodeRightOption:
+            spec = (.option, deviceRightOptionMask, deviceLeftOptionMask | deviceRightOptionMask)
+        case keyCodeLeftCommand:
+            spec = (
+                .command, deviceLeftCommandMask, deviceLeftCommandMask | deviceRightCommandMask
+            )
+        case keyCodeRightCommand:
+            spec = (
+                .command, deviceRightCommandMask, deviceLeftCommandMask | deviceRightCommandMask
+            )
+        default:
+            return nil
+        }
+
+        guard flags.contains(spec.flag) else { return false }
+        if (raw & spec.pair) != 0 {
+            return (raw & spec.specific) != 0
+        }
+        return true
+    }
+
+    /// Scale AppKit scroll deltas to Linux evdev hi-res units (120 units per detent)
+    /// while retaining sub-unit remainders in `pendingX`/`pendingY`.
+    static func hiResScrollDeltas(
+        deltaX: Double,
+        deltaY: Double,
+        hasPreciseDeltas: Bool,
+        isDirectionInverted: Bool,
+        naturalScrolling: Bool,
+        pendingX: inout Double,
+        pendingY: inout Double
+    ) -> (dx: Int32, dy: Int32) {
+        let signY: Double = (isDirectionInverted == naturalScrolling) ? 1.0 : -1.0
+        let signX: Double = -signY
+        let scale = hasPreciseDeltas ? hiResUnitsPerPoint : hiResUnitsPerDiscreteLine
+
+        if deltaX.isFinite {
+            pendingX += deltaX * signX * scale
+        }
+        if deltaY.isFinite {
+            pendingY += deltaY * signY * scale
+        }
+
+        let wholeX = pendingX.rounded(.towardZero)
+        let wholeY = pendingY.rounded(.towardZero)
+        pendingX -= wholeX
+        pendingY -= wholeY
+
+        let clampedX = Int32(
+            max(Double(Int32.min), min(Double(Int32.max), wholeX))
+        )
+        let clampedY = Int32(
+            max(Double(Int32.min), min(Double(Int32.max), wholeY))
+        )
+        return (clampedX, clampedY)
+    }
+
+    private func installInputPreferencesObserver() {
+        removeInputPreferencesObserver()
+        guard let vmID = vmInstance?.id else { return }
+        inputPreferencesObserver = NotificationCenter.default.addObserver(
+            forName: VMInputPreferences.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if let changedID = notification.userInfo?[VMInputPreferences.vmIDUserInfoKey]
+                    as? UUID,
+                    changedID != vmID
+                {
+                    return
+                }
+                self.syncInputPreferences()
+            }
+        }
+    }
+
+    private func removeInputPreferencesObserver() {
+        if let observer = inputPreferencesObserver {
+            NotificationCenter.default.removeObserver(observer)
+            inputPreferencesObserver = nil
+        }
+    }
+
+    private func syncInputPreferences() {
+        guard let vmID = vmInstance?.id else { return }
+        let nextSwap = VMInputPreferences.swapCommandAndControl(for: vmID)
+        if nextSwap != swapCommandAndControl {
+            releaseAllPressedKeys()
+            swapCommandAndControl = nextSwap
+        }
+        naturalScrolling = VMInputPreferences.naturalScrolling(for: vmID)
+    }
+
+    private func releaseAllPressedKeys() {
+        guard !pressedKeyCodes.isEmpty else { return }
+        let codes = pressedKeyCodes.sorted()
+        pressedKeyCodes.removeAll()
+        for code in codes {
+            surface?.sendKey(KeyEvent(keycode: UInt32(code), modifiers: 0, pressed: false))
+        }
+    }
+
     public override func keyDown(with event: NSEvent) {
         guard !isInputBlocked else { return }
+        let mapped = Self.mappedKeyCode(
+            event.keyCode,
+            swapCommandAndControl: swapCommandAndControl
+        )
+        pressedKeyCodes.insert(mapped)
         let keyEvent = KeyEvent(
-            keycode: UInt32(event.keyCode),
+            keycode: UInt32(mapped),
             modifiers: UInt32(event.modifierFlags.rawValue),
             pressed: true
         )
@@ -594,8 +782,13 @@ public final class VMSurfaceView: NSView {
 
     public override func keyUp(with event: NSEvent) {
         guard !isInputBlocked else { return }
+        let mapped = Self.mappedKeyCode(
+            event.keyCode,
+            swapCommandAndControl: swapCommandAndControl
+        )
+        pressedKeyCodes.remove(mapped)
         let keyEvent = KeyEvent(
-            keycode: UInt32(event.keyCode),
+            keycode: UInt32(mapped),
             modifiers: UInt32(event.modifierFlags.rawValue),
             pressed: false
         )
@@ -604,13 +797,54 @@ public final class VMSurfaceView: NSView {
 
     public override func flagsChanged(with event: NSEvent) {
         guard !isInputBlocked else { return }
-        let keyEvent = KeyEvent(
-            keycode: UInt32(event.keyCode),
-            modifiers: UInt32(event.modifierFlags.rawValue),
-            pressed: event.modifierFlags.contains(.shift) || event.modifierFlags.contains(.control)
-                || event.modifierFlags.contains(.option) || event.modifierFlags.contains(.command)
+        let rawModifiers = UInt32(event.modifierFlags.rawValue)
+
+        if event.keyCode == Self.keyCodeCapsLock {
+            let capsActive = event.modifierFlags.contains(.capsLock)
+            guard capsActive != lastCapsLockActive else { return }
+            lastCapsLockActive = capsActive
+            surface?.sendKey(
+                KeyEvent(
+                    keycode: UInt32(Self.keyCodeCapsLock),
+                    modifiers: rawModifiers,
+                    pressed: true
+                )
+            )
+            surface?.sendKey(
+                KeyEvent(
+                    keycode: UInt32(Self.keyCodeCapsLock),
+                    modifiers: rawModifiers,
+                    pressed: false
+                )
+            )
+            return
+        }
+
+        guard
+            let pressed = Self.modifierPressedState(
+                for: event.keyCode,
+                flags: event.modifierFlags
+            )
+        else {
+            return
+        }
+
+        let mapped = Self.mappedKeyCode(
+            event.keyCode,
+            swapCommandAndControl: swapCommandAndControl
         )
-        surface?.sendKey(keyEvent)
+        if pressed {
+            guard pressedKeyCodes.insert(mapped).inserted else { return }
+        } else {
+            pressedKeyCodes.remove(mapped)
+        }
+        surface?.sendKey(
+            KeyEvent(
+                keycode: UInt32(mapped),
+                modifiers: rawModifiers,
+                pressed: pressed
+            )
+        )
     }
 
     // MARK: - Mouse Input
@@ -683,15 +917,18 @@ public final class VMSurfaceView: NSView {
             scrollPendingX = 0
             scrollPendingY = 0
         }
-        scrollPendingX += Double(event.scrollingDeltaX)
-        scrollPendingY += Double(event.scrollingDeltaY)
 
-        let wholeX = scrollPendingX.rounded(.towardZero)
-        let wholeY = scrollPendingY.rounded(.towardZero)
-        guard wholeX != 0 || wholeY != 0 else { return }
-        scrollPendingX -= wholeX
-        scrollPendingY -= wholeY
-        surface?.sendMouseScroll(dx: wholeX, dy: wholeY)
+        let (dx, dy) = Self.hiResScrollDeltas(
+            deltaX: Double(event.scrollingDeltaX),
+            deltaY: Double(event.scrollingDeltaY),
+            hasPreciseDeltas: event.hasPreciseScrollingDeltas,
+            isDirectionInverted: event.isDirectionInvertedFromDevice,
+            naturalScrolling: naturalScrolling,
+            pendingX: &scrollPendingX,
+            pendingY: &scrollPendingY
+        )
+        guard dx != 0 || dy != 0 else { return }
+        surface?.sendMouseScrollHiRes(dx: dx, dy: dy)
     }
 
     // MARK: - Tracking Area
@@ -707,6 +944,51 @@ public final class VMSurfaceView: NSView {
         let trackingArea = NSTrackingArea(
             rect: bounds, options: options, owner: self, userInfo: nil)
         addTrackingArea(trackingArea)
+    }
+}
+
+// MARK: - Input Preferences
+
+public enum VMInputPreferences {
+    public static let didChangeNotification = Notification.Name(
+        "bobrvm.vmInputPreferencesDidChange"
+    )
+    public static let vmIDUserInfoKey = "vmID"
+
+    public static func swapCommandControlKey(for vmID: UUID) -> String {
+        "bobrvm.vm.\(vmID.uuidString).swapCommandAndControl"
+    }
+
+    public static func naturalScrollingKey(for vmID: UUID) -> String {
+        "bobrvm.vm.\(vmID.uuidString).naturalScrolling"
+    }
+
+    public static func swapCommandAndControl(for vmID: UUID) -> Bool {
+        UserDefaults.standard.bool(forKey: swapCommandControlKey(for: vmID))
+    }
+
+    public static func setSwapCommandAndControl(_ enabled: Bool, for vmID: UUID) {
+        UserDefaults.standard.set(enabled, forKey: swapCommandControlKey(for: vmID))
+        NotificationCenter.default.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: [vmIDUserInfoKey: vmID]
+        )
+    }
+
+    public static func naturalScrolling(for vmID: UUID) -> Bool {
+        let key = naturalScrollingKey(for: vmID)
+        guard UserDefaults.standard.object(forKey: key) != nil else { return true }
+        return UserDefaults.standard.bool(forKey: key)
+    }
+
+    public static func setNaturalScrolling(_ enabled: Bool, for vmID: UUID) {
+        UserDefaults.standard.set(enabled, forKey: naturalScrollingKey(for: vmID))
+        NotificationCenter.default.post(
+            name: didChangeNotification,
+            object: nil,
+            userInfo: [vmIDUserInfoKey: vmID]
+        )
     }
 }
 

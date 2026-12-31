@@ -1615,6 +1615,12 @@ pub const Surface = struct {
         const hw = self.vm.hw_machine orelse return;
         hw.injectScroll(delta_x, delta_y);
     }
+
+    pub fn handleMouseScrollHiRes(self: *Surface, dx_hi_res: i32, dy_hi_res: i32) void {
+        if (dx_hi_res == 0 and dy_hi_res == 0) return;
+        const hw = self.vm.hw_machine orelse return;
+        hw.injectScrollHiRes(dx_hi_res, dy_hi_res);
+    }
 };
 
 fn copyBgraRectToRgba(

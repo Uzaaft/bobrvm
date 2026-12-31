@@ -64,6 +64,30 @@ const table = blk: {
     t[0x2C] = 53; // /
     t[0x2F] = 52; // .
     t[0x32] = 41; // `
+    // ISO / JIS extra keys
+    t[0x0A] = 86; // ISO Section -> KEY_102ND
+    t[0x5D] = 124; // JIS Yen -> KEY_YEN
+    t[0x5E] = 89; // JIS Underscore -> KEY_RO
+    t[0x5F] = 121; // JIS Keypad Comma -> KEY_KPCOMMA
+    // Numpad
+    t[0x41] = 83; // KeypadDecimal -> KEY_KPDOT
+    t[0x43] = 55; // KeypadMultiply -> KEY_KPASTERISK
+    t[0x45] = 78; // KeypadPlus -> KEY_KPPLUS
+    t[0x47] = 69; // KeypadClear -> KEY_NUMLOCK
+    t[0x4B] = 98; // KeypadDivide -> KEY_KPSLASH
+    t[0x4C] = 96; // KeypadEnter -> KEY_KPENTER
+    t[0x4E] = 74; // KeypadMinus -> KEY_KPMINUS
+    t[0x51] = 117; // KeypadEquals -> KEY_KPEQUAL
+    t[0x52] = 82; // Keypad0 -> KEY_KP0
+    t[0x53] = 79; // Keypad1 -> KEY_KP1
+    t[0x54] = 80; // Keypad2 -> KEY_KP2
+    t[0x55] = 81; // Keypad3 -> KEY_KP3
+    t[0x56] = 75; // Keypad4 -> KEY_KP4
+    t[0x57] = 76; // Keypad5 -> KEY_KP5
+    t[0x58] = 77; // Keypad6 -> KEY_KP6
+    t[0x59] = 71; // Keypad7 -> KEY_KP7
+    t[0x5B] = 72; // Keypad8 -> KEY_KP8
+    t[0x5C] = 73; // Keypad9 -> KEY_KP9
     // Control keys
     t[0x24] = 28; // Return -> ENTER
     t[0x30] = 15; // Tab
@@ -79,7 +103,9 @@ const table = blk: {
     t[0x3C] = 54; // RShift
     t[0x3D] = 100; // ROption -> RIGHTALT
     t[0x3E] = 97; // RControl
+    t[0x6E] = 127; // ContextualMenu -> KEY_COMPOSE
     // Navigation
+    t[0x72] = 110; // Help/Insert -> KEY_INSERT
     t[0x73] = 102; // Home
     t[0x74] = 104; // PageUp
     t[0x75] = 111; // ForwardDelete -> DELETE
@@ -118,4 +144,27 @@ test "keymap basics" {
     try std.testing.expectEqual(@as(u16, 103), macosToEvdev(0x7E)); // Up
     try std.testing.expectEqual(UNMAPPED, macosToEvdev(0x7F));
     try std.testing.expectEqual(UNMAPPED, macosToEvdev(9999));
+}
+
+test "keymap ISO and numpad keys" {
+    try std.testing.expectEqual(@as(u16, 86), macosToEvdev(0x0A)); // ISO section -> KEY_102ND
+    try std.testing.expectEqual(@as(u16, 82), macosToEvdev(0x52)); // KP0
+    try std.testing.expectEqual(@as(u16, 79), macosToEvdev(0x53)); // KP1
+    try std.testing.expectEqual(@as(u16, 80), macosToEvdev(0x54)); // KP2
+    try std.testing.expectEqual(@as(u16, 81), macosToEvdev(0x55)); // KP3
+    try std.testing.expectEqual(@as(u16, 75), macosToEvdev(0x56)); // KP4
+    try std.testing.expectEqual(@as(u16, 76), macosToEvdev(0x57)); // KP5
+    try std.testing.expectEqual(@as(u16, 77), macosToEvdev(0x58)); // KP6
+    try std.testing.expectEqual(@as(u16, 71), macosToEvdev(0x59)); // KP7
+    try std.testing.expectEqual(@as(u16, 72), macosToEvdev(0x5B)); // KP8
+    try std.testing.expectEqual(@as(u16, 73), macosToEvdev(0x5C)); // KP9
+    try std.testing.expectEqual(@as(u16, 83), macosToEvdev(0x41)); // KPDOT
+    try std.testing.expectEqual(@as(u16, 55), macosToEvdev(0x43)); // KPASTERISK
+    try std.testing.expectEqual(@as(u16, 78), macosToEvdev(0x45)); // KPPLUS
+    try std.testing.expectEqual(@as(u16, 69), macosToEvdev(0x47)); // NUMLOCK
+    try std.testing.expectEqual(@as(u16, 98), macosToEvdev(0x4B)); // KPSLASH
+    try std.testing.expectEqual(@as(u16, 96), macosToEvdev(0x4C)); // KPENTER
+    try std.testing.expectEqual(@as(u16, 74), macosToEvdev(0x4E)); // KPMINUS
+    try std.testing.expectEqual(@as(u16, 117), macosToEvdev(0x51)); // KPEQUAL
+    try std.testing.expectEqual(@as(u16, 58), macosToEvdev(0x39)); // CAPSLOCK
 }

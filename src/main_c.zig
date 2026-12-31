@@ -624,3 +624,12 @@ pub export fn bobrvm_surface_mouse_scroll(surface: ?*apprt.Surface, dx: f64, dy:
     const s = surface orelse return;
     s.handleMouseScroll(dx, dy);
 }
+
+pub export fn bobrvm_surface_mouse_scroll_hi_res(
+    surface: ?*apprt.Surface,
+    dx_hi_res: i32,
+    dy_hi_res: i32,
+) void {
+    const s = surface orelse return;
+    s.handleMouseScrollHiRes(dx_hi_res, dy_hi_res);
+}
