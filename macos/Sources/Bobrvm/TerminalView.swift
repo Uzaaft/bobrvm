@@ -13,9 +13,116 @@ import SwiftUI
 /// changed bands, clips `draw(_:)` to `dirtyRect`, renders ASCII runs directly
 /// through precomputed glyph tables and `CTFontDrawGlyphs`, and coalesces
 /// continuous output bursts to display refresh rate (~60 Hz).
+enum TerminalPreferences {
+    static let didChangeNotification = Notification.Name("bobrvm.terminalPreferencesDidChange")
+    static let optionAsMetaKey = "bobrvm.terminal.optionAsMeta"
+    static let fontSizePointsKey = "bobrvm.terminal.fontSizePoints"
+
+    static var optionAsMeta: Bool {
+        get { UserDefaults.standard.bool(forKey: optionAsMetaKey) }
+        set {
+            UserDefaults.standard.set(newValue, forKey: optionAsMetaKey)
+            NotificationCenter.default.post(name: didChangeNotification, object: nil)
+        }
+    }
+
+    static var savedFontSizePoints: CGFloat {
+        let value = UserDefaults.standard.double(forKey: fontSizePointsKey)
+        guard value > 0 else { return TerminalView.defaultFontSizePoints }
+        return TerminalView.clampedFontSize(CGFloat(value))
+    }
+
+    static func saveFontSizePoints(_ size: CGFloat) {
+        UserDefaults.standard.set(Double(size), forKey: fontSizePointsKey)
+    }
+}
+
 final class TerminalView: NSView, NSMenuItemValidation {
+    /// Stateful DEC private mode 2004 (bracketed paste) tracker.
+    struct BracketedPasteTracker {
+        private enum ParseState {
+            case ground
+            case escape
+            case csiStart
+            case csiPrivateParams
+        }
+
+        private var state: ParseState = .ground
+        private var currentParam: Int = 0
+        private var hasParamDigit = false
+        private var matched2004 = false
+        private(set) var isEnabled = false
+
+        mutating func reset() {
+            state = .ground
+            currentParam = 0
+            hasParamDigit = false
+            matched2004 = false
+            isEnabled = false
+        }
+
+        mutating func feed(_ data: Data) {
+            for byte in data {
+                switch state {
+                case .ground:
+                    if byte == 0x1B {
+                        state = .escape
+                    }
+                case .escape:
+                    if byte == 0x5B {  // '['
+                        state = .csiStart
+                    } else if byte == 0x63 {  // 'c' (RIS full reset)
+                        reset()
+                    } else if byte == 0x1B {
+                        state = .escape
+                    } else {
+                        state = .ground
+                    }
+                case .csiStart:
+                    if byte == 0x3F {  // '?'
+                        state = .csiPrivateParams
+                        currentParam = 0
+                        hasParamDigit = false
+                        matched2004 = false
+                    } else if byte == 0x1B {
+                        state = .escape
+                    } else {
+                        state = .ground
+                    }
+                case .csiPrivateParams:
+                    if byte >= 0x30 && byte <= 0x39 {
+                        currentParam = min(99_999, currentParam * 10 + Int(byte - 0x30))
+                        hasParamDigit = true
+                    } else if byte == 0x3B {  // ';'
+                        if hasParamDigit && currentParam == 2004 {
+                            matched2004 = true
+                        }
+                        currentParam = 0
+                        hasParamDigit = false
+                    } else if byte == 0x68 || byte == 0x6C {  // 'h' or 'l'
+                        if hasParamDigit && currentParam == 2004 {
+                            matched2004 = true
+                        }
+                        if matched2004 {
+                            isEnabled = (byte == 0x68)
+                        }
+                        state = .ground
+                    } else if byte == 0x1B {
+                        state = .escape
+                    } else {
+                        state = .ground
+                    }
+                }
+            }
+        }
+    }
+
     private let emulator: TerminalEmulator
-    private let metrics: Metrics
+    private var metrics: Metrics
+    private(set) var fontSizePoints: CGFloat
+    private var bracketedPasteTracker = BracketedPasteTracker()
+    var optionAsMeta: Bool = TerminalPreferences.optionAsMeta
+    private var preferencesObserver: NSObjectProtocol?
     private var cancellable: AnyCancellable?
     private var scrollRowsPending: CGFloat = 0
     private var scaleApplied: CGFloat = 0
@@ -38,10 +145,18 @@ final class TerminalView: NSView, NSMenuItemValidation {
     private var colorCache: [UInt32: CGColor] = [:]
     private var ctLineCache: [CTLineCacheKey: CTLine] = [:]
 
-    private static let fontSizePoints: CGFloat = 12
+    static let defaultFontSizePoints: CGFloat = 12
+    static let minFontSizePoints: CGFloat = 8
+    static let maxFontSizePoints: CGFloat = 32
+    private static let fontSizeStepPoints: CGFloat = 1
     private static let minFrameIntervalNs: UInt64 = 16_000_000
     private static let maxColorCacheEntries = 512
     private static let maxLineCacheEntries = 512
+
+    static func clampedFontSize(_ size: CGFloat) -> CGFloat {
+        guard size.isFinite else { return defaultFontSizePoints }
+        return min(maxFontSizePoints, max(minFontSizePoints, size.rounded()))
+    }
 
     /// Thickness of underlines, strikethroughs, and bar cursors.
     private static let rulePoints: CGFloat = 1
@@ -74,9 +189,14 @@ final class TerminalView: NSView, NSMenuItemValidation {
         initialOutput: Data,
         events: AnyPublisher<ConsoleEvent, Never>,
         onInput: ((Data) -> Void)? = nil,
-        onResize: ((UInt16, UInt16) -> Void)? = nil
+        onResize: ((UInt16, UInt16) -> Void)? = nil,
+        fontSizePoints: CGFloat = TerminalPreferences.savedFontSizePoints,
+        optionAsMeta: Bool = TerminalPreferences.optionAsMeta
     ) {
-        self.metrics = Metrics(fontSizePoints: Self.fontSizePoints)
+        let clampedFontSize = Self.clampedFontSize(fontSizePoints)
+        self.fontSizePoints = clampedFontSize
+        self.metrics = Metrics(fontSizePoints: clampedFontSize)
+        self.optionAsMeta = optionAsMeta
         self.emulator = TerminalEmulator(cols: 80, rows: 24)
         self.onInput = onInput
         self.onResize = onResize
@@ -89,8 +209,19 @@ final class TerminalView: NSView, NSMenuItemValidation {
         glyphBuffer.reserveCapacity(128)
         positionBuffer.reserveCapacity(128)
 
+        bracketedPasteTracker.feed(initialOutput)
         emulator.write(initialOutput)
         latestFrame = emulator.updateFrame().frame
+
+        preferencesObserver = NotificationCenter.default.addObserver(
+            forName: TerminalPreferences.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.optionAsMeta = TerminalPreferences.optionAsMeta
+            }
+        }
 
         // Console events are published from `@MainActor` `VM`; sink directly to
         // avoid a redundant DispatchQueue.main.async hop on every chunk.
@@ -109,6 +240,36 @@ final class TerminalView: NSView, NSMenuItemValidation {
 
     deinit {
         pendingRedrawWorkItem?.cancel()
+        if let preferencesObserver {
+            NotificationCenter.default.removeObserver(preferencesObserver)
+        }
+    }
+
+    func zoomIn() {
+        setFontSize(fontSizePoints + Self.fontSizeStepPoints)
+    }
+
+    func zoomOut() {
+        setFontSize(fontSizePoints - Self.fontSizeStepPoints)
+    }
+
+    func resetZoom() {
+        setFontSize(Self.defaultFontSizePoints)
+    }
+
+    func setFontSize(_ size: CGFloat, persist: Bool = true) {
+        let clamped = Self.clampedFontSize(size)
+        guard clamped != fontSizePoints else { return }
+        fontSizePoints = clamped
+        if persist {
+            TerminalPreferences.saveFontSizePoints(clamped)
+        }
+        metrics = Metrics(fontSizePoints: clamped)
+        ctLineCache.removeAll(keepingCapacity: true)
+        clearSelection()
+        scaleApplied = 0
+        resizeGrid()
+        needsDisplay = true
     }
 
     override var isFlipped: Bool { true }
@@ -157,6 +318,15 @@ final class TerminalView: NSView, NSMenuItemValidation {
             case "a":
                 selectAll(nil)
                 return
+            case "+", "=":
+                zoomIn()
+                return
+            case "-", "_":
+                zoomOut()
+                return
+            case "0":
+                resetZoom()
+                return
             default:
                 break
             }
@@ -164,10 +334,27 @@ final class TerminalView: NSView, NSMenuItemValidation {
             return
         }
 
-        guard let payload = Self.encodeKeyEvent(event), !payload.isEmpty else {
+        guard let payload = Self.encodeKeyEvent(event, optionAsMeta: optionAsMeta),
+            !payload.isEmpty
+        else {
             return
         }
         sendUserInput(payload)
+    }
+
+    static func encodedPastePayload(for raw: String, bracketedPasteEnabled: Bool) -> Data? {
+        guard !raw.isEmpty else { return nil }
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\r")
+            .replacingOccurrences(of: "\n", with: "\r")
+        if bracketedPasteEnabled {
+            let sanitized =
+                normalized
+                .replacingOccurrences(of: "\u{1B}[200~", with: "")
+                .replacingOccurrences(of: "\u{1B}[201~", with: "")
+            let wrapped = "\u{1B}[200~" + sanitized + "\u{1B}[201~"
+            return wrapped.data(using: .utf8)
+        }
+        return normalized.data(using: .utf8)
     }
 
     @objc func copy(_ sender: Any?) {
@@ -184,11 +371,12 @@ final class TerminalView: NSView, NSMenuItemValidation {
         _ = sender
         guard onInput != nil,
             let raw = NSPasteboard.general.string(forType: .string),
-            !raw.isEmpty
+            let data = Self.encodedPastePayload(
+                for: raw,
+                bracketedPasteEnabled: bracketedPasteTracker.isEnabled
+            ),
+            !data.isEmpty
         else { return }
-        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\r")
-            .replacingOccurrences(of: "\n", with: "\r")
-        guard let data = normalized.data(using: .utf8), !data.isEmpty else { return }
         sendUserInput(data)
     }
 
@@ -228,7 +416,7 @@ final class TerminalView: NSView, NSMenuItemValidation {
         onInput?(data)
     }
 
-    private static func encodeKeyEvent(_ event: NSEvent) -> Data? {
+    static func encodeKeyEvent(_ event: NSEvent, optionAsMeta: Bool = false) -> Data? {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
 
         if flags.contains(.control), let raw = event.charactersIgnoringModifiers, raw.count == 1,
@@ -253,6 +441,38 @@ final class TerminalView: NSView, NSMenuItemValidation {
                 return Data([0x7F])
             default:
                 break
+            }
+        }
+
+        if optionAsMeta && flags.contains(.option) && !flags.contains(.command)
+            && !flags.contains(.control)
+        {
+            if let special = event.specialKey {
+                switch special {
+                case .leftArrow:
+                    return Data([0x1B, 0x62])
+                case .rightArrow:
+                    return Data([0x1B, 0x66])
+                default:
+                    break
+                }
+            }
+            switch event.keyCode {
+            case 51:  // Option+Backspace -> ESC DEL
+                return Data([0x1B, 0x7F])
+            case 123:  // Option+Left -> ESC b
+                return Data([0x1B, 0x62])
+            case 124:  // Option+Right -> ESC f
+                return Data([0x1B, 0x66])
+            default:
+                if let raw = event.charactersIgnoringModifiers, !raw.isEmpty,
+                    !raw.unicodeScalars.allSatisfy({ $0.value >= 0xF700 && $0.value <= 0xF8FF }),
+                    let utf8 = raw.data(using: .utf8)
+                {
+                    var prefixed = Data([0x1B])
+                    prefixed.append(utf8)
+                    return prefixed
+                }
             }
         }
 
@@ -619,13 +839,131 @@ final class TerminalView: NSView, NSMenuItemValidation {
     private func apply(_ event: ConsoleEvent) {
         switch event {
         case .output(let data):
+            bracketedPasteTracker.feed(data)
             emulator.write(data)
         case .clear:
             clearSelection()
+            bracketedPasteTracker.reset()
             emulator.reset()
         }
         hasPendingChanges = true
         scheduleRedraw()
+    }
+
+    /// Decode a raw VT/ANSI console byte stream into readable plain text,
+    /// stripping CSI/OSC/DCS/ESC control sequences and applying carriage-return
+    /// overwrites and backspaces cleanly.
+    static func decodePlainText(from data: Data) -> String {
+        guard !data.isEmpty else { return "" }
+        let text = String(decoding: data, as: UTF8.self)
+        enum State {
+            case ground
+            case escape
+            case csi
+            case osc
+            case oscEscape
+            case stringSkip
+            case stringSkipEscape
+        }
+
+        var state: State = .ground
+        var lines: [String] = []
+        var currentLine: [UnicodeScalar] = []
+        var column = 0
+
+        func flushLine() {
+            var end = currentLine.count
+            while end > 0 && currentLine[end - 1] == " " {
+                end -= 1
+            }
+            lines.append(String(String.UnicodeScalarView(currentLine[0..<end])))
+            currentLine.removeAll(keepingCapacity: true)
+            column = 0
+        }
+
+        func putScalar(_ scalar: UnicodeScalar) {
+            if column < currentLine.count {
+                currentLine[column] = scalar
+            } else {
+                if column > currentLine.count {
+                    currentLine.append(
+                        contentsOf: repeatElement(UnicodeScalar(0x20)!, count: column - currentLine.count)
+                    )
+                }
+                currentLine.append(scalar)
+            }
+            column += 1
+        }
+
+        for scalar in text.unicodeScalars {
+            let value = scalar.value
+            switch state {
+            case .ground:
+                switch value {
+                case 0x1B:
+                    state = .escape
+                case 0x0A:  // LF
+                    flushLine()
+                case 0x0D:  // CR
+                    column = 0
+                case 0x08:  // BS
+                    if column > 0 { column -= 1 }
+                case 0x09:  // TAB
+                    let nextStop = ((column / 8) + 1) * 8
+                    while column < nextStop { putScalar(UnicodeScalar(0x20)!) }
+                case 0x00...0x1F, 0x7F:
+                    break
+                default:
+                    putScalar(scalar)
+                }
+            case .escape:
+                switch value {
+                case 0x5B:  // '[' CSI
+                    state = .csi
+                case 0x5D:  // ']' OSC
+                    state = .osc
+                case 0x50, 0x58, 0x5E, 0x5F:  // DCS, SOS, PM, APC
+                    state = .stringSkip
+                case 0x20...0x2F:  // Intermediate bytes in 2+ byte ESC sequence
+                    state = .escape
+                default:
+                    state = .ground
+                }
+            case .csi:
+                if value >= 0x40 && value <= 0x7E {
+                    state = .ground
+                } else if value == 0x1B {
+                    state = .escape
+                }
+            case .osc:
+                if value == 0x07 {
+                    state = .ground
+                } else if value == 0x1B {
+                    state = .oscEscape
+                }
+            case .oscEscape:
+                if value == 0x5C {  // '\' (ST)
+                    state = .ground
+                } else {
+                    state = .osc
+                }
+            case .stringSkip:
+                if value == 0x1B {
+                    state = .stringSkipEscape
+                }
+            case .stringSkipEscape:
+                if value == 0x5C {  // '\' (ST)
+                    state = .ground
+                } else {
+                    state = .stringSkip
+                }
+            }
+        }
+
+        if !currentLine.isEmpty || lines.isEmpty {
+            flushLine()
+        }
+        return lines.joined(separator: "\n")
     }
 
     private func scheduleRedraw() {
@@ -1018,6 +1356,7 @@ final class TerminalView: NSView, NSMenuItemValidation {
 struct TerminalConsoleView: NSViewRepresentable {
     let initialOutput: Data
     let events: AnyPublisher<ConsoleEvent, Never>
+    var optionAsMeta: Bool = TerminalPreferences.optionAsMeta
     var onInput: ((Data) -> Void)? = nil
     var onResize: ((UInt16, UInt16) -> Void)? = nil
 
@@ -1026,12 +1365,14 @@ struct TerminalConsoleView: NSViewRepresentable {
             initialOutput: initialOutput,
             events: events,
             onInput: onInput,
-            onResize: onResize
+            onResize: onResize,
+            optionAsMeta: optionAsMeta
         )
     }
 
     func updateNSView(_ nsView: TerminalView, context: Context) {
         _ = context
+        nsView.optionAsMeta = optionAsMeta
         nsView.onInput = onInput
         nsView.onResize = onResize
     }

@@ -495,6 +495,7 @@ struct VMDetailView: View {
 
     @State private var toastMessage: String?
     @State private var toastDismissTask: Task<Void, Never>?
+    @State private var isDropTargetActive = false
     @State private var agentMaskMessage: String?
     @State private var agentControlMaskEnabled = true
 
@@ -509,6 +510,31 @@ struct VMDetailView: View {
     var body: some View {
         ZStack(alignment: .top) {
             display
+
+            if isDropTargetActive {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .strokeBorder(Color.accentColor, lineWidth: 3)
+                        .background(Color.accentColor.opacity(0.08))
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.doc.fill")
+                            .font(.title3)
+                            .foregroundStyle(Color.accentColor)
+                        Text("Drop files to send to \(vmInstance.name)")
+                            .font(.headline)
+                    }
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 12)
+                    .background(.ultraThinMaterial, in: Capsule())
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(Color.accentColor.opacity(0.45), lineWidth: 1)
+                    }
+                    .shadow(color: .black.opacity(0.25), radius: 12, y: 4)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity)
+            }
 
             if let maskMessage = effectiveAgentMaskMessage {
                 AgentControlMaskOverlay(message: maskMessage) {
@@ -600,6 +626,7 @@ struct VMDetailView: View {
                 frameTimeUs = 0
                 activeSurface = nil
                 agentMaskMessage = nil
+                isDropTargetActive = false
             }
         }
     }
@@ -656,6 +683,12 @@ struct VMDetailView: View {
                         currentFPS = fps
                         frameTimeUs = ftUs
                         hostRefreshHz = hz
+                    },
+                    onFileDropHighlightChanged: { highlighted in
+                        isDropTargetActive = highlighted
+                    },
+                    onDropFiles: { files in
+                        handleDroppedFiles(files)
                     }
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1290,12 +1323,51 @@ struct VMDetailView: View {
     private func sendFileToGuest() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let file = panel.url else { return }
-        do {
-            try vmInstance.sendFileToGuest(file)
-        } catch {
-            showError(title: "Could Not Send File", error: error)
+        panel.allowsMultipleSelection = true
+        guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
+        handleDroppedFiles(panel.urls)
+    }
+
+    private func handleDroppedFiles(_ files: [URL]) {
+        guard !files.isEmpty else { return }
+        guard vmInstance.guestToolsStatus.supportsFileTransfer else {
+            let unavailableError = NSError(
+                domain: Bundle.main.bundleIdentifier ?? "com.bobrvm.app",
+                code: Int(BOBRVM_ERROR_INVALID_STATE.rawValue),
+                userInfo: [
+                    NSLocalizedDescriptionKey:
+                        "Guest tools file transfer is not connected. Install or start the Bobrvm guest agent inside this virtual machine."
+                ]
+            )
+            showError(title: "Could Not Send File", error: unavailableError)
+            return
+        }
+
+        if files.count == 1 {
+            showToast("Sending \(files[0].lastPathComponent)…")
+        } else {
+            showToast("Sending \(files.count) files…")
+        }
+
+        var sentCount = 0
+        var firstError: Error?
+        for file in files {
+            do {
+                try vmInstance.sendFileToGuest(file)
+                sentCount += 1
+            } catch {
+                if firstError == nil {
+                    firstError = error
+                }
+            }
+        }
+
+        if let firstError {
+            showError(title: "Could Not Send File", error: firstError)
+        } else if sentCount == 1 {
+            showToast("Sent \(files[0].lastPathComponent) to guest")
+        } else if sentCount > 1 {
+            showToast("Sent \(sentCount) files to guest")
         }
     }
 
@@ -1478,11 +1550,13 @@ struct VMConsoleWindowView: View {
 struct ConsoleView: View {
     @ObservedObject var vm: VM
     @State private var copiedOutput = false
+    @State private var optionAsMeta = TerminalPreferences.optionAsMeta
 
     var body: some View {
         TerminalConsoleView(
             initialOutput: vm.consoleOutputData,
             events: vm.consoleEventPublisher,
+            optionAsMeta: optionAsMeta,
             onInput: { data in
                 try? vm.writeConsole(data)
             },
@@ -1492,6 +1566,15 @@ struct ConsoleView: View {
         )
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
+                Toggle(isOn: $optionAsMeta) {
+                    Label("Option as Meta", systemImage: "option")
+                }
+                .toggleStyle(.button)
+                .help("Send ESC prefix when pressing Option with keys (Meta)")
+                .onChange(of: optionAsMeta) { _, enabled in
+                    TerminalPreferences.optionAsMeta = enabled
+                }
+
                 Button {
                     copyConsoleOutput()
                 } label: {
@@ -1500,7 +1583,7 @@ struct ConsoleView: View {
                         systemImage: copiedOutput ? "checkmark" : "doc.on.doc"
                     )
                 }
-                .help("Copy console output to clipboard")
+                .help("Copy decoded console output to clipboard")
 
                 Button(role: .destructive) {
                     vm.clearConsoleOutput()
@@ -1513,7 +1596,7 @@ struct ConsoleView: View {
     }
 
     private func copyConsoleOutput() {
-        let text = String(decoding: vm.consoleOutputData, as: UTF8.self)
+        let text = TerminalView.decodePlainText(from: vm.consoleOutputData)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         copiedOutput = true

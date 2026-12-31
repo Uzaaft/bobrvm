@@ -1,3 +1,5 @@
+import AppKit
+import Combine
 import XCTest
 
 @testable import Bobrvm
@@ -171,5 +173,107 @@ final class TerminalEmulatorTests: XCTestCase {
 
         terminal.scrollToBottom()
         XCTAssertEqual(terminal.frame().rowRuns[0].first?.text, "two")
+    }
+
+    func testBracketedPasteTrackerHandlesChunksAndReset() {
+        var tracker = TerminalView.BracketedPasteTracker()
+        XCTAssertFalse(tracker.isEnabled)
+
+        // Split DECSET ?2004h across chunks.
+        tracker.feed(Data("\u{1B}[?1000;20".utf8))
+        XCTAssertFalse(tracker.isEnabled)
+        tracker.feed(Data("04h".utf8))
+        XCTAssertTrue(tracker.isEnabled)
+
+        // Sanitized bracketed paste wraps payload and strips embedded end markers.
+        let payload = TerminalView.encodedPastePayload(
+            for: "echo hi\u{1B}[201~\nnext",
+            bracketedPasteEnabled: tracker.isEnabled
+        )
+        XCTAssertEqual(payload, Data("\u{1B}[200~echo hi\rnext\u{1B}[201~".utf8))
+
+        // DECRST ?2004l disables bracketed paste.
+        tracker.feed(Data("\u{1B}[?2004l".utf8))
+        XCTAssertFalse(tracker.isEnabled)
+
+        // RIS full reset disables bracketed paste.
+        tracker.feed(Data("\u{1B}[?2004h".utf8))
+        XCTAssertTrue(tracker.isEnabled)
+        tracker.feed(Data("\u{1B}c".utf8))
+        XCTAssertFalse(tracker.isEnabled)
+    }
+
+    func testDecodePlainTextStripsANSIAndAppliesOverwrites() {
+        let raw = Data(
+            "\u{1B}]0;Linux Console\u{07}\u{1B}[1;32muser@vm\u{1B}[0m:~$ ls\r\n"
+                .appending("loading 10%\rloading 100%\r\nabc\u{08}d\r\n")
+                .utf8
+        )
+        let decoded = TerminalView.decodePlainText(from: raw)
+        XCTAssertEqual(decoded, "user@vm:~$ ls\nloading 100%\nabd")
+    }
+
+    func testOptionAsMetaEncodesEscapedCharactersAndArrows() throws {
+        let optionB = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.option],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "∫",
+                charactersIgnoringModifiers: "b",
+                isARepeat: false,
+                keyCode: 11
+            )
+        )
+        XCTAssertEqual(
+            TerminalView.encodeKeyEvent(optionB, optionAsMeta: true),
+            Data([0x1B, 0x62])
+        )
+        XCTAssertEqual(
+            TerminalView.encodeKeyEvent(optionB, optionAsMeta: false),
+            Data("∫".utf8)
+        )
+
+        let optionRight = try XCTUnwrap(
+            NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.option],
+                timestamp: 0,
+                windowNumber: 0,
+                context: nil,
+                characters: "",
+                charactersIgnoringModifiers: "",
+                isARepeat: false,
+                keyCode: 124
+            )
+        )
+        XCTAssertEqual(
+            TerminalView.encodeKeyEvent(optionRight, optionAsMeta: true),
+            Data([0x1B, 0x66])
+        )
+    }
+
+    @MainActor
+    func testTerminalViewFontZoomClampsAndResets() {
+        let subject = PassthroughSubject<ConsoleEvent, Never>()
+        let view = TerminalView(
+            initialOutput: Data(),
+            events: subject.eraseToAnyPublisher(),
+            fontSizePoints: 12,
+            optionAsMeta: false
+        )
+        XCTAssertEqual(view.fontSizePoints, 12)
+        view.setFontSize(15, persist: false)
+        XCTAssertEqual(view.fontSizePoints, 15)
+        view.setFontSize(99, persist: false)
+        XCTAssertEqual(view.fontSizePoints, TerminalView.maxFontSizePoints)
+        view.setFontSize(2, persist: false)
+        XCTAssertEqual(view.fontSizePoints, TerminalView.minFontSizePoints)
+        view.setFontSize(TerminalView.defaultFontSizePoints, persist: false)
+        XCTAssertEqual(view.fontSizePoints, TerminalView.defaultFontSizePoints)
     }
 }

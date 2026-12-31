@@ -630,6 +630,255 @@ final class BobrvmKitTests: XCTestCase {
         XCTAssertEqual(runtime.calls, ["start", "pause", "resume", "stop", "destroy"])
         XCTAssertEqual(instance.state, .stopped)
     }
+
+    func testGPUCapabilitiesQueryAndDisplayLabels() {
+        let current = GPUCapabilities.current
+        XCTAssertTrue(current.supports2D)
+        XCTAssertTrue(current.supportsVirgl)
+
+        let virglOnly = GPUCapabilities(
+            supports2D: true,
+            supportsVirgl: true,
+            supportsVenus: false,
+            venusAvailable: false
+        )
+        XCTAssertEqual(virglOnly.displayLabel(gpu3DEnabled: false), "Metal · 2D")
+        XCTAssertEqual(virglOnly.displayLabel(gpu3DEnabled: true), "Metal · virgl 3D")
+        XCTAssertEqual(virglOnly.toggleTitle, "3D acceleration (virgl · Metal)")
+
+        let venusReady = GPUCapabilities(
+            supports2D: true,
+            supportsVirgl: true,
+            supportsVenus: true,
+            venusAvailable: true
+        )
+        XCTAssertEqual(venusReady.displayLabel(gpu3DEnabled: false), "Metal · 2D")
+        XCTAssertEqual(
+            venusReady.displayLabel(gpu3DEnabled: true),
+            "Metal · Venus (OpenGL 4.3 / Vulkan)"
+        )
+        XCTAssertEqual(venusReady.toggleTitle, "3D acceleration (Venus · OpenGL 4.3 / Vulkan)")
+    }
+
+    @MainActor
+    func testVMRuntimeFailureCallbackSurfacesErrorAndBusyCodeMapsActionably() throws {
+        let busy = BobrvmError(code: Int32(BOBRVM_ERROR_HYPERVISOR_BUSY.rawValue))
+        guard case .hypervisorBusy = busy else {
+            return XCTFail("Expected .hypervisorBusy for code 14")
+        }
+        XCTAssertTrue(busy.localizedDescription.contains("Hypervisor"))
+
+        let app = try App()
+        let delegate = RecordingErrorDelegate()
+        app.delegate = delegate
+        let vm = try app.createVM(config: VMConfig())
+        defer { vm.destroy() }
+
+        vm.handleRuntimeStateChange(
+            rawState: BOBRVM_VM_STATE_FAILED.rawValue,
+            errorMessage: "Shared networking helper missing"
+        )
+        XCTAssertEqual(vm.lastErrorMessage, "Shared networking helper missing")
+        XCTAssertEqual(delegate.errors, ["Shared networking helper missing"])
+        XCTAssertEqual(vm.state, .stopped)
+
+        vm.clearLastError()
+        XCTAssertNil(vm.lastErrorMessage)
+    }
+
+    func testModifierPressedStateTracksSpecificModifierKeyCode() {
+        // Releasing Shift while still holding Command must report Shift as released.
+        XCTAssertEqual(
+            VMSurfaceView.modifierPressedState(
+                for: VMSurfaceView.keyCodeLeftShift,
+                flags: [.command]
+            ),
+            false
+        )
+        // Pressing Left Shift with device-dependent left mask set must not mark Right Shift pressed.
+        let leftShiftOnly = NSEvent.ModifierFlags(rawValue: NSEvent.ModifierFlags.shift.rawValue | 0x02)
+        XCTAssertEqual(
+            VMSurfaceView.modifierPressedState(
+                for: VMSurfaceView.keyCodeLeftShift,
+                flags: leftShiftOnly
+            ),
+            true
+        )
+        XCTAssertEqual(
+            VMSurfaceView.modifierPressedState(
+                for: VMSurfaceView.keyCodeRightShift,
+                flags: leftShiftOnly
+            ),
+            false
+        )
+        // Caps Lock and non-modifier keys return nil (handled separately).
+        XCTAssertNil(
+            VMSurfaceView.modifierPressedState(
+                for: VMSurfaceView.keyCodeCapsLock,
+                flags: [.capsLock]
+            )
+        )
+        XCTAssertNil(VMSurfaceView.modifierPressedState(for: 0x00, flags: [.shift]))
+    }
+
+    func testCommandControlKeySwapMapping() {
+        XCTAssertEqual(
+            VMSurfaceView.mappedKeyCode(VMSurfaceView.keyCodeLeftCommand, swapCommandAndControl: true),
+            VMSurfaceView.keyCodeLeftControl
+        )
+        XCTAssertEqual(
+            VMSurfaceView.mappedKeyCode(VMSurfaceView.keyCodeLeftControl, swapCommandAndControl: true),
+            VMSurfaceView.keyCodeLeftCommand
+        )
+        XCTAssertEqual(
+            VMSurfaceView.mappedKeyCode(VMSurfaceView.keyCodeRightCommand, swapCommandAndControl: true),
+            VMSurfaceView.keyCodeRightControl
+        )
+        XCTAssertEqual(
+            VMSurfaceView.mappedKeyCode(VMSurfaceView.keyCodeLeftCommand, swapCommandAndControl: false),
+            VMSurfaceView.keyCodeLeftCommand
+        )
+    }
+
+    func testHiResScrollScalingAndNaturalDirection() {
+        var pendingX = 0.0
+        var pendingY = 0.0
+
+        // Precise trackpad swipe: 10 points -> 30 hi-res units (1/4 of a detent, not 10 detents!).
+        let precise = VMSurfaceView.hiResScrollDeltas(
+            deltaX: 0,
+            deltaY: -10.0,
+            hasPreciseDeltas: true,
+            isDirectionInverted: true,
+            naturalScrolling: true,
+            pendingX: &pendingX,
+            pendingY: &pendingY
+        )
+        XCTAssertEqual(precise.dx, 0)
+        XCTAssertEqual(precise.dy, -30)
+
+        // Turning off natural scrolling flips direction.
+        let traditional = VMSurfaceView.hiResScrollDeltas(
+            deltaX: 0,
+            deltaY: -10.0,
+            hasPreciseDeltas: true,
+            isDirectionInverted: true,
+            naturalScrolling: false,
+            pendingX: &pendingX,
+            pendingY: &pendingY
+        )
+        XCTAssertEqual(traditional.dy, 30)
+
+        // Discrete mouse wheel 1 line -> 120 hi-res units (1 full detent).
+        let discrete = VMSurfaceView.hiResScrollDeltas(
+            deltaX: 0,
+            deltaY: 1.0,
+            hasPreciseDeltas: false,
+            isDirectionInverted: true,
+            naturalScrolling: true,
+            pendingX: &pendingX,
+            pendingY: &pendingY
+        )
+        XCTAssertEqual(discrete.dy, 120)
+
+        // Sub-unit trackpad remainder accumulates cleanly across tiny events.
+        pendingX = 0
+        pendingY = 0
+        let firstTiny = VMSurfaceView.hiResScrollDeltas(
+            deltaX: 0,
+            deltaY: 0.2,
+            hasPreciseDeltas: true,
+            isDirectionInverted: true,
+            naturalScrolling: true,
+            pendingX: &pendingX,
+            pendingY: &pendingY
+        )
+        XCTAssertEqual(firstTiny.dy, 0)
+        let secondTiny = VMSurfaceView.hiResScrollDeltas(
+            deltaX: 0,
+            deltaY: 0.2,
+            hasPreciseDeltas: true,
+            isDirectionInverted: true,
+            naturalScrolling: true,
+            pendingX: &pendingX,
+            pendingY: &pendingY
+        )
+        XCTAssertEqual(secondTiny.dy, 1)
+    }
+
+    func testRetinaMatchWindowPreservesNativeResolutionAndLetterboxesFixedModes() {
+        let defaultCap = CGSize(width: 1920, height: 1080)
+
+        // Native Retina MacBook drawables are NOT clamped to 1920x1080 in Match Window + Retina.
+        let retina13 = VMSurfaceView.resolveGuestDisplaySize(
+            drawableSize: CGSize(width: 2560, height: 1600),
+            fixedDisplaySize: nil,
+            fixedDisplayScale: nil,
+            retinaEnabled: true,
+            configuredMaxSize: defaultCap
+        )
+        XCTAssertEqual(retina13, CGSize(width: 2560, height: 1600))
+
+        let retina14 = VMSurfaceView.resolveGuestDisplaySize(
+            drawableSize: CGSize(width: 3024, height: 1964),
+            fixedDisplaySize: nil,
+            fixedDisplayScale: nil,
+            retinaEnabled: true,
+            configuredMaxSize: defaultCap
+        )
+        XCTAssertEqual(retina14, CGSize(width: 3024, height: 1964))
+
+        // Oversized multi-monitor drawables are bounded to 5120x3200 max.
+        let capped = VMSurfaceView.resolveGuestDisplaySize(
+            drawableSize: CGSize(width: 6400, height: 4000),
+            fixedDisplaySize: nil,
+            fixedDisplayScale: nil,
+            retinaEnabled: true,
+            configuredMaxSize: defaultCap
+        )
+        XCTAssertEqual(capped, CGSize(width: 5120, height: 3200))
+
+        // Fixed 16:9 mode in a 4:3 window is letterboxed vertically.
+        let letterboxed = VMSurfaceView.displayContentRect(
+            in: CGRect(x: 0, y: 0, width: 1600, height: 1200),
+            fixedDisplaySize: CGSize(width: 1920, height: 1080)
+        )
+        XCTAssertEqual(letterboxed.width, 1600, accuracy: 0.5)
+        XCTAssertEqual(letterboxed.height, 900, accuracy: 0.5)
+        XCTAssertEqual(letterboxed.minY, 150, accuracy: 0.5)
+
+        // Top-left of letterboxed rect maps to (0, 0) in surface coordinates.
+        let topLeft = VMSurfaceView.mapViewPointToSurface(
+            CGPoint(x: letterboxed.minX, y: letterboxed.maxY),
+            contentRect: letterboxed
+        )
+        XCTAssertEqual(topLeft.x, 0, accuracy: 0.5)
+        XCTAssertEqual(topLeft.y, 0, accuracy: 0.5)
+    }
+
+    func testRegularFileURLFilterRejectsDirectoriesAndMissingPaths() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appendingPathComponent("notes.txt")
+        try Data("hello".utf8).write(to: file)
+        let missing = dir.appendingPathComponent("missing.txt")
+
+        let filtered = VMSurfaceView.regularFileURLs(from: [dir, file, missing])
+        XCTAssertEqual(filtered, [file])
+    }
+}
+
+@MainActor
+private final class RecordingErrorDelegate: BobrvmAppDelegate {
+    private(set) var errors: [String] = []
+
+    func app(_ app: App, vm: VM, didFailWithError message: String) {
+        _ = app
+        _ = vm
+        errors.append(message)
+    }
 }
 
 @MainActor

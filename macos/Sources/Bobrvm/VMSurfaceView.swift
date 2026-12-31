@@ -122,6 +122,9 @@ public final class VMSurfaceView: NSView {
             updateTelemetryTimer()
         }
     }
+    public var onFileDropHighlightChanged: ((Bool) -> Void)?
+    public var onDropFiles: (([URL]) -> Void)?
+    private var isDropTargetHighlighted = false
 
     static func sanitizedDisplayScale(_ value: CGFloat?) -> CGFloat? {
         guard let value, value.isFinite, value > 0 else { return nil }
@@ -291,6 +294,7 @@ public final class VMSurfaceView: NSView {
         metalLayer.frame = bounds
         containerLayer.addSublayer(metalLayer)
         layer = containerLayer
+        registerForDraggedTypes([.fileURL])
     }
 
     deinit {
@@ -1062,6 +1066,76 @@ public final class VMSurfaceView: NSView {
             rect: bounds, options: options, owner: self, userInfo: nil)
         addTrackingArea(trackingArea)
     }
+
+    // MARK: - Drag and Drop File Transfer
+
+    static func regularFileURLs(from urls: [URL]) -> [URL] {
+        let fm = FileManager.default
+        return urls.filter { url in
+            guard url.isFileURL else { return false }
+            var isDirectory: ObjCBool = false
+            return fm.fileExists(atPath: url.path, isDirectory: &isDirectory)
+                && !isDirectory.boolValue
+        }
+    }
+
+    private static func droppedRegularFiles(from pasteboard: NSPasteboard) -> [URL] {
+        let options: [NSPasteboard.ReadingOptionKey: Any] = [
+            .urlReadingFileURLsOnly: true
+        ]
+        guard let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: options) as? [URL]
+        else {
+            return []
+        }
+        return regularFileURLs(from: urls)
+    }
+
+    private func setDropTargetHighlighted(_ highlighted: Bool) {
+        guard isDropTargetHighlighted != highlighted else { return }
+        isDropTargetHighlighted = highlighted
+        onFileDropHighlightChanged?(highlighted)
+    }
+
+    public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !isInputBlocked, onDropFiles != nil else {
+            setDropTargetHighlighted(false)
+            return []
+        }
+        let files = Self.droppedRegularFiles(from: sender.draggingPasteboard)
+        guard !files.isEmpty else {
+            setDropTargetHighlighted(false)
+            return []
+        }
+        setDropTargetHighlighted(true)
+        return .copy
+    }
+
+    public override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
+        guard !isInputBlocked, onDropFiles != nil else {
+            setDropTargetHighlighted(false)
+            return []
+        }
+        return isDropTargetHighlighted ? .copy : []
+    }
+
+    public override func draggingExited(_ sender: NSDraggingInfo?) {
+        _ = sender
+        setDropTargetHighlighted(false)
+    }
+
+    public override func draggingEnded(_ sender: NSDraggingInfo) {
+        _ = sender
+        setDropTargetHighlighted(false)
+    }
+
+    public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        setDropTargetHighlighted(false)
+        guard !isInputBlocked, let onDropFiles else { return false }
+        let files = Self.droppedRegularFiles(from: sender.draggingPasteboard)
+        guard !files.isEmpty else { return false }
+        onDropFiles(files)
+        return true
+    }
 }
 
 // MARK: - Input Preferences
@@ -1575,6 +1649,8 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
     public var onRefreshRateChange: ((Int) -> Void)?
     public var onSurfaceReady: ((Surface?) -> Void)?
     public var onTelemetry: ((_ fps: Int, _ frameTimeUs: Int, _ refreshHz: Int) -> Void)?
+    public var onFileDropHighlightChanged: ((Bool) -> Void)?
+    public var onDropFiles: (([URL]) -> Void)?
 
     public init(
         vmInstance: VMInstance,
@@ -1585,7 +1661,9 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
         agentMaskMessage: String? = nil,
         onRefreshRateChange: ((Int) -> Void)? = nil,
         onSurfaceReady: ((Surface?) -> Void)? = nil,
-        onTelemetry: ((_ fps: Int, _ frameTimeUs: Int, _ refreshHz: Int) -> Void)? = nil
+        onTelemetry: ((_ fps: Int, _ frameTimeUs: Int, _ refreshHz: Int) -> Void)? = nil,
+        onFileDropHighlightChanged: ((Bool) -> Void)? = nil,
+        onDropFiles: (([URL]) -> Void)? = nil
     ) {
         self.vmInstance = vmInstance
         self.fpsLimit = fpsLimit
@@ -1596,6 +1674,8 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
         self.onRefreshRateChange = onRefreshRateChange
         self.onSurfaceReady = onSurfaceReady
         self.onTelemetry = onTelemetry
+        self.onFileDropHighlightChanged = onFileDropHighlightChanged
+        self.onDropFiles = onDropFiles
     }
 
     public func makeNSView(context: Context) -> VMSurfaceView {
@@ -1631,6 +1711,8 @@ public struct VMSurfaceRepresentable: NSViewRepresentable {
         view.onRefreshRateChange = onRefreshRateChange
         view.onSurfaceReady = onSurfaceReady
         view.onTelemetry = onTelemetry
+        view.onFileDropHighlightChanged = onFileDropHighlightChanged
+        view.onDropFiles = onDropFiles
         view.fpsLimit = fpsLimit
         view.throttleInBackground = throttleInBackground
         view.fixedDisplaySize = fixedDisplaySize
