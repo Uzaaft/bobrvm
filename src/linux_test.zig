@@ -29,5 +29,6 @@ test {
     _ = std.testing.refAllDecls(@import("virtio/balloon.zig"));
     _ = std.testing.refAllDecls(@import("virtio/snd.zig"));
     _ = std.testing.refAllDecls(@import("virtio/p9.zig"));
+    _ = std.testing.refAllDecls(@import("virtio/fs.zig"));
     _ = @import("cli/Config.zig");
 }

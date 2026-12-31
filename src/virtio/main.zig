@@ -29,7 +29,8 @@ pub const Snd = @import("snd.zig").Snd;
 pub const snd = @import("snd.zig");
 pub const P9 = @import("p9.zig").P9;
 pub const p9 = @import("p9.zig");
-// pub const Fs = @import("fs.zig");
+pub const Fs = @import("fs.zig").Fs;
+pub const fs = @import("fs.zig");
 
 pub const VirtQueue = Queue.VirtQueue;
 pub const Desc = Queue.Desc;
@@ -80,6 +81,7 @@ test {
     _ = @import("rtc.zig");
     _ = @import("rng.zig");
     _ = @import("p9.zig");
+    _ = @import("fs.zig");
     _ = @import("ring.zig");
 }
 

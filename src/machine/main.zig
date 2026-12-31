@@ -337,6 +337,7 @@ const VirtioMmioDevice = union(enum) {
     balloon: *virtio.Balloon,
     snd: *virtio.Snd,
     p9: *virtio.P9,
+    fs: *virtio.Fs,
 
     fn setGuestMemory(self: VirtioMmioDevice, memory: GuestMemory) void {
         switch (self) {
@@ -548,6 +549,10 @@ pub const Machine = struct {
     /// Virtio 9p shared folder (present with config.shared_dir).
     p9: ?*virtio.P9 = null,
     p9_slot: u8 = 0,
+
+    /// Virtio-fs (FUSE 7.x) shared folder (present with config.shared_dir).
+    fs: ?*virtio.Fs = null,
+    fs_slot: u8 = 0,
 
     /// qemu-guest-agent channel on console port QGA_PORT
     /// ("org.qemu.guest_agent.0"). Talks to the stock distro agent.
@@ -784,6 +789,11 @@ pub const Machine = struct {
         if (self.p9) |p9_dev| {
             p9_dev.deinit();
             self.p9 = null;
+        }
+
+        if (self.fs) |fs_dev| {
+            fs_dev.deinit();
+            self.fs = null;
         }
 
         if (self.balloon) |balloon_dev| {
@@ -3800,11 +3810,13 @@ pub const Machine = struct {
         // Count virtio devices: console (slot 0) + block devices + gpu
         // + keyboard + mouse (input accompanies the display) + net + rng
         // (always present) + 9p (with shared_dir) + balloon (always present)
+        // + snd (opt-in) + virtio-fs (with shared_dir).
         const virtio_count: u8 = 1 + self.config.blockDeviceCount() +
             (if (self.config.enable_gpu) @as(u8, 3) else 0) +
             @intFromBool(self.config.enable_net) + 1 +
             @intFromBool(self.config.shared_dir != null) + 1 +
-            @intFromBool(self.config.enable_snd);
+            @intFromBool(self.config.enable_snd) +
+            @intFromBool(self.config.shared_dir != null);
 
         const config = dtb.DtbConfig{
             .ram_base = MemoryLayout.RAM_BASE,
@@ -4213,6 +4225,20 @@ pub const Machine = struct {
                 sndIrqCallback,
             );
             log.debug("initialized virtio-snd at slot {}", .{self.snd_slot});
+        }
+
+        // Virtio-fs (FUSE 7.x) shared folder, placed after balloon/snd so existing
+        // virtio-mmio slot indices and snapshots remain unchanged.
+        if (self.config.shared_dir) |dir| {
+            self.fs_slot = self.balloon_slot + 1 + @intFromBool(self.config.enable_snd);
+            self.fs = try virtio.Fs.init(self.alloc, "host", dir, self.config.share_read_only);
+            self.fs.?.server.access_enabled = !self.config.isolate_host;
+            self.registerVirtioMmioDevice(
+                self.fs_slot,
+                .{ .fs = self.fs.? },
+                fsIrqCallback,
+            );
+            log.debug("initialized virtio-fs at slot {} sharing {s}", .{ self.fs_slot, dir });
         }
 
         // Initialize PCIe ECAM host bridge for UEFI boot
@@ -5208,6 +5234,12 @@ pub const Machine = struct {
     fn p9IrqCallback(self: *Machine, level: bool) void {
         if (self.gic_device) |gic_dev| {
             gic_dev.setSpiPending(64 + @as(u32, self.p9_slot), level);
+        }
+    }
+
+    fn fsIrqCallback(self: *Machine, level: bool) void {
+        if (self.gic_device) |gic_dev| {
+            gic_dev.setSpiPending(64 + @as(u32, self.fs_slot), level);
         }
     }
 

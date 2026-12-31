@@ -7,23 +7,47 @@
 //!
 //! Scope: everything a dev-workflow mount needs — version/attach/walk/
 //! open/create/read/write/readdir/getattr/setattr(size,mode)/mkdir/
-//! unlinkat/statfs/fsync/readlink/clunk. Not implemented (Rlerror
-//! EOPNOTSUPP): symlink/mknod/link/rename/xattr/locks.
+//! unlinkat/statfs/fsync/readlink/symlink/mknod/rename/renameat/link/clunk.
+//! Not implemented (Rlerror EOPNOTSUPP): xattr/locks/special device mknod.
 //!
-//! Security: walks reject "" / "." / ".." and names containing '/', so
-//! the export root cannot be escaped.
+//! Security: walks and mutations reject "" / "." / ".." and names containing
+//! '/', and all host syscalls are anchored on root/directory fds with
+//! `O_NOFOLLOW` / `AT_SYMLINK_NOFOLLOW`, so the export root cannot be escaped.
+//!
+//! Performance: each `Fid` caches an open directory fd (and/or parent dir fd)
+//! bounded by `MAX_CACHED_FDS`, eliminating repeated root-to-leaf path walks.
 //!
 //! The guest is Linux: Tlopen/Tlcreate flags arrive as LINUX O_* values
 //! and Rlerror wants LINUX errno numbers — both are translated here
 //! (Darwin's differ).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const assert = @import("../quirks.zig").inlineAssert;
 const c = @import("p9_c");
 
 extern "c" fn fdopendir(fd: std.c.fd_t) ?*std.c.DIR;
 extern "c" fn rewinddir(dir: *std.c.DIR) void;
+extern "c" fn renameat(
+    olddirfd: std.c.fd_t,
+    oldpath: [*:0]const u8,
+    newdirfd: std.c.fd_t,
+    newpath: [*:0]const u8,
+) c_int;
+extern "c" fn symlinkat(
+    target: [*:0]const u8,
+    newdirfd: std.c.fd_t,
+    linkpath: [*:0]const u8,
+) c_int;
+extern "c" fn linkat(
+    olddirfd: std.c.fd_t,
+    oldpath: [*:0]const u8,
+    newdirfd: std.c.fd_t,
+    newpath: [*:0]const u8,
+    flags: c_int,
+) c_int;
+extern "c" fn mkfifoat(dirfd: std.c.fd_t, pathname: [*:0]const u8, mode: std.c.mode_t) c_int;
 
 extern "c" fn preadv(
     fd: std.c.fd_t,
@@ -48,12 +72,17 @@ pub const Tlerror = 6; // R only
 pub const Tstatfs = 8;
 pub const Tlopen = 12;
 pub const Tlcreate = 14;
+pub const Tsymlink = 16;
+pub const Tmknod = 18;
+pub const Trename = 20;
 pub const Treadlink = 22;
 pub const Tgetattr = 24;
 pub const Tsetattr = 26;
 pub const Treaddir = 40;
 pub const Tfsync = 50;
+pub const Tlink = 70;
 pub const Tmkdir = 72;
+pub const Trenameat = 74;
 pub const Tunlinkat = 76;
 pub const Tversion = 100;
 pub const Tattach = 104;
@@ -65,11 +94,13 @@ pub const Tclunk = 120;
 pub const Tremove = 122;
 
 // Linux errno values (the guest's dialect).
+pub const L_EPERM: u32 = 1;
 pub const L_ENOENT: u32 = 2;
 pub const L_EIO: u32 = 5;
 pub const L_EBADF: u32 = 9;
 pub const L_EACCES: u32 = 13;
 pub const L_EEXIST: u32 = 17;
+pub const L_EXDEV: u32 = 18;
 pub const L_ENOTDIR: u32 = 20;
 pub const L_EISDIR: u32 = 21;
 pub const L_EINVAL: u32 = 22;
@@ -89,6 +120,7 @@ const L_O_DIRECTORY: u32 = 0o200000;
 
 pub const MSIZE_MAX: u32 = 1024 * 1024;
 const MAX_OPEN_DIRS: usize = 64;
+const MAX_CACHED_FDS: usize = 512;
 const MAX_QIDS_STACK: usize = 256;
 
 /// One lookahead directory entry saved when a `Treaddir` chunk fills up so
@@ -106,6 +138,14 @@ const Fid = struct {
     rel: []u8,
     /// Open host file descriptor (set by lopen/lcreate).
     fd: ?std.c.fd_t = null,
+    /// Cached open directory fd when this fid refers to a directory.
+    dir_fd: ?std.c.fd_t = null,
+    /// True if `dir_fd` is owned by this fid (false when borrowing `root_fd`).
+    dir_fd_owned: bool = false,
+    /// Cached open directory fd of this fid's parent (non-root fids).
+    parent_fd: ?std.c.fd_t = null,
+    /// True if `parent_fd` is owned by this fid (false when borrowing `root_fd`).
+    parent_fd_owned: bool = false,
     /// Linux open flags recorded at lopen/lcreate so a snapshot restore
     /// can re-open the file the same way (null = never opened).
     open_linux_flags: ?u32 = null,
@@ -117,6 +157,8 @@ const Fid = struct {
     dir_eof: bool = false,
     /// Entry read from `dir` that did not fit in the previous chunk.
     dir_pending: ?CachedDirent = null,
+    /// True if this fid refers to a directory.
+    is_dir: bool = false,
     /// True if this fid refers to a symlink (blocks traversal/child ops).
     is_symlink: bool = false,
 };
@@ -129,6 +171,8 @@ pub const P9Server = struct {
     root_fd: ?std.c.fd_t = null,
     /// Count of currently open cached `DIR*` streams (capped at `MAX_OPEN_DIRS`).
     open_dirs: usize = 0,
+    /// Count of owned cached directory/parent fds across fids (capped at `MAX_CACHED_FDS`).
+    cached_fds: usize = 0,
     fids: std.AutoHashMap(u32, Fid),
     msize: u32 = MSIZE_MAX,
     /// Host-side read-only enforcement. When set, every mutating
@@ -213,6 +257,84 @@ pub const P9Server = struct {
         }
     }
 
+    fn closeFidCachedFds(self: *P9Server, fid: *Fid) void {
+        if (fid.dir_fd) |fd| {
+            if (fid.dir_fd_owned) {
+                _ = std.c.close(fd);
+                assert(self.cached_fds > 0);
+                self.cached_fds -= 1;
+            }
+            fid.dir_fd = null;
+            fid.dir_fd_owned = false;
+        }
+        if (fid.parent_fd) |fd| {
+            if (fid.parent_fd_owned) {
+                _ = std.c.close(fd);
+                assert(self.cached_fds > 0);
+                self.cached_fds -= 1;
+            }
+            fid.parent_fd = null;
+            fid.parent_fd_owned = false;
+        }
+    }
+
+    fn setFidDirFd(self: *P9Server, fid: *Fid, dir_handle: DirHandle) void {
+        if (fid.dir_fd) |old| {
+            if (fid.dir_fd_owned) {
+                _ = std.c.close(old);
+                assert(self.cached_fds > 0);
+                self.cached_fds -= 1;
+            }
+        }
+        if (dir_handle.owned) {
+            if (self.cached_fds >= MAX_CACHED_FDS) self.evictOneCachedFd(fid);
+            if (self.cached_fds >= MAX_CACHED_FDS) {
+                dir_handle.close();
+                fid.dir_fd = null;
+                fid.dir_fd_owned = false;
+                return;
+            }
+            self.cached_fds += 1;
+        }
+        fid.dir_fd = dir_handle.fd;
+        fid.dir_fd_owned = dir_handle.owned;
+    }
+
+    fn setFidParentFd(self: *P9Server, fid: *Fid, dir_handle: DirHandle) void {
+        if (fid.parent_fd) |old| {
+            if (fid.parent_fd_owned) {
+                _ = std.c.close(old);
+                assert(self.cached_fds > 0);
+                self.cached_fds -= 1;
+            }
+        }
+        if (dir_handle.owned) {
+            if (self.cached_fds >= MAX_CACHED_FDS) self.evictOneCachedFd(fid);
+            if (self.cached_fds >= MAX_CACHED_FDS) {
+                dir_handle.close();
+                fid.parent_fd = null;
+                fid.parent_fd_owned = false;
+                return;
+            }
+            self.cached_fds += 1;
+        }
+        fid.parent_fd = dir_handle.fd;
+        fid.parent_fd_owned = dir_handle.owned;
+    }
+
+    fn evictOneCachedFd(self: *P9Server, keep_fid: ?*const Fid) void {
+        var iter = self.fids.valueIterator();
+        while (iter.next()) |candidate| {
+            if (keep_fid) |keep| {
+                if (candidate == keep) continue;
+            }
+            if (candidate.dir_fd_owned or candidate.parent_fd_owned) {
+                self.closeFidCachedFds(candidate);
+                return;
+            }
+        }
+    }
+
     fn deinitFids(self: *P9Server) void {
         var iter = self.fids.valueIterator();
         while (iter.next()) |fid| self.dropFid(fid);
@@ -221,6 +343,7 @@ pub const P9Server = struct {
 
     fn dropFid(self: *P9Server, fid: *Fid) void {
         self.closeFidDir(fid);
+        self.closeFidCachedFds(fid);
         if (fid.fd) |fd| _ = std.c.close(fd);
         self.alloc.free(fid.rel);
     }
@@ -241,8 +364,14 @@ pub const P9Server = struct {
         const owned = try self.alloc.dupe(u8, rel);
         errdefer self.alloc.free(owned);
         var fid = Fid{ .rel = owned, .open_linux_flags = open_flags };
+        errdefer {
+            self.closeFidCachedFds(&fid);
+            if (fid.fd) |fd| _ = std.c.close(fd);
+        }
         if (self.ensureRootFd()) |root_fd| {
             if (owned.len == 0) {
+                fid.is_dir = true;
+                self.setFidDirFd(&fid, .{ .fd = root_fd, .owned = false });
                 if (open_flags) |flags| {
                     const fd = std.c.openat(root_fd, ".", linuxFlagsToDarwin(flags));
                     if (fd >= 0) fid.fd = fd;
@@ -250,7 +379,6 @@ pub const P9Server = struct {
             } else {
                 var name_buf: [std.fs.max_path_bytes]u8 = undefined;
                 if (resolveParentAtRoot(root_fd, owned, &name_buf)) |target| {
-                    defer target.dir.close();
                     var st: HostStat = undefined;
                     if (c.fstatat(
                         target.dir.fd,
@@ -258,7 +386,9 @@ pub const P9Server = struct {
                         &st,
                         c.AT_SYMLINK_NOFOLLOW,
                     ) == 0) {
-                        fid.is_symlink = (st.st_mode & c.S_IFMT) == c.S_IFLNK;
+                        const mode = statMode(st);
+                        fid.is_symlink = std.c.S.ISLNK(mode);
+                        fid.is_dir = std.c.S.ISDIR(mode);
                     }
                     if (open_flags) |flags| {
                         if (!fid.is_symlink) {
@@ -270,6 +400,7 @@ pub const P9Server = struct {
                             if (fd >= 0) fid.fd = fd;
                         }
                     }
+                    self.setFidParentFd(&fid, target.dir);
                 } else |_| {}
             }
         } else |_| {}
@@ -450,8 +581,10 @@ pub const P9Server = struct {
     fn errnoToLinux() u32 {
         return switch (std.c.errno(@as(c_int, -1))) {
             .NOENT => L_ENOENT,
-            .ACCES, .PERM => L_EACCES,
+            .PERM => L_EPERM,
+            .ACCES => L_EACCES,
             .EXIST => L_EEXIST,
+            .XDEV => L_EXDEV,
             .NOTDIR => L_ENOTDIR,
             .ISDIR => L_EISDIR,
             .INVAL => L_EINVAL,
@@ -459,6 +592,7 @@ pub const P9Server = struct {
             .NOTEMPTY => L_ENOTEMPTY,
             .LOOP => L_ELOOP,
             .BADF => L_EBADF,
+            .OPNOTSUPP => L_EOPNOTSUPP,
             else => L_EIO,
         };
     }
@@ -490,6 +624,112 @@ pub const P9Server = struct {
         return oflags;
     }
 
+    /// Open a child directory with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`,
+    /// falling back to macOS `O_SEARCH` (`O_EXEC | O_DIRECTORY`) on `EACCES`
+    /// so execute-only directories remain traversable.
+    fn openDirChild(parent_fd: std.c.fd_t, name_z: [*:0]const u8) std.c.fd_t {
+        const oflags = dirNoFollowFlags();
+        const fd = std.c.openat(parent_fd, name_z, oflags);
+        if (fd >= 0) return fd;
+        if (comptime builtin.os.tag == .macos) {
+            if (std.c.errno(@as(c_int, -1)) == .ACCES) {
+                // macOS O_EXEC = 0x40000000; O_SEARCH = O_EXEC | O_DIRECTORY.
+                const raw: u32 = (@as(u32, @bitCast(oflags)) & ~@as(u32, 0x3)) | 0x4000_0000;
+                return std.c.openat(parent_fd, name_z, @bitCast(raw));
+            }
+        }
+        return fd;
+    }
+
+    fn baseName(rel: []const u8) []const u8 {
+        if (std.mem.lastIndexOfScalar(u8, rel, '/')) |sep| {
+            return rel[sep + 1 ..];
+        }
+        return rel;
+    }
+
+    /// Obtain a directory handle for `fid` (borrowed if cached, owned fallback if cache full).
+    fn borrowOrOpenFidDir(self: *P9Server, fid: *Fid) Error!DirHandle {
+        if (fid.is_symlink) return error.Access;
+        if (fid.dir_fd) |fd| return .{ .fd = fd, .owned = false };
+        const root_fd = try self.ensureRootFd();
+        if (fid.rel.len == 0) {
+            fid.is_dir = true;
+            self.setFidDirFd(fid, .{ .fd = root_fd, .owned = false });
+            return .{ .fd = root_fd, .owned = false };
+        }
+        const dir_handle = if (fid.parent_fd) |pfd| blk: {
+            var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const name_z = try nameZInto(baseName(fid.rel), &name_buf);
+            const fd = openDirChild(pfd, name_z.ptr);
+            if (fd < 0) return error.Errno;
+            break :blk DirHandle{ .fd = fd, .owned = true };
+        } else try openDirAtRoot(root_fd, fid.rel);
+        fid.is_dir = true;
+        if (self.cached_fds < MAX_CACHED_FDS) {
+            self.setFidDirFd(fid, dir_handle);
+            return .{ .fd = fid.dir_fd.?, .owned = false };
+        }
+        return dir_handle;
+    }
+
+    /// Resolve a non-root `fid` to its parent dir handle and basename without
+    /// walking from `root_fd` when `fid.parent_fd` is already cached.
+    fn resolveFidParent(
+        self: *P9Server,
+        fid: *Fid,
+        name_storage: []u8,
+    ) Error!ResolvedParent {
+        assert(fid.rel.len > 0);
+        if (fid.parent_fd) |pfd| {
+            const name_z = try nameZInto(baseName(fid.rel), name_storage);
+            return .{
+                .dir = .{ .fd = pfd, .owned = false },
+                .name_z = name_z,
+            };
+        }
+        const root_fd = try self.ensureRootFd();
+        const target = try resolveParentAtRoot(root_fd, fid.rel, name_storage);
+        if (target.dir.owned and self.cached_fds < MAX_CACHED_FDS) {
+            self.setFidParentFd(fid, target.dir);
+            return .{
+                .dir = .{ .fd = fid.parent_fd.?, .owned = false },
+                .name_z = target.name_z,
+            };
+        }
+        return target;
+    }
+
+    fn dupDirHandle(fd: std.c.fd_t) ?DirHandle {
+        const duped = std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 0));
+        if (duped < 0) return null;
+        return .{ .fd = duped, .owned = true };
+    }
+
+    fn statFid(self: *P9Server, fid: *Fid) Error!HostStat {
+        var st: HostStat = undefined;
+        if (fid.fd) |fd| {
+            if (c.fstat(fd, &st) != 0) return error.Stat;
+            return st;
+        }
+        if (fid.rel.len == 0) {
+            const root_fd = try self.ensureRootFd();
+            if (c.fstat(root_fd, &st) != 0) return error.Stat;
+            return st;
+        }
+        if (fid.dir_fd) |dfd| {
+            if (c.fstat(dfd, &st) != 0 or st.st_nlink == 0) return error.Stat;
+            return st;
+        }
+        var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const target = try self.resolveFidParent(fid, &name_buf);
+        defer target.dir.close();
+        if (c.fstatat(target.dir.fd, target.name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
+            return error.Stat;
+        }
+        return st;
+    }
+
     fn nameZInto(name: []const u8, storage: []u8) Error![:0]const u8 {
         if (!validName(name)) return error.Access;
         if (name.len >= storage.len) return error.Invalid;
@@ -511,7 +751,7 @@ pub const P9Server = struct {
         var it = std.mem.splitScalar(u8, rel, '/');
         while (it.next()) |comp| {
             const comp_z = try nameZInto(comp, &comp_buf);
-            const next_fd = std.c.openat(cur.fd, comp_z.ptr, dirNoFollowFlags());
+            const next_fd = openDirChild(cur.fd, comp_z.ptr);
             if (next_fd < 0) return error.Errno;
             cur.close();
             cur = .{ .fd = next_fd, .owned = true };
@@ -758,7 +998,18 @@ pub const P9Server = struct {
     /// Tlopen is checked separately (only write-intent opens mutate).
     fn isMutating(msg_type: u8) bool {
         return switch (msg_type) {
-            Tlcreate, Tsetattr, Tmkdir, Tunlinkat, Twrite, Tremove => true,
+            Tlcreate,
+            Tsymlink,
+            Tmknod,
+            Trename,
+            Trenameat,
+            Tlink,
+            Tsetattr,
+            Tmkdir,
+            Tunlinkat,
+            Twrite,
+            Tremove,
+            => true,
             else => false,
         };
     }
@@ -800,7 +1051,12 @@ pub const P9Server = struct {
                     var v = old.value;
                     self.dropFid(&v);
                 }
-                try self.fids.put(fid, .{ .rel = rel });
+                try self.fids.put(fid, .{
+                    .rel = rel,
+                    .dir_fd = root_fd,
+                    .dir_fd_owned = false,
+                    .is_dir = true,
+                });
                 try w.qid(qidFromStat(st));
                 return try w.finish(Tattach + 1, tag);
             },
@@ -811,11 +1067,11 @@ pub const P9Server = struct {
                 const src = try self.getFid(fid);
                 if (nwname > 0 and src.is_symlink) return error.Access;
 
+                const root_fd = try self.ensureRootFd();
                 var cur_dir: DirHandle = .{ .fd = -1, .owned = false };
                 defer cur_dir.close();
                 if (nwname > 0) {
-                    const root_fd = try self.ensureRootFd();
-                    cur_dir = try openDirAtRoot(root_fd, src.rel);
+                    cur_dir = try self.borrowOrOpenFidDir(src);
                 }
 
                 var rel_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -830,6 +1086,7 @@ pub const P9Server = struct {
 
                 var i: u16 = 0;
                 var target_is_symlink = src.is_symlink;
+                var target_is_dir = src.is_dir;
                 var can_descend = true;
                 while (i < nwname) : (i += 1) {
                     const name = try r.str();
@@ -860,12 +1117,35 @@ pub const P9Server = struct {
                         break;
                     };
                     var st: HostStat = undefined;
-                    if (c.fstatat(cur_dir.fd, name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
-                        rel_len = prev_len;
-                        break;
+                    if (i + 1 < nwname) {
+                        // Intermediate component: open directory directly with O_NOFOLLOW
+                        // and fstat the fd to avoid a separate path lookup + TOCTOU.
+                        const next_fd = openDirChild(cur_dir.fd, name_z.ptr);
+                        if (next_fd >= 0) {
+                            if (c.fstat(next_fd, &st) != 0) {
+                                _ = std.c.close(next_fd);
+                                rel_len = prev_len;
+                                break;
+                            }
+                            cur_dir.close();
+                            cur_dir = .{ .fd = next_fd, .owned = true };
+                        } else {
+                            if (c.fstatat(cur_dir.fd, name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
+                                rel_len = prev_len;
+                                break;
+                            }
+                            can_descend = false;
+                        }
+                    } else {
+                        if (c.fstatat(cur_dir.fd, name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
+                            rel_len = prev_len;
+                            break;
+                        }
                     }
                     rel_len = next_len;
-                    target_is_symlink = (st.st_mode & c.S_IFMT) == c.S_IFLNK;
+                    const mode = statMode(st);
+                    target_is_symlink = std.c.S.ISLNK(mode);
+                    target_is_dir = std.c.S.ISDIR(mode);
                     const q = qidFromStat(st);
                     if (qid_count < qid_stack.len) {
                         qid_stack[qid_count] = q;
@@ -877,30 +1157,58 @@ pub const P9Server = struct {
                         try qid_heap.append(self.alloc, q);
                     }
                     qid_count += 1;
-
-                    if (i + 1 < nwname and !target_is_symlink) {
-                        const next_fd = std.c.openat(cur_dir.fd, name_z.ptr, dirNoFollowFlags());
-                        if (next_fd >= 0) {
-                            cur_dir.close();
-                            cur_dir = .{ .fd = next_fd, .owned = true };
-                        } else {
-                            can_descend = false;
-                        }
-                    }
                 }
 
                 // Only a FULL walk moves/creates newfid (9p semantics).
                 if (qid_count == nwname) {
-                    const owned = try self.alloc.dupe(u8, rel_buf[0..rel_len]);
-                    errdefer self.alloc.free(owned);
-                    if (self.fids.fetchRemove(newfid)) |old| {
-                        var v = old.value;
-                        self.dropFid(&v);
+                    if (nwname == 0 and newfid == fid) {
+                        // In-place clone of same fid is a no-op.
+                    } else {
+                        const owned = try self.alloc.dupe(u8, rel_buf[0..rel_len]);
+                        errdefer self.alloc.free(owned);
+                        var new_entry = Fid{
+                            .rel = owned,
+                            .is_dir = target_is_dir,
+                            .is_symlink = target_is_symlink,
+                        };
+                        errdefer self.closeFidCachedFds(&new_entry);
+                        if (nwname == 0) {
+                            if (owned.len == 0) {
+                                new_entry.is_dir = true;
+                                self.setFidDirFd(&new_entry, .{ .fd = root_fd, .owned = false });
+                            } else {
+                                if (src.dir_fd) |dfd| {
+                                    if (!src.dir_fd_owned) {
+                                        self.setFidDirFd(&new_entry, .{ .fd = dfd, .owned = false });
+                                    } else if (self.cached_fds < MAX_CACHED_FDS) {
+                                        if (dupDirHandle(dfd)) |h| self.setFidDirFd(&new_entry, h);
+                                    }
+                                }
+                                if (src.parent_fd) |pfd| {
+                                    if (!src.parent_fd_owned) {
+                                        self.setFidParentFd(&new_entry, .{ .fd = pfd, .owned = false });
+                                    } else if (self.cached_fds < MAX_CACHED_FDS) {
+                                        if (dupDirHandle(pfd)) |h| self.setFidParentFd(&new_entry, h);
+                                    }
+                                }
+                            }
+                        } else if (cur_dir.fd >= 0) {
+                            if (cur_dir.owned) {
+                                const transferred = cur_dir;
+                                cur_dir = .{ .fd = -1, .owned = false };
+                                self.setFidParentFd(&new_entry, transferred);
+                            } else if (cur_dir.fd == root_fd) {
+                                self.setFidParentFd(&new_entry, .{ .fd = root_fd, .owned = false });
+                            } else if (self.cached_fds < MAX_CACHED_FDS) {
+                                if (dupDirHandle(cur_dir.fd)) |h| self.setFidParentFd(&new_entry, h);
+                            }
+                        }
+                        if (self.fids.fetchRemove(newfid)) |old| {
+                            var v = old.value;
+                            self.dropFid(&v);
+                        }
+                        try self.fids.put(newfid, new_entry);
                     }
-                    try self.fids.put(newfid, .{
-                        .rel = owned,
-                        .is_symlink = target_is_symlink,
-                    });
                 } else if (nwname > 0 and qid_count == 0) {
                     return lerror(w, tag, L_ENOENT);
                 }
@@ -928,7 +1236,7 @@ pub const P9Server = struct {
                     std.c.openat(root_fd, ".", linuxFlagsToDarwin(flags))
                 else blk: {
                     var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-                    const target = try resolveParentAtRoot(root_fd, fid.rel, &name_buf);
+                    const target = try self.resolveFidParent(fid, &name_buf);
                     defer target.dir.close();
                     break :blk std.c.openat(
                         target.dir.fd,
@@ -957,11 +1265,10 @@ pub const P9Server = struct {
                 if (!validName(name)) return error.Access;
                 const fid = try self.getFid(fid_id);
                 if (fid.is_symlink) return error.Access;
-                const root_fd = try self.ensureRootFd();
 
                 var name_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const name_z = try nameZInto(name, &name_buf);
-                const parent = try openDirAtRoot(root_fd, fid.rel);
+                const parent = try self.borrowOrOpenFidDir(fid);
                 defer parent.close();
 
                 const rel = try self.childRelAlloc(fid.rel, name);
@@ -977,12 +1284,25 @@ pub const P9Server = struct {
                 );
                 if (fd < 0) return error.Errno;
 
-                // The fid now refers to the created (open) file.
+                // The fid now refers to the created (open) file; old dir_fd becomes parent_fd.
+                const old_dir_fd = fid.dir_fd;
+                const old_dir_owned = fid.dir_fd_owned;
+                fid.dir_fd = null;
+                fid.dir_fd_owned = false;
+                if (old_dir_owned) {
+                    assert(self.cached_fds > 0);
+                    self.cached_fds -= 1;
+                }
                 self.closeFidDir(fid);
+                self.closeFidCachedFds(fid);
+                if (old_dir_fd) |dfd| {
+                    self.setFidParentFd(fid, .{ .fd = dfd, .owned = old_dir_owned });
+                }
                 if (fid.fd) |old| _ = std.c.close(old);
                 self.alloc.free(fid.rel);
                 fid.rel = rel;
                 fid.fd = fd;
+                fid.is_dir = false;
                 fid.is_symlink = false;
                 // On restore, re-open WITHOUT re-creating/truncating.
                 fid.open_linux_flags = flags & ~@as(u32, L_O_CREAT | L_O_EXCL | L_O_TRUNC);
@@ -993,17 +1313,184 @@ pub const P9Server = struct {
                 try w.u32v(0);
                 return try w.finish(Tlcreate + 1, tag);
             },
+            Tsymlink => {
+                const fid_id = try r.u32v();
+                const name = try r.str();
+                const symtgt = try r.str();
+                _ = try r.u32v(); // gid
+                if (!validName(name)) return error.Access;
+                if (symtgt.len == 0 or std.mem.indexOfScalar(u8, symtgt, 0) != null) {
+                    return error.Invalid;
+                }
+                const fid = try self.getFid(fid_id);
+                if (fid.is_symlink) return error.Access;
+
+                var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const name_z = try nameZInto(name, &name_buf);
+                var tgt_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (symtgt.len >= tgt_buf.len) return error.Invalid;
+                @memcpy(tgt_buf[0..symtgt.len], symtgt);
+                tgt_buf[symtgt.len] = 0;
+
+                const parent = try self.borrowOrOpenFidDir(fid);
+                defer parent.close();
+                if (symlinkat(tgt_buf[0..symtgt.len :0].ptr, parent.fd, name_z.ptr) != 0) {
+                    return error.Errno;
+                }
+                var st: HostStat = undefined;
+                if (c.fstatat(parent.fd, name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
+                    return error.Stat;
+                }
+                try w.qid(qidFromStat(st));
+                return try w.finish(Tsymlink + 1, tag);
+            },
+            Tmknod => {
+                const dfid_id = try r.u32v();
+                const name = try r.str();
+                const mode = try r.u32v();
+                _ = try r.u32v(); // major
+                _ = try r.u32v(); // minor
+                _ = try r.u32v(); // gid
+                if (!validName(name)) return error.Access;
+                const dfid = try self.getFid(dfid_id);
+                if (dfid.is_symlink) return error.Access;
+
+                var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const name_z = try nameZInto(name, &name_buf);
+                const parent = try self.borrowOrOpenFidDir(dfid);
+                defer parent.close();
+
+                const ftype = mode & 0o170000;
+                const perms: std.c.mode_t = @intCast(mode & 0o7777);
+                if (ftype == 0o010000) {
+                    // S_IFIFO
+                    if (mkfifoat(parent.fd, name_z.ptr, perms) != 0) return error.Errno;
+                } else if (ftype == 0o100000 or ftype == 0) {
+                    // S_IFREG
+                    var oflags = std.c.O{};
+                    oflags.ACCMODE = .WRONLY;
+                    oflags.CREAT = true;
+                    oflags.EXCL = true;
+                    oflags.NOFOLLOW = true;
+                    oflags.CLOEXEC = true;
+                    const fd = std.c.openat(parent.fd, name_z.ptr, oflags, perms);
+                    if (fd < 0) return error.Errno;
+                    _ = std.c.close(fd);
+                } else {
+                    // Refuse character/block device nodes and raw mknod sockets.
+                    return error.NotSupported;
+                }
+
+                var st: HostStat = undefined;
+                if (c.fstatat(parent.fd, name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
+                    return error.Stat;
+                }
+                try w.qid(qidFromStat(st));
+                return try w.finish(Tmknod + 1, tag);
+            },
+            Trename => {
+                const fid_id = try r.u32v();
+                const dfid_id = try r.u32v();
+                const new_name = try r.str();
+                if (!validName(new_name)) return error.Access;
+                const fid = try self.getFid(fid_id);
+                if (fid.rel.len == 0) return error.Access;
+                const dfid = try self.getFid(dfid_id);
+                if (dfid.is_symlink) return error.Access;
+
+                var old_name_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const old_target = try self.resolveFidParent(fid, &old_name_buf);
+                defer old_target.dir.close();
+                var new_name_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const new_name_z = try nameZInto(new_name, &new_name_buf);
+                const new_dir = try self.borrowOrOpenFidDir(dfid);
+                defer new_dir.close();
+
+                const new_rel = try self.childRelAlloc(dfid.rel, new_name);
+                errdefer self.alloc.free(new_rel);
+
+                if (renameat(
+                    old_target.dir.fd,
+                    old_target.name_z.ptr,
+                    new_dir.fd,
+                    new_name_z.ptr,
+                ) != 0) return error.Errno;
+
+                // Update fid path and cached parent_fd (preserve dir_fd if directory).
+                self.alloc.free(fid.rel);
+                fid.rel = new_rel;
+                if (fid.parent_fd) |pfd| {
+                    if (fid.parent_fd_owned) {
+                        _ = std.c.close(pfd);
+                        assert(self.cached_fds > 0);
+                        self.cached_fds -= 1;
+                    }
+                    fid.parent_fd = null;
+                    fid.parent_fd_owned = false;
+                }
+                const root_fd = try self.ensureRootFd();
+                if (new_dir.fd == root_fd) {
+                    self.setFidParentFd(fid, .{ .fd = root_fd, .owned = false });
+                } else if (self.cached_fds < MAX_CACHED_FDS) {
+                    if (dupDirHandle(new_dir.fd)) |h| self.setFidParentFd(fid, h);
+                }
+                return try w.finish(Trename + 1, tag);
+            },
+            Trenameat => {
+                const olddirfid_id = try r.u32v();
+                const oldname = try r.str();
+                const newdirfid_id = try r.u32v();
+                const newname = try r.str();
+                if (!validName(oldname) or !validName(newname)) return error.Access;
+                const olddirfid = try self.getFid(olddirfid_id);
+                if (olddirfid.is_symlink) return error.Access;
+                const newdirfid = try self.getFid(newdirfid_id);
+                if (newdirfid.is_symlink) return error.Access;
+
+                var old_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const old_z = try nameZInto(oldname, &old_buf);
+                var new_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const new_z = try nameZInto(newname, &new_buf);
+
+                const old_dir = try self.borrowOrOpenFidDir(olddirfid);
+                defer old_dir.close();
+                const new_dir = try self.borrowOrOpenFidDir(newdirfid);
+                defer new_dir.close();
+
+                if (renameat(old_dir.fd, old_z.ptr, new_dir.fd, new_z.ptr) != 0) {
+                    return error.Errno;
+                }
+                return try w.finish(Trenameat + 1, tag);
+            },
+            Tlink => {
+                const dfid_id = try r.u32v();
+                const fid_id = try r.u32v();
+                const name = try r.str();
+                if (!validName(name)) return error.Access;
+                const dfid = try self.getFid(dfid_id);
+                if (dfid.is_symlink) return error.Access;
+                const fid = try self.getFid(fid_id);
+                if (fid.rel.len == 0) return error.Access;
+
+                var old_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const old_target = try self.resolveFidParent(fid, &old_buf);
+                defer old_target.dir.close();
+                var new_buf: [std.fs.max_path_bytes]u8 = undefined;
+                const new_z = try nameZInto(name, &new_buf);
+                const new_dir = try self.borrowOrOpenFidDir(dfid);
+                defer new_dir.close();
+
+                // flags = 0: never follow symlinks (AT_SYMLINK_FOLLOW not set).
+                if (linkat(old_target.dir.fd, old_target.name_z.ptr, new_dir.fd, new_z.ptr, 0) != 0) {
+                    return error.Errno;
+                }
+                return try w.finish(Tlink + 1, tag);
+            },
             Tgetattr => {
                 const fid_id = try r.u32v();
                 _ = try r.u64v(); // request_mask: we always fill the basics
                 const fid = try self.getFid(fid_id);
-                var st: HostStat = undefined;
-                if (fid.fd) |fd| {
-                    if (c.fstat(fd, &st) != 0) return error.Stat;
-                } else {
-                    const root_fd = try self.ensureRootFd();
-                    st = try statAtRoot(root_fd, fid.rel);
-                }
+                const st = try self.statFid(fid);
 
                 try w.u64v(0x000007ff); // valid: P9_GETATTR_BASIC
                 try w.qid(qidFromStat(st));
@@ -1046,7 +1533,7 @@ pub const P9Server = struct {
                 if (fid.fd == null and fid.rel.len > 0 and
                     (valid & (SETATTR_SIZE | SETATTR_MODE)) != 0)
                 {
-                    resolved = try resolveParentAtRoot(root_fd, fid.rel, &name_buf);
+                    resolved = try self.resolveFidParent(fid, &name_buf);
                 }
 
                 if (valid & SETATTR_SIZE != 0) {
@@ -1100,16 +1587,15 @@ pub const P9Server = struct {
 
                 if (fid.dir == null) {
                     if (self.open_dirs >= MAX_OPEN_DIRS) self.evictOneCachedDir(fid);
-                    const root_fd = try self.ensureRootFd();
-                    const dir_fd = if (fid.rel.len == 0) blk: {
-                        const fd = std.c.openat(root_fd, ".", dirNoFollowFlags());
-                        if (fd < 0) return error.Errno;
-                        break :blk fd;
-                    } else blk: {
-                        const dir_handle = try openDirAtRoot(root_fd, fid.rel);
-                        assert(dir_handle.owned);
-                        break :blk dir_handle.fd;
-                    };
+                    const dir_handle = try self.borrowOrOpenFidDir(fid);
+                    defer dir_handle.close();
+                    // Verify the directory has not been unlinked (e.g. replaced with a symlink).
+                    var st: HostStat = undefined;
+                    if (c.fstat(dir_handle.fd, &st) != 0 or st.st_nlink == 0) {
+                        return error.Stat;
+                    }
+                    const dir_fd = std.c.openat(dir_handle.fd, ".", dirNoFollowFlags());
+                    if (dir_fd < 0) return error.Errno;
                     const dir = fdopendir(dir_fd) orelse {
                         _ = std.c.close(dir_fd);
                         return error.Errno;
@@ -1246,10 +1732,9 @@ pub const P9Server = struct {
                 if (!validName(name)) return error.Access;
                 const fid = try self.getFid(fid_id);
                 if (fid.is_symlink) return error.Access;
-                const root_fd = try self.ensureRootFd();
                 var name_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const name_z = try nameZInto(name, &name_buf);
-                const parent = try openDirAtRoot(root_fd, fid.rel);
+                const parent = try self.borrowOrOpenFidDir(fid);
                 defer parent.close();
 
                 if (c.mkdirat(parent.fd, name_z.ptr, @intCast(mode & 0o7777)) != 0) {
@@ -1269,10 +1754,9 @@ pub const P9Server = struct {
                 if (!validName(name)) return error.Access;
                 const fid = try self.getFid(fid_id);
                 if (fid.is_symlink) return error.Access;
-                const root_fd = try self.ensureRootFd();
                 var name_buf: [std.fs.max_path_bytes]u8 = undefined;
                 const name_z = try nameZInto(name, &name_buf);
-                const parent = try openDirAtRoot(root_fd, fid.rel);
+                const parent = try self.borrowOrOpenFidDir(fid);
                 defer parent.close();
 
                 // Linux AT_REMOVEDIR=0x200; translate to host AT_REMOVEDIR.
@@ -1284,9 +1768,8 @@ pub const P9Server = struct {
                 const fid_id = try r.u32v();
                 const fid = try self.getFid(fid_id);
                 if (fid.rel.len == 0) return error.Access;
-                const root_fd = try self.ensureRootFd();
                 var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const target = try resolveParentAtRoot(root_fd, fid.rel, &name_buf);
+                const target = try self.resolveFidParent(fid, &name_buf);
                 defer target.dir.close();
                 var st: HostStat = undefined;
                 if (c.fstatat(target.dir.fd, target.name_z.ptr, &st, c.AT_SYMLINK_NOFOLLOW) != 0) {
@@ -1305,9 +1788,8 @@ pub const P9Server = struct {
                 const fid_id = try r.u32v();
                 const fid = try self.getFid(fid_id);
                 if (fid.rel.len == 0) return error.Invalid;
-                const root_fd = try self.ensureRootFd();
                 var name_buf: [std.fs.max_path_bytes]u8 = undefined;
-                const target = try resolveParentAtRoot(root_fd, fid.rel, &name_buf);
+                const target = try self.resolveFidParent(fid, &name_buf);
                 defer target.dir.close();
                 var link_buf: [1024]u8 = undefined;
                 const n = c.readlinkat(target.dir.fd, target.name_z.ptr, &link_buf, link_buf.len);
@@ -1709,9 +2191,9 @@ test "p9: path escapes and unknown ops are rejected" {
     try testing.expectEqual(@as(u8, Tlerror + 1), resp[4]);
     _ = n;
 
-    // Unknown op -> EOPNOTSUPP.
+    // Unknown/unsupported op -> EOPNOTSUPP.
     var p2 = TestPayload{};
-    const req2 = try tmsg(testing.allocator, 16, 3, p2.u32v(1).slice()); // Tsymlink
+    const req2 = try tmsg(testing.allocator, 52, 3, p2.u32v(1).slice()); // Tlock
     defer testing.allocator.free(req2);
     const n2 = srv.handle(req2, &resp);
     try testing.expectEqual(@as(u8, Tlerror + 1), resp[4]);
@@ -2424,4 +2906,168 @@ test "p9: intermediate-directory symlink escape is blocked in restoreFid and liv
         error.FileNotFound,
         std.Io.Dir.cwd().access(io, outside ++ "/evildir", .{}),
     );
+}
+
+test "p9: symlink, mknod, link, rename, renameat and cached dirfd semantics" {
+    const io = @import("../global.zig").io();
+    const root = ".zig-cache/p9-test-posix-ops";
+    std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root, .default_dir);
+    defer std.Io.Dir.cwd().deleteTree(io, root) catch {};
+    try std.Io.Dir.cwd().createDir(io, root ++ "/dir_a", .default_dir);
+    try std.Io.Dir.cwd().createDir(io, root ++ "/dir_b", .default_dir);
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, root ++ "/dir_a/orig.txt", .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, "posix-data", 0);
+    }
+
+    var srv = try P9Server.init(testing.allocator, root);
+    defer srv.deinit();
+    var resp: [8192]u8 = undefined;
+
+    // Tattach fid 1 (root)
+    {
+        var p = TestPayload{};
+        const req = try tmsg(
+            testing.allocator,
+            Tattach,
+            1,
+            p.u32v(1).u32v(0xFFFF_FFFF).str("u").str("").u32v(0).slice(),
+        );
+        defer testing.allocator.free(req);
+        try expectRType(resp[0..srv.handle(req, &resp)], Tattach + 1);
+        try testing.expect(srv.fids.get(1).?.dir_fd != null);
+    }
+    // Twalk fid 2 -> dir_a, fid 3 -> dir_b, fid 4 -> dir_a/orig.txt
+    {
+        var p = TestPayload{};
+        const r2 = try tmsg(testing.allocator, Twalk, 2, p.u32v(1).u32v(2).u16v(1).str("dir_a").slice());
+        defer testing.allocator.free(r2);
+        try expectRType(resp[0..srv.handle(r2, &resp)], Twalk + 1);
+
+        var p3 = TestPayload{};
+        const r3 = try tmsg(testing.allocator, Twalk, 3, p3.u32v(1).u32v(3).u16v(1).str("dir_b").slice());
+        defer testing.allocator.free(r3);
+        try expectRType(resp[0..srv.handle(r3, &resp)], Twalk + 1);
+
+        var p4 = TestPayload{};
+        const r4 = try tmsg(testing.allocator, Twalk, 4, p4.u32v(1).u32v(4).u16v(2).str("dir_a").str("orig.txt").slice());
+        defer testing.allocator.free(r4);
+        try expectRType(resp[0..srv.handle(r4, &resp)], Twalk + 1);
+        // Deep walk caches parent dirfd directly on fid 4.
+        try testing.expect(srv.fids.get(4).?.parent_fd != null);
+    }
+    // Tsymlink in dir_a: link.txt -> orig.txt
+    {
+        var p = TestPayload{};
+        const req = try tmsg(
+            testing.allocator,
+            Tsymlink,
+            5,
+            p.u32v(2).str("link.txt").str("orig.txt").u32v(0).slice(),
+        );
+        defer testing.allocator.free(req);
+        try expectRType(resp[0..srv.handle(req, &resp)], Tsymlink + 1);
+        try testing.expectEqual(@as(u8, 0x02), resp[7]); // Qid symlink type
+    }
+    // Tmknod FIFO in dir_a + reject char device node
+    {
+        var p = TestPayload{};
+        const req = try tmsg(
+            testing.allocator,
+            Tmknod,
+            6,
+            p.u32v(2).str("pipe0").u32v(0o010644).u32v(0).u32v(0).u32v(0).slice(),
+        );
+        defer testing.allocator.free(req);
+        try expectRType(resp[0..srv.handle(req, &resp)], Tmknod + 1);
+
+        var p_chr = TestPayload{};
+        const req_chr = try tmsg(
+            testing.allocator,
+            Tmknod,
+            7,
+            p_chr.u32v(2).str("baddev").u32v(0o020600).u32v(1).u32v(3).u32v(0).slice(),
+        );
+        defer testing.allocator.free(req_chr);
+        _ = srv.handle(req_chr, &resp);
+        try testing.expectEqual(@as(u8, Tlerror + 1), resp[4]);
+        try testing.expectEqual(L_EOPNOTSUPP, std.mem.readInt(u32, resp[7..11], .little));
+    }
+    // Tlink: hard-link fid 4 (dir_a/orig.txt) into dir_b as hard.txt
+    {
+        var p = TestPayload{};
+        const req = try tmsg(
+            testing.allocator,
+            Tlink,
+            8,
+            p.u32v(3).u32v(4).str("hard.txt").slice(),
+        );
+        defer testing.allocator.free(req);
+        try expectRType(resp[0..srv.handle(req, &resp)], Tlink + 1);
+
+        const f = try std.Io.Dir.cwd().openFile(io, root ++ "/dir_b/hard.txt", .{});
+        defer f.close(io);
+        var buf: [32]u8 = undefined;
+        const n = try f.readPositionalAll(io, &buf, 0);
+        try testing.expectEqualStrings("posix-data", buf[0..n]);
+    }
+    // Trename: move fid 4 (dir_a/orig.txt) into dir_b as moved.txt and verify Tgetattr still works
+    {
+        var p = TestPayload{};
+        const req = try tmsg(
+            testing.allocator,
+            Trename,
+            9,
+            p.u32v(4).u32v(3).str("moved.txt").slice(),
+        );
+        defer testing.allocator.free(req);
+        try expectRType(resp[0..srv.handle(req, &resp)], Trename + 1);
+        try testing.expectEqualStrings("dir_b/moved.txt", srv.fids.get(4).?.rel);
+
+        var pg = TestPayload{};
+        const rg = try tmsg(testing.allocator, Tgetattr, 10, pg.u32v(4).u64v(0x7ff).slice());
+        defer testing.allocator.free(rg);
+        try expectRType(resp[0..srv.handle(rg, &resp)], Tgetattr + 1);
+    }
+    // Trenameat: move dir_b/moved.txt back to dir_a/restored.txt
+    {
+        var p = TestPayload{};
+        const req = try tmsg(
+            testing.allocator,
+            Trenameat,
+            11,
+            p.u32v(3).str("moved.txt").u32v(2).str("restored.txt").slice(),
+        );
+        defer testing.allocator.free(req);
+        try expectRType(resp[0..srv.handle(req, &resp)], Trenameat + 1);
+        try std.Io.Dir.cwd().access(io, root ++ "/dir_a/restored.txt", .{});
+    }
+    // Path escape and read-only enforcement on new ops.
+    {
+        var p = TestPayload{};
+        const bad = try tmsg(
+            testing.allocator,
+            Trenameat,
+            12,
+            p.u32v(2).str("restored.txt").u32v(3).str("../escape").slice(),
+        );
+        defer testing.allocator.free(bad);
+        _ = srv.handle(bad, &resp);
+        try testing.expectEqual(@as(u8, Tlerror + 1), resp[4]);
+
+        srv.read_only = true;
+        var p_ro = TestPayload{};
+        const ro_sym = try tmsg(
+            testing.allocator,
+            Tsymlink,
+            13,
+            p_ro.u32v(2).str("ro_sym").str("restored.txt").u32v(0).slice(),
+        );
+        defer testing.allocator.free(ro_sym);
+        _ = srv.handle(ro_sym, &resp);
+        try testing.expectEqual(@as(u8, Tlerror + 1), resp[4]);
+        try testing.expectEqual(L_EACCES, std.mem.readInt(u32, resp[7..11], .little));
+    }
 }
