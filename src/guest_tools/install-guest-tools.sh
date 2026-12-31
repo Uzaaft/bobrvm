@@ -130,6 +130,17 @@ install_packages() {
         desktop_wanted=1
     fi
 
+    if has_cmd qemu-ga && { [ "$desktop_wanted" != "1" ] || has_cmd spice-vdagentd; }; then
+        if ! has_cmd apk || has_cmd sudo || has_cmd doas; then
+            log "Guest tools already installed; enabling services"
+            enable_service qemu-guest-agent || true
+            if [ "$desktop_wanted" = "1" ]; then
+                enable_service spice-vdagentd || enable_service spice-vdagent || true
+            fi
+            return 0
+        fi
+    fi
+
     if has_cmd apt-get; then
         log "Detected apt package manager"
         export DEBIAN_FRONTEND=noninteractive

@@ -171,6 +171,19 @@ const FASTBOOT_SCRIPT_YAML =
     \\        printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
     \\        chmod 0640 /etc/doas.d/bobrvm.conf || true
     \\      fi
+    \\      if [ -f /etc/dhcpcd.conf ] || [ -f /etc/alpine-release ]; then
+    \\        touch /etc/dhcpcd.conf 2>/dev/null || true
+    \\        for opt in noarp ipv4only noipv6rs; do
+    \\          grep -q "^${opt}$" /etc/dhcpcd.conf 2>/dev/null || printf '%s\n' "$opt" >>/etc/dhcpcd.conf
+    \\        done
+    \\      fi
+    \\      if [ -f /etc/rc.conf ] && command -v rc-update >/dev/null 2>&1; then
+    \\        if grep -q '^[[:space:]]*#*rc_parallel=' /etc/rc.conf 2>/dev/null; then
+    \\          sed -i 's/^[[:space:]]*#*rc_parallel=.*/rc_parallel="YES"/' /etc/rc.conf 2>/dev/null || true
+    \\        else
+    \\          printf 'rc_parallel="YES"\n' >>/etc/rc.conf
+    \\        fi
+    \\      fi
     \\
 ;
 
@@ -287,6 +300,17 @@ fn appendRuncmdSection(
 
     try out.appendSlice(alloc, "runcmd:\n");
     try out.appendSlice(alloc, "  - [sh, /usr/local/bin/bobrvm-fastboot.sh]\n");
+    // Alpine musl/OpenSSH rejects pubkey login for `!`-locked shadow entries; switch to `*`
+    // (password login still disabled, SSH public-key auth allowed) when no password is set.
+    if (cfg.password == null) {
+        try out.appendSlice(
+            alloc,
+            "  - [sh, -c, '[ -f /etc/alpine-release ] && [ -f /etc/shadow ] && " ++
+                "sed -i \"s/^$1:!!*:/$1:*:/\" /etc/shadow || true', _, ",
+        );
+        try appendYamlSingleQuoted(out, alloc, cfg.username);
+        try out.appendSlice(alloc, "]\n");
+    }
     if (cfg.install_guest_tools) {
         try out.appendSlice(alloc, "  - [sh, /usr/local/bin/bobrvm-setup-guest-tools.sh, --background");
         if (cfg.headless) {
@@ -978,10 +1002,31 @@ test "cloud_init: emits fast-boot directives, detached guest tools, and disables
         std.mem.indexOf(u8, no_tools_user, "/etc/cloud/cloud-init.disabled") != null,
     );
 
-    // Embedded guest tools script avoids synchronous systemctl start deadlocks.
+    // Alpine fast-boot: dhcpcd noarp/ipv4only/noipv6rs, OpenRC parallel boot, and SSH-key-only
+    // shadow unlock (`!` -> `*`) when no password is set.
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "/etc/dhcpcd.conf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "noarp ipv4only noipv6rs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, headless_user, "rc_parallel=\"YES\"") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, headless_user, "s/^$1:!!*:/$1:*:/\" /etc/shadow || true', _, 'dev'") != null,
+    );
+
+    // Password-authenticated VMs do not rewrite /etc/shadow.
+    const pwd_user = try generateUserData(alloc, .{
+        .instance_id = "fast-pwd",
+        .hostname = "fast-pwd",
+        .username = "dev",
+        .password = "secret",
+    });
+    defer alloc.free(pwd_user);
+    try std.testing.expect(std.mem.indexOf(u8, pwd_user, "/etc/shadow") == null);
+
+    // Embedded guest tools script avoids synchronous systemctl start deadlocks and skips
+    // package-manager invocations when qemu-ga is already installed.
     try std.testing.expect(std.mem.indexOf(u8, GUEST_TOOLS_SCRIPT, "enable --now") == null);
     try std.testing.expect(std.mem.indexOf(u8, GUEST_TOOLS_SCRIPT, "start --no-block") != null);
     try std.testing.expect(std.mem.indexOf(u8, GUEST_TOOLS_SCRIPT, "systemd-run --no-block") != null);
+    try std.testing.expect(std.mem.indexOf(u8, GUEST_TOOLS_SCRIPT, "has_cmd qemu-ga") != null);
 }
 
 test "cloud_init: buildCloudInitIsoBytes produces valid ISO9660 + Joliet + Rock Ridge cidata image" {

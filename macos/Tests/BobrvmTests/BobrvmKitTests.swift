@@ -1176,11 +1176,29 @@ final class BobrvmKitTests: XCTestCase {
         XCTAssertTrue(noToolsUserData.contains("/usr/local/bin/bobrvm-fastboot.sh"))
         XCTAssertTrue(noToolsUserData.contains("/etc/cloud/cloud-init.disabled"))
 
+        XCTAssertTrue(headlessUserData.contains("/etc/dhcpcd.conf"))
+        XCTAssertTrue(headlessUserData.contains("noarp ipv4only noipv6rs"))
+        XCTAssertTrue(headlessUserData.contains("rc_parallel=\"YES\""))
+        XCTAssertTrue(
+            headlessUserData.contains("s/^$1:!!*:/$1:*:/\" /etc/shadow || true', _, 'dev'")
+        )
+
+        let pwdUserData = LinuxCloudInitBuilder.generateUserData(
+            config: LinuxCloudInitConfig(
+                instanceID: "fast-pwd",
+                hostname: "fast-pwd",
+                username: "dev",
+                password: "secret"
+            )
+        )
+        XCTAssertFalse(pwdUserData.contains("/etc/shadow"))
+
         let script = LinuxCloudInitBuilder.guestToolsInstallScript
         XCTAssertFalse(script.contains("enable --now"))
         XCTAssertTrue(script.contains("start --no-block"))
         XCTAssertTrue(script.contains("systemd-run --no-block"))
         XCTAssertTrue(script.contains("is_desktop_guest"))
+        XCTAssertTrue(script.contains("has_cmd qemu-ga"))
     }
 
     func testSmartNetworkingDefaultAndTerminalWindowRouting() {

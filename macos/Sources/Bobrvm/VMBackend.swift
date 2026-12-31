@@ -2609,6 +2609,19 @@ public enum LinuxCloudInitBuilder {
       printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
       chmod 0640 /etc/doas.d/bobrvm.conf || true
     fi
+    if [ -f /etc/dhcpcd.conf ] || [ -f /etc/alpine-release ]; then
+      touch /etc/dhcpcd.conf 2>/dev/null || true
+      for opt in noarp ipv4only noipv6rs; do
+        grep -q "^${opt}$" /etc/dhcpcd.conf 2>/dev/null || printf '%s\n' "$opt" >>/etc/dhcpcd.conf
+      done
+    fi
+    if [ -f /etc/rc.conf ] && command -v rc-update >/dev/null 2>&1; then
+      if grep -q '^[[:space:]]*#*rc_parallel=' /etc/rc.conf 2>/dev/null; then
+        sed -i 's/^[[:space:]]*#*rc_parallel=.*/rc_parallel="YES"/' /etc/rc.conf 2>/dev/null || true
+      else
+        printf 'rc_parallel="YES"\n' >>/etc/rc.conf
+      fi
+    fi
     """#
 
     public static let guestToolsInstallScript: String = #"""
@@ -2690,6 +2703,15 @@ public enum LinuxCloudInitBuilder {
         [ -f /etc/NIXOS ] && return 0
         desktop_wanted=0
         if is_desktop_guest; then desktop_wanted=1; fi
+        if has_cmd qemu-ga && { [ "$desktop_wanted" != "1" ] || has_cmd spice-vdagentd; }; then
+            if ! has_cmd apk || has_cmd sudo || has_cmd doas; then
+                enable_svc qemu-guest-agent || true
+                if [ "$desktop_wanted" = "1" ]; then
+                    enable_svc spice-vdagentd || enable_svc spice-vdagent || true
+                fi
+                return 0
+            fi
+        fi
         if has_cmd apt-get; then
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq || true
@@ -2987,6 +3009,12 @@ public enum LinuxCloudInitBuilder {
 
         lines.append("runcmd:")
         lines.append("  - [sh, /usr/local/bin/bobrvm-fastboot.sh]")
+        if !hasPassword {
+            lines.append(
+                "  - [sh, -c, '[ -f /etc/alpine-release ] && [ -f /etc/shadow ] && "
+                    + "sed -i \"s/^$1:!!*:/$1:*:/\" /etc/shadow || true', _, \(yamlSingleQuoted(user))]"
+            )
+        }
         let safeMountPoint = sanitizeMountPoint(config.sharedMountPoint)
         if config.installGuestTools {
             var cmd = "[sh, /usr/local/bin/bobrvm-setup-guest-tools.sh, --background"
