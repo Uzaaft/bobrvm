@@ -46,6 +46,7 @@ const REG_DMA_LOW: u64 = 0x14;
 pub const Selector = struct {
     pub const SIGNATURE: u16 = 0x0000;
     pub const ID: u16 = 0x0001;
+    pub const BOOT_MENU: u16 = 0x000E;
     pub const FILE_DIR: u16 = 0x0019;
     pub const FILE_FIRST: u16 = 0x0020;
 };
@@ -60,6 +61,9 @@ const DMA_SELECT: u32 = 1 << 3;
 const DMA_WRITE: u32 = 1 << 4;
 
 const SIGNATURE = "QEMU";
+/// Non-zero `FW_CFG_BOOT_MENU` (u16(2) LE) so EDK2 `GetFrontPageTimeoutFromQemu`
+/// reads `etc/boot-menu-wait` instead of falling back to its 5 s default.
+const BOOT_MENU_ENABLED: [2]u8 = .{ 2, 0 };
 
 /// Guest write into a writable item. `offset` is within the item.
 pub const WriteCallback = *const fn (userdata: ?*anyopaque, offset: u32, bytes: []const u8) void;
@@ -131,6 +135,7 @@ fn selectedData(self: *FwCfg) ?[]const u8 {
     return switch (self.selector) {
         Selector.SIGNATURE => SIGNATURE,
         Selector.ID => &self.id_bytes,
+        Selector.BOOT_MENU => &BOOT_MENU_ENABLED,
         Selector.FILE_DIR => self.dir[0..self.dir_len],
         else => blk: {
             if (self.selector < Selector.FILE_FIRST) break :blk null;
@@ -436,4 +441,21 @@ test "addConstFile serves read-only blobs and rejects guest DMA writes" {
     dmaDescriptor(&ram, 0, (@as(u32, sel) << 16) | DMA_SELECT | DMA_WRITE, 2, 0x1040);
     cfg.write(REG_DMA_HIGH, 8, @byteSwap(@as(u64, 0x1000)), memory);
     try testing.expectEqual(DMA_ERROR, std.mem.readInt(u32, ram[0..4], .big));
+}
+
+test "fw_cfg exposes FW_CFG_BOOT_MENU (0x000e) as non-zero u16 LE" {
+    var ram = @as([128]u8, @splat(0));
+    var context = TestMemory{ .base = 0x1000, .bytes = &ram };
+    const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
+    var cfg = FwCfg.init();
+
+    selectViaMmio(&cfg, Selector.BOOT_MENU, memory);
+    try testing.expectEqual(@as(u64, 2), cfg.read(REG_DATA, 2));
+    try testing.expectEqual(@as(u64, 0), cfg.read(REG_DATA, 2));
+
+    const control = (@as(u32, Selector.BOOT_MENU) << 16) | DMA_SELECT | DMA_READ;
+    dmaDescriptor(&ram, 0, control, 2, 0x1040);
+    cfg.write(REG_DMA_HIGH, 8, @byteSwap(@as(u64, 0x1000)), memory);
+    try testing.expectEqualSlices(u8, &.{ 2, 0 }, ram[0x40..0x42]);
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ram[0..4], .big));
 }
