@@ -18,6 +18,7 @@ const global = @import("../global.zig");
 const machine = @import("../machine/main.zig");
 const keymap = @import("keymap.zig");
 const renderer = @import("../renderer/main.zig");
+const venus = @import("../gpu/venus.zig");
 
 const log = std.log.scoped(.apprt);
 const clipboard_scratch_bytes = 4 * 1024;
@@ -128,17 +129,7 @@ pub const GpuCapabilities = extern struct {
 
     fn venusHostAvailable() bool {
         if (comptime !build_options.gpu_venus) return false;
-        if (std.c.getenv("RENDER_SERVER_EXEC_PATH")) |env_path| {
-            return std.c.access(env_path, 1) == 0;
-        }
-        var buf: [512]u8 = undefined;
-        const path = std.mem.printSentinel(
-            &buf,
-            "{s}/libexec/virgl_render_server",
-            .{build_options.virgl_prefix},
-            0,
-        ) catch return false;
-        return std.c.access(path.ptr, 1) == 0;
+        return venus.isHostStackPresent();
     }
 };
 
@@ -2561,12 +2552,17 @@ test "VM state callback and HV_BUSY single-VM guard" {
     const helper_msg = formatMachineError(error.HelperUnavailable, &err_buf);
     try std.testing.expect(std.mem.indexOf(u8, helper_msg, "network helper") != null);
 
-    // GPU capabilities always include 2D and virgl.
+    // GPU capabilities always include 2D and virgl, and delegate Venus runtime
+    // availability to venus.isHostStackPresent() (bundle-aware discovery).
     const caps = GpuCapabilities.query();
     try std.testing.expect((caps.capabilities & GpuCapability.two_d) != 0);
     try std.testing.expect((caps.capabilities & GpuCapability.virgl) != 0);
     try std.testing.expectEqual(
         build_options.gpu_venus,
         (caps.capabilities & GpuCapability.venus) != 0,
+    );
+    try std.testing.expectEqual(
+        build_options.gpu_venus and venus.isHostStackPresent(),
+        caps.venus_available,
     );
 }
