@@ -22,7 +22,12 @@ public final class VMSurfaceView: NSView {
     }
 
     private static let maxDisplayScale: CGFloat = 8.0
+    static let maxRetinaGuestWidth: CGFloat = 5120
+    static let maxRetinaGuestHeight: CGFloat = 3200
+    static let maxFixedGuestWidth: CGFloat = 7680
+    static let maxFixedGuestHeight: CGFloat = 4320
 
+    private var containerLayer: CALayer!
     private var metalLayer: CAMetalLayer!
     private var device: MTLDevice!
     private var commandQueue: MTLCommandQueue!
@@ -32,6 +37,7 @@ public final class VMSurfaceView: NSView {
     private var lastGuestDisplaySize = CGSize.zero
     private var lastAppliedScale: CGFloat = 0
     private var lastAppliedDrawableSize = CGSize.zero
+    private var lastAppliedContentRect = CGRect.zero
     private var lastAppliedFpsLimit: UInt32?
     private var scrollPendingX: Double = 0
     private var scrollPendingY: Double = 0
@@ -129,6 +135,112 @@ public final class VMSurfaceView: NSView {
         return UInt32(min(rounded, CGFloat(UInt32.max)))
     }
 
+    /// Compute the aspect-ratio-preserving display rect inside `bounds`.
+    /// Match Window mode (`fixedDisplaySize == nil`) fills `bounds` directly;
+    /// fixed-resolution modes letterbox or pillarbox inside `bounds`.
+    static func displayContentRect(in bounds: CGRect, fixedDisplaySize: CGSize?) -> CGRect {
+        guard bounds.width.isFinite, bounds.height.isFinite,
+            bounds.width > 0, bounds.height > 0
+        else {
+            return .zero
+        }
+        guard let fixed = fixedDisplaySize,
+            fixed.width.isFinite, fixed.height.isFinite,
+            fixed.width > 0, fixed.height > 0
+        else {
+            return bounds
+        }
+
+        let targetAspect = fixed.width / fixed.height
+        let boundsAspect = bounds.width / bounds.height
+        let width: CGFloat
+        let height: CGFloat
+        if boundsAspect > targetAspect {
+            height = bounds.height
+            width = height * targetAspect
+        } else {
+            width = bounds.width
+            height = width / targetAspect
+        }
+        let originX = bounds.minX + (bounds.width - width) * 0.5
+        let originY = bounds.minY + (bounds.height - height) * 0.5
+        return CGRect(x: originX, y: originY, width: width, height: height)
+    }
+
+    /// Map an AppKit view-space point (origin bottom-left) into surface-space
+    /// points (origin top-left) relative to the active display `contentRect`.
+    static func mapViewPointToSurface(_ point: CGPoint, contentRect: CGRect) -> CGPoint {
+        guard contentRect.width > 0, contentRect.height > 0 else { return .zero }
+        let x = max(0, min(point.x - contentRect.minX, contentRect.width))
+        let y = max(0, min(contentRect.maxY - point.y, contentRect.height))
+        return CGPoint(x: x, y: y)
+    }
+
+    /// Resolve the guest modeset dimensions (in even pixels) for the active
+    /// display mode. In Match Window + Retina mode, native Retina drawables
+    /// (such as 2560x1600 or 3024x1964) are preserved up to 5120x3200 instead
+    /// of being clamped to the default 1920x1080 cap.
+    static func resolveGuestDisplaySize(
+        drawableSize: CGSize,
+        fixedDisplaySize: CGSize?,
+        fixedDisplayScale: CGFloat?,
+        retinaEnabled: Bool,
+        configuredMaxSize: CGSize,
+        gpuMemoryBytes: UInt64 = 0
+    ) -> CGSize? {
+        var targetWidth: CGFloat
+        var targetHeight: CGFloat
+
+        if let fixed = fixedDisplaySize,
+            fixed.width.isFinite, fixed.height.isFinite,
+            fixed.width >= 320, fixed.height >= 240
+        {
+            let scale = max(1.0, sanitizedDisplayScale(fixedDisplayScale) ?? 1.0)
+            targetWidth = min(maxFixedGuestWidth, (fixed.width * scale).rounded())
+            targetHeight = min(maxFixedGuestHeight, (fixed.height * scale).rounded())
+        } else {
+            guard drawableSize.width.isFinite, drawableSize.height.isFinite,
+                drawableSize.width >= 320, drawableSize.height >= 240
+            else {
+                return nil
+            }
+            let maxWidth: CGFloat
+            let maxHeight: CGFloat
+            if retinaEnabled {
+                maxWidth = min(maxFixedGuestWidth, max(configuredMaxSize.width, maxRetinaGuestWidth))
+                maxHeight = min(
+                    maxFixedGuestHeight,
+                    max(configuredMaxSize.height, maxRetinaGuestHeight)
+                )
+            } else {
+                maxWidth = configuredMaxSize.width > 0 ? configuredMaxSize.width : maxRetinaGuestWidth
+                maxHeight =
+                    configuredMaxSize.height > 0 ? configuredMaxSize.height : maxRetinaGuestHeight
+            }
+            let scale = min(
+                1.0,
+                maxWidth / drawableSize.width,
+                maxHeight / drawableSize.height
+            )
+            targetWidth = drawableSize.width * scale
+            targetHeight = drawableSize.height * scale
+        }
+
+        if gpuMemoryBytes > 0 {
+            let maxPixels = Double(gpuMemoryBytes / 4)
+            let requestedPixels = Double(targetWidth) * Double(targetHeight)
+            if requestedPixels > maxPixels, requestedPixels > 0 {
+                let budgetScale = CGFloat(sqrt(maxPixels / requestedPixels))
+                targetWidth *= budgetScale
+                targetHeight *= budgetScale
+            }
+        }
+
+        let evenWidth = max(320, floor(targetWidth / 2) * 2)
+        let evenHeight = max(240, floor(targetHeight / 2) * 2)
+        return CGSize(width: evenWidth, height: evenHeight)
+    }
+
     /// Clean integer divisors of the host display's refresh rate suitable for
     /// frame-rate capping (e.g. 120 -> [120, 60, 40, 30, 24], 60 -> [60, 30, 20]).
     public static func fpsLimitOptions(for refreshRate: Int) -> [Int] {
@@ -166,13 +278,19 @@ public final class VMSurfaceView: NSView {
         }
         commandQueue = queue
 
+        containerLayer = CALayer()
+        containerLayer.backgroundColor = NSColor.black.cgColor
+        containerLayer.masksToBounds = true
+
         metalLayer = CAMetalLayer()
         metalLayer.device = device
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.displaySyncEnabled = true
         metalLayer.contentsScale = 1.0
-        layer = metalLayer
+        metalLayer.frame = bounds
+        containerLayer.addSublayer(metalLayer)
+        layer = containerLayer
     }
 
     deinit {
@@ -218,6 +336,7 @@ public final class VMSurfaceView: NSView {
         self.vmInstance = vmInstance
         lastAppliedScale = 0
         lastAppliedDrawableSize = .zero
+        lastAppliedContentRect = .zero
         lastAppliedFpsLimit = nil
         scrollPendingX = 0
         scrollPendingY = 0
@@ -259,6 +378,7 @@ public final class VMSurfaceView: NSView {
         lastGuestDisplaySize = .zero
         lastAppliedScale = 0
         lastAppliedDrawableSize = .zero
+        lastAppliedContentRect = .zero
         lastAppliedFpsLimit = nil
         scrollPendingX = 0
         scrollPendingY = 0
@@ -451,7 +571,7 @@ public final class VMSurfaceView: NSView {
     // MARK: - Layer
 
     public override func makeBackingLayer() -> CALayer {
-        metalLayer ?? CAMetalLayer()
+        containerLayer ?? CALayer()
     }
 
     public override var wantsUpdateLayer: Bool { true }
@@ -481,17 +601,28 @@ public final class VMSurfaceView: NSView {
     public override func resetCursorRects() {
         super.resetCursorRects()
         guard surface != nil, !isInputBlocked else { return }
-        addCursorRect(bounds, cursor: Self.guestCursor)
+        let contentRect = Self.displayContentRect(in: bounds, fixedDisplaySize: fixedDisplaySize)
+        addCursorRect(contentRect.isEmpty ? bounds : contentRect, cursor: Self.guestCursor)
     }
 
     private func updateSurfaceSize() {
         guard let metalLayer else { return }
+        let contentRect = Self.displayContentRect(in: bounds, fixedDisplaySize: fixedDisplaySize)
+        if contentRect != lastAppliedContentRect || metalLayer.frame != contentRect {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            metalLayer.frame = contentRect
+            CATransaction.commit()
+            lastAppliedContentRect = contentRect
+            window?.invalidateCursorRects(for: self)
+        }
+
         let scale = Self.sanitizedDisplayScale(
             lastAppliedScale > 0 ? lastAppliedScale : metalLayer.contentsScale
         ) ?? 1.0
-        guard bounds.width.isFinite, bounds.height.isFinite,
-            let pixelWidth = Self.clampedPixelDimension(bounds.width * scale),
-            let pixelHeight = Self.clampedPixelDimension(bounds.height * scale)
+        guard contentRect.width.isFinite, contentRect.height.isFinite,
+            let pixelWidth = Self.clampedPixelDimension(contentRect.width * scale),
+            let pixelHeight = Self.clampedPixelDimension(contentRect.height * scale)
         else { return }
         let targetSize = CGSize(width: CGFloat(pixelWidth), height: CGFloat(pixelHeight))
         guard targetSize != lastAppliedDrawableSize else { return }
@@ -506,11 +637,12 @@ public final class VMSurfaceView: NSView {
     }
 
     private func updateContentScale() {
+        let hostScale = Self.sanitizedDisplayScale(window?.backingScaleFactor) ?? 2.0
         let scale: CGFloat
         if let fixedScale = Self.sanitizedDisplayScale(fixedDisplayScale) {
-            scale = fixedScale
+            scale = max(fixedScale, hostScale)
         } else if vmInstance?.retinaEnabled == true {
-            scale = Self.sanitizedDisplayScale(window?.backingScaleFactor) ?? 2.0
+            scale = hostScale
         } else {
             scale = 1.0
         }
@@ -532,37 +664,19 @@ public final class VMSurfaceView: NSView {
 
         guard surface != nil, let vmInstance else { return }
 
-        let requestedSize: CGSize
-        if let fixed = fixedDisplaySize,
-            fixed.width.isFinite, fixed.height.isFinite,
-            fixed.width >= 320, fixed.height >= 240
-        {
-            let scale = max(1.0, Self.sanitizedDisplayScale(fixedDisplayScale) ?? 1.0)
-            let rawWidth = min(7680, (fixed.width * scale).rounded())
-            let rawHeight = min(4320, (fixed.height * scale).rounded())
-            requestedSize = CGSize(
-                width: max(320, floor(rawWidth / 2) * 2),
-                height: max(240, floor(rawHeight / 2) * 2)
+        guard
+            let requestedSize = Self.resolveGuestDisplaySize(
+                drawableSize: metalLayer.drawableSize,
+                fixedDisplaySize: fixedDisplaySize,
+                fixedDisplayScale: fixedDisplayScale,
+                retinaEnabled: vmInstance.retinaEnabled,
+                configuredMaxSize: CGSize(
+                    width: CGFloat(vmInstance.config.displayWidth),
+                    height: CGFloat(vmInstance.config.displayHeight)
+                ),
+                gpuMemoryBytes: vmInstance.config.gpuMemoryBytes
             )
-        } else {
-            let drawableSize = metalLayer.drawableSize
-            guard drawableSize.width.isFinite, drawableSize.height.isFinite,
-                drawableSize.width >= 320, drawableSize.height >= 240
-            else { return }
-
-            let maximumSize = CGSize(
-                width: CGFloat(vmInstance.config.displayWidth),
-                height: CGFloat(vmInstance.config.displayHeight)
-            )
-            let scale = min(
-                1,
-                maximumSize.width / drawableSize.width,
-                maximumSize.height / drawableSize.height
-            )
-            let width = floor(drawableSize.width * scale / 2) * 2
-            let height = floor(drawableSize.height * scale / 2) * 2
-            requestedSize = CGSize(width: width, height: height)
-        }
+        else { return }
 
         guard requestedSize != lastGuestDisplaySize else { return }
 
@@ -886,7 +1000,10 @@ public final class VMSurfaceView: NSView {
     private func sendMousePosition(_ event: NSEvent) {
         guard !isInputBlocked else { return }
         let location = convert(event.locationInWindow, from: nil)
-        surface?.sendMousePos(x: location.x, y: bounds.height - location.y)
+        let contentRect = Self.displayContentRect(in: bounds, fixedDisplaySize: fixedDisplaySize)
+        guard !contentRect.isEmpty else { return }
+        let mapped = Self.mapViewPointToSurface(location, contentRect: contentRect)
+        surface?.sendMousePos(x: mapped.x, y: mapped.y)
     }
 
     public override func mouseMoved(with event: NSEvent) {
