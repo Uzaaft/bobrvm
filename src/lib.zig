@@ -55,6 +55,7 @@ test {
         _ = std.testing.refAllDecls(@import("virtio/p9.zig"));
         _ = std.testing.refAllDecls(@import("virtio/fs.zig"));
         _ = @import("cli/Config.zig");
+        _ = @import("cli/boot_extract.zig");
         _ = @import("inventory.zig");
         return;
     }
@@ -101,6 +102,7 @@ test {
     _ = @import("cli/list.zig");
     _ = @import("cli/delete.zig");
     _ = @import("cli/create.zig");
+    _ = @import("cli/boot_extract.zig");
     _ = @import("compat/file.zig");
     _ = @import("compat/net.zig");
     _ = @import("compat/thread.zig");
