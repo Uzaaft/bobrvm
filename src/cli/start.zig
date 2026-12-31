@@ -9,6 +9,8 @@ const Inventory = @import("../inventory.zig");
 const global = @import("../global.zig");
 const file_compat = @import("../compat/file.zig");
 const ctl = @import("ctl.zig");
+const boot_extract = @import("boot_extract.zig");
+const distro = @import("distro.zig");
 const runner = @import("runner.zig");
 
 const log = std.log.scoped(.cli);
@@ -29,6 +31,8 @@ pub const StartOptions = struct {
     target: []const u8,
     snapshot: ?[]const u8 = null,
     restore_path: ?[]const u8 = null,
+    uefi: bool = false,
+    refresh_boot: bool = false,
 };
 
 pub const InfoOptions = struct {
@@ -143,6 +147,10 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
     };
     defer loaded.deinit();
 
+    var boot_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer boot_arena_state.deinit();
+    try applyStartBootOptions(boot_arena_state.allocator(), entry.raw_id, opts, &loaded.config);
+
     var snap_list: ?Inventory.SnapshotList = null;
     defer if (snap_list) |*sl| sl.deinit();
     if (opts.snapshot) |snap_query| {
@@ -170,6 +178,44 @@ pub fn execute(alloc: Allocator, args: *std.process.Args.Iterator) !void {
 fn ensureVmNotRunning(entry: Inventory.Entry) !void {
     if (entry.running or Inventory.probeControlSocket(entry.control_socket_path)) {
         return error.VmRunning;
+    }
+}
+
+fn applyStartBootOptions(
+    arena: Allocator,
+    raw_id: []const u8,
+    opts: StartOptions,
+    config: *Config,
+) !void {
+    if (opts.uefi) {
+        config.kernel_path = null;
+        config.initrd_path = null;
+        if (config.firmware_path == null) {
+            config.firmware_path = (try distro.discoverUefiFirmware(arena)) orelse {
+                log.err("--uefi requested but no ARM64 UEFI firmware (QEMU_EFI.fd) was found", .{});
+                return error.FirmwareNotFound;
+            };
+        }
+        if (config.vars_path == null) {
+            config.vars_path = try Config.getVarsPath(arena, raw_id);
+        }
+        return;
+    }
+
+    const kpath = config.kernel_path orelse return;
+    const disk_path = config.disk_path orelse return;
+    if (!opts.refresh_boot and distro.fileExists(kpath)) return;
+
+    const out_dir = std.fs.path.dirname(kpath) orelse return;
+    log.info("extracting direct-boot kernel/initrd from {s} -> {s}", .{ disk_path, out_dir });
+    const extracted = try boot_extract.extractFromRawImage(arena, disk_path, .{
+        .output_dir = out_dir,
+        .overwrite = true,
+    });
+    config.kernel_path = extracted.kernel_path;
+    config.initrd_path = extracted.initrd_path;
+    if (opts.refresh_boot) {
+        config.cmdline = extracted.cmdline;
     }
 }
 
@@ -651,6 +697,8 @@ pub fn parseStartArgs(args: anytype) !?StartOptions {
     var target: ?[]const u8 = null;
     var snapshot: ?[]const u8 = null;
     var restore_path: ?[]const u8 = null;
+    var uefi = false;
+    var refresh_boot = false;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             return null;
@@ -658,6 +706,10 @@ pub fn parseStartArgs(args: anytype) !?StartOptions {
             snapshot = args.next() orelse return error.InvalidArgument;
         } else if (std.mem.eql(u8, arg, "--restore")) {
             restore_path = args.next() orelse return error.InvalidArgument;
+        } else if (std.mem.eql(u8, arg, "--uefi")) {
+            uefi = true;
+        } else if (std.mem.eql(u8, arg, "--refresh-boot")) {
+            refresh_boot = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             log.warn("unknown argument: {s}", .{arg});
             return error.InvalidArgument;
@@ -668,10 +720,13 @@ pub fn parseStartArgs(args: anytype) !?StartOptions {
         }
     }
     if (snapshot != null and restore_path != null) return error.InvalidArgument;
+    if (uefi and refresh_boot) return error.InvalidArgument;
     return .{
         .target = target orelse return error.MissingName,
         .snapshot = snapshot,
         .restore_path = restore_path,
+        .uefi = uefi,
+        .refresh_boot = refresh_boot,
     };
 }
 
@@ -1077,12 +1132,20 @@ fn writeTo(fd: std.posix.fd_t, bytes: []const u8) void {
 
 fn printStartHelpTo(fd: std.posix.fd_t) void {
     writeTo(fd,
-        \\Usage: bobrvm start <name-or-id> [--snapshot <name-or-id> | --restore <path>]
+        \\Usage: bobrvm start <name-or-id> [--uefi | --refresh-boot]
+        \\                    [--snapshot <name-or-id> | --restore <path>]
         \\
         \\Start a saved CLI or Bobrvm App VM (Hypervisor backend) by name, UUID, or full ID.
         \\
+        \\Options:
+        \\  --uefi               Override direct-kernel fast boot and boot via UEFI firmware
+        \\  --refresh-boot       Re-extract direct-boot kernel/initrd from disk before boot
+        \\  --snapshot <query>   Restore a named snapshot before starting
+        \\  --restore <path>     Restore from a suspend image or snapshot directory
+        \\
         \\Examples:
         \\  bobrvm start myvm
+        \\  bobrvm start myvm --uefi
         \\  bobrvm start "Ubuntu Desktop"
         \\  bobrvm start 01234567-89AB-4DEF-8123-456789ABCDEF --snapshot clean
         \\
@@ -1625,4 +1688,44 @@ test "start: input key accepts literal '-' without -- and display enforces scale
     try std.testing.expectEqual(@as(u32, 3840), scaled_ok.width);
     try std.testing.expectEqual(@as(u32, 2160), scaled_ok.height);
     try std.testing.expectEqual(@as(u8, 2), scaled_ok.scale);
+}
+
+test "start: parseStartArgs handles --uefi, --refresh-boot, and conflict rejection" {
+    const SliceIter = struct {
+        items: []const []const u8,
+        idx: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.idx >= self.items.len) return null;
+            defer self.idx += 1;
+            return self.items[self.idx];
+        }
+    };
+
+    var it_uefi = SliceIter{ .items = &.{ "fastvm", "--uefi" } };
+    const uefi_opts = (try parseStartArgs(&it_uefi)).?;
+    try std.testing.expectEqualStrings("fastvm", uefi_opts.target);
+    try std.testing.expect(uefi_opts.uefi);
+    try std.testing.expect(!uefi_opts.refresh_boot);
+
+    var it_refresh = SliceIter{ .items = &.{ "fastvm", "--refresh-boot" } };
+    const ref_opts = (try parseStartArgs(&it_refresh)).?;
+    try std.testing.expect(!ref_opts.uefi);
+    try std.testing.expect(ref_opts.refresh_boot);
+
+    var it_conflict = SliceIter{ .items = &.{ "fastvm", "--uefi", "--refresh-boot" } };
+    try std.testing.expectError(error.InvalidArgument, parseStartArgs(&it_conflict));
+
+    // applyStartBootOptions with --uefi clears kernel_path/initrd_path when firmware is present.
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var cfg = Config{
+        .firmware_path = "/tmp/QEMU_EFI.fd",
+        .vars_path = "/tmp/fastvm.vars.fd",
+        .kernel_path = "/tmp/fastvm.boot/Image",
+        .initrd_path = "/tmp/fastvm.boot/initrd",
+    };
+    try applyStartBootOptions(arena_state.allocator(), "fastvm", uefi_opts, &cfg);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.kernel_path);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.initrd_path);
+    try std.testing.expectEqualStrings("/tmp/QEMU_EFI.fd", cfg.firmware_path.?);
 }

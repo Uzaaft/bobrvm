@@ -7,6 +7,7 @@ const Allocator = std.mem.Allocator;
 
 const global = @import("../global.zig");
 const file_compat = @import("../compat/file.zig");
+const boot_extract = @import("boot_extract.zig");
 
 const log = std.log.scoped(.cli);
 
@@ -345,6 +346,181 @@ pub fn imageCacheDir(alloc: Allocator) ![]u8 {
 pub fn cliImagesDir(alloc: Allocator) ![]u8 {
     const home = std.mem.span(std.c.getenv("HOME") orelse return error.NoHomeDir);
     return std.fs.path.join(alloc, &.{ home, ".config", "bobrvm", "disks" });
+}
+
+/// Cache directory for direct-boot artifacts extracted once per base cloud image.
+pub fn bootCacheDir(alloc: Allocator, base_image_filename: []const u8) ![]u8 {
+    const cache_dir = try imageCacheDir(alloc);
+    defer alloc.free(cache_dir);
+    const base = std.fs.path.basename(base_image_filename);
+    const leaf = try std.fmt.allocPrint(alloc, "{s}.boot", .{base});
+    defer alloc.free(leaf);
+    return std.fs.path.join(alloc, &.{ cache_dir, "boot", leaf });
+}
+
+/// Per-VM directory holding its own copy of direct-boot kernel and initrd.
+pub fn vmBootDir(alloc: Allocator, vm_name: []const u8) ![]u8 {
+    const disks_dir = try cliImagesDir(alloc);
+    defer alloc.free(disks_dir);
+    const leaf = try std.fmt.allocPrint(alloc, "{s}.boot", .{vm_name});
+    defer alloc.free(leaf);
+    return std.fs.path.join(alloc, &.{ disks_dir, leaf });
+}
+
+/// Prepare direct-kernel boot artifacts (`Image`, `initrd`, tuned `cmdline`) for
+/// a newly provisioned cloud VM. Uses a per-base-image cache so decompression
+/// happens once per cloud image, then copies isolated artifacts into the VM's
+/// own boot directory.
+pub fn prepareDirectBootForVm(
+    alloc: Allocator,
+    vm_name: []const u8,
+    base_image_path: []const u8,
+    vm_disk_path: []const u8,
+) !boot_extract.ExtractedBoot {
+    const base_cache = try bootCacheDir(alloc, base_image_path);
+    defer alloc.free(base_cache);
+    const vm_dir = try vmBootDir(alloc, vm_name);
+    defer alloc.free(vm_dir);
+    return prepareDirectBootWithDirs(alloc, base_cache, vm_dir, base_image_path, vm_disk_path);
+}
+
+/// Testable implementation of cached direct-boot preparation with explicit dirs.
+pub fn prepareDirectBootWithDirs(
+    alloc: Allocator,
+    base_cache_dir: []const u8,
+    vm_boot_dir: []const u8,
+    base_image_path: []const u8,
+    vm_disk_path: []const u8,
+) !boot_extract.ExtractedBoot {
+    if (try loadCachedDirectBoot(alloc, base_cache_dir, vm_boot_dir, base_image_path)) |cached| {
+        return cached;
+    }
+
+    var extracted = try boot_extract.extractFromRawImage(alloc, vm_disk_path, .{
+        .output_dir = vm_boot_dir,
+        .overwrite = true,
+    });
+    errdefer extracted.deinit(alloc);
+
+    // Best-effort populate base image cache for zero-decompression reuse.
+    populateBaseBootCache(alloc, base_cache_dir, &extracted) catch {};
+    return extracted;
+}
+
+fn loadCachedDirectBoot(
+    alloc: Allocator,
+    base_cache_dir: []const u8,
+    vm_boot_dir: []const u8,
+    base_image_path: []const u8,
+) !?boot_extract.ExtractedBoot {
+    const cached_kernel = try std.fs.path.join(alloc, &.{ base_cache_dir, "Image" });
+    defer alloc.free(cached_kernel);
+    const cached_cmdline = try std.fs.path.join(alloc, &.{ base_cache_dir, "cmdline.txt" });
+    defer alloc.free(cached_cmdline);
+    const cached_initrd = try std.fs.path.join(alloc, &.{ base_cache_dir, "initrd" });
+    defer alloc.free(cached_initrd);
+
+    if (!fileExists(cached_kernel) or !fileExists(cached_cmdline)) return null;
+    if (isFileNewer(base_image_path, cached_cmdline)) return null;
+
+    const io = global.io();
+    const cmd_file = std.Io.Dir.openFileAbsolute(io, cached_cmdline, .{ .mode = .read_only }) catch
+        return null;
+    defer cmd_file.close(io);
+    const raw_cmd = file_compat.readToEndAlloc(cmd_file, alloc, 16 * 1024) catch return null;
+    defer alloc.free(raw_cmd);
+    const trimmed_cmd = std.mem.trim(u8, raw_cmd, " \t\r\n");
+    if (trimmed_cmd.len == 0) return null;
+
+    try std.Io.Dir.cwd().createDirPath(io, vm_boot_dir);
+
+    const vm_kernel = try std.fs.path.join(alloc, &.{ vm_boot_dir, "Image" });
+    errdefer alloc.free(vm_kernel);
+    const kernel_size = copyFileOverwrite(cached_kernel, vm_kernel) catch return null;
+
+    var vm_initrd: ?[]u8 = null;
+    var initrd_size: u64 = 0;
+    errdefer if (vm_initrd) |p| alloc.free(p);
+    if (fileExists(cached_initrd)) {
+        const dst_initrd = try std.fs.path.join(alloc, &.{ vm_boot_dir, "initrd" });
+        errdefer alloc.free(dst_initrd);
+        initrd_size = copyFileOverwrite(cached_initrd, dst_initrd) catch return null;
+        vm_initrd = dst_initrd;
+    }
+
+    return .{
+        .kernel_path = vm_kernel,
+        .initrd_path = vm_initrd,
+        .cmdline = try alloc.dupe(u8, trimmed_cmd),
+        .kernel_format = .raw_arm64_image,
+        .kernel_size_bytes = kernel_size,
+        .initrd_size_bytes = initrd_size,
+        .boot_partition_index = 0,
+        .root_spec_kind = .ext4_uuid,
+    };
+}
+
+fn populateBaseBootCache(
+    alloc: Allocator,
+    base_cache_dir: []const u8,
+    extracted: *const boot_extract.ExtractedBoot,
+) !void {
+    const io = global.io();
+    try std.Io.Dir.cwd().createDirPath(io, base_cache_dir);
+
+    const dst_kernel = try std.fs.path.join(alloc, &.{ base_cache_dir, "Image" });
+    defer alloc.free(dst_kernel);
+    _ = try copyFileOverwrite(extracted.kernel_path, dst_kernel);
+
+    const dst_initrd = try std.fs.path.join(alloc, &.{ base_cache_dir, "initrd" });
+    defer alloc.free(dst_initrd);
+    if (extracted.initrd_path) |src_initrd| {
+        _ = try copyFileOverwrite(src_initrd, dst_initrd);
+    } else if (fileExists(dst_initrd)) {
+        std.Io.Dir.deleteFileAbsolute(io, dst_initrd) catch {};
+    }
+
+    const dst_cmd = try std.fs.path.join(alloc, &.{ base_cache_dir, "cmdline.txt" });
+    defer alloc.free(dst_cmd);
+    const f = try std.Io.Dir.createFileAbsolute(io, dst_cmd, .{ .truncate = true });
+    defer f.close(io);
+    try f.writePositionalAll(io, extracted.cmdline, 0);
+    try f.writePositionalAll(io, "\n", extracted.cmdline.len);
+    try f.sync(io);
+}
+
+fn copyFileOverwrite(src_path: []const u8, dst_path: []const u8) !u64 {
+    const io = global.io();
+    const src = try std.Io.Dir.openFileAbsolute(io, src_path, .{ .mode = .read_only });
+    defer src.close(io);
+    const dst = try std.Io.Dir.createFileAbsolute(io, dst_path, .{ .truncate = true });
+    defer dst.close(io);
+
+    const total_len = try src.length(io);
+    var buf: [65536]u8 = undefined;
+    var offset: u64 = 0;
+    while (offset < total_len) {
+        const chunk: usize = @intCast(@min(@as(u64, buf.len), total_len - offset));
+        const n = try src.readPositionalAll(io, buf[0..chunk], offset);
+        if (n == 0) break;
+        try dst.writePositionalAll(io, buf[0..n], offset);
+        offset += n;
+    }
+    try dst.sync(io);
+    return offset;
+}
+
+fn isFileNewer(candidate_path: []const u8, reference_path: []const u8) bool {
+    const io = global.io();
+    const c_file = std.Io.Dir.openFileAbsolute(io, candidate_path, .{ .mode = .read_only }) catch
+        return false;
+    defer c_file.close(io);
+    const r_file = std.Io.Dir.openFileAbsolute(io, reference_path, .{ .mode = .read_only }) catch
+        return true;
+    defer r_file.close(io);
+    const c_stat = c_file.stat(io) catch return false;
+    const r_stat = r_file.stat(io) catch return true;
+    return c_stat.mtime.nanoseconds > r_stat.mtime.nanoseconds;
 }
 
 /// Parse a SHA-256 or SHA-512 hex digest for `filename` from standard checksum files:
@@ -700,7 +876,7 @@ fn isValidHex(text: []const u8, expected_len: usize) bool {
     return true;
 }
 
-fn fileExists(path: []const u8) bool {
+pub fn fileExists(path: []const u8) bool {
     var buf: [std.fs.max_path_bytes:0]u8 = undefined;
     if (path.len == 0 or path.len >= buf.len) return false;
     @memcpy(buf[0..path.len], path);
@@ -829,5 +1005,71 @@ test "distro: findLatestIsoHref extracts Archboot aarch64 ISO link" {
     try std.testing.expectEqualStrings(
         "/aarch64/latest/iso/archboot-2026.12.31-02.31-7.4.0-4-aarch64-ARCH-aarch64.iso",
         findLatestIsoHref(html).?,
+    );
+}
+
+test "distro: prepareDirectBootWithDirs caches and reuses extracted boot artifacts" {
+    const alloc = std.testing.allocator;
+    const io = global.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_len = try tmp.dir.realPath(io, &dir_buf);
+    const root = dir_buf[0..dir_len];
+
+    const base_img = try std.fs.path.join(alloc, &.{ root, "base.img" });
+    defer alloc.free(base_img);
+    const base_cache = try std.fs.path.join(alloc, &.{ root, "cache.boot" });
+    defer alloc.free(base_cache);
+    const vm1_dir = try std.fs.path.join(alloc, &.{ root, "vm1.boot" });
+    defer alloc.free(vm1_dir);
+    const vm2_dir = try std.fs.path.join(alloc, &.{ root, "vm2.boot" });
+    defer alloc.free(vm2_dir);
+
+    {
+        const f = try std.Io.Dir.createFileAbsolute(io, base_img, .{});
+        defer f.close(io);
+        try f.writePositionalAll(io, "placeholder-base", 0);
+    }
+
+    // Seed a valid base cache and verify cache hit copies isolated per-VM files
+    // without touching the disk image (even when vm_disk_path is non-GPT).
+    try std.Io.Dir.cwd().createDirPath(io, base_cache);
+    const kpath = try std.fs.path.join(alloc, &.{ base_cache, "Image" });
+    defer alloc.free(kpath);
+    const ipath = try std.fs.path.join(alloc, &.{ base_cache, "initrd" });
+    defer alloc.free(ipath);
+    const cpath = try std.fs.path.join(alloc, &.{ base_cache, "cmdline.txt" });
+    defer alloc.free(cpath);
+    {
+        const kf = try std.Io.Dir.createFileAbsolute(io, kpath, .{});
+        defer kf.close(io);
+        try kf.writePositionalAll(io, "cached-image-bytes", 0);
+        const ifile = try std.Io.Dir.createFileAbsolute(io, ipath, .{});
+        defer ifile.close(io);
+        try ifile.writePositionalAll(io, "cached-initrd-bytes", 0);
+        const cf = try std.Io.Dir.createFileAbsolute(io, cpath, .{});
+        defer cf.close(io);
+        try cf.writePositionalAll(io, "root=UUID=1111 rw console=ttyAMA0 ds=nocloud\n", 0);
+    }
+
+    var boot1 = try prepareDirectBootWithDirs(alloc, base_cache, vm1_dir, base_img, base_img);
+    defer boot1.deinit(alloc);
+    try std.testing.expect(std.mem.endsWith(u8, boot1.kernel_path, "vm1.boot/Image"));
+    try std.testing.expect(std.mem.endsWith(u8, boot1.initrd_path.?, "vm1.boot/initrd"));
+    try std.testing.expectEqualStrings(
+        "root=UUID=1111 rw console=ttyAMA0 ds=nocloud",
+        boot1.cmdline,
+    );
+    try std.testing.expect(fileExists(boot1.kernel_path));
+    try std.testing.expect(fileExists(boot1.initrd_path.?));
+
+    // Cache miss on an unsupported raw disk propagates error.UnsupportedLayout.
+    const empty_cache = try std.fs.path.join(alloc, &.{ root, "empty.boot" });
+    defer alloc.free(empty_cache);
+    try std.testing.expectError(
+        error.UnsupportedLayout,
+        prepareDirectBootWithDirs(alloc, empty_cache, vm2_dir, base_img, base_img),
     );
 }

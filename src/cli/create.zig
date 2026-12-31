@@ -11,6 +11,7 @@ const disk = @import("../disk.zig");
 const file_compat = @import("../compat/file.zig");
 const global = @import("../global.zig");
 const runner = @import("runner.zig");
+pub const boot_extract = @import("boot_extract.zig");
 pub const cloud_init = @import("cloud_init.zig");
 pub const distro = @import("distro.zig");
 pub const qcow2 = @import("qcow2.zig");
@@ -29,9 +30,11 @@ pub const ParsedArgs = struct {
     ssh_key_path: ?[]const u8 = null,
     disk_size_gb: ?u32 = null,
     start_after_create: bool = false,
+    uefi: bool = false,
     explicit_memory: bool = false,
     explicit_cpus: bool = false,
     explicit_network: bool = false,
+    explicit_cmdline: bool = false,
 };
 
 pub const JsonOutput = struct {
@@ -45,6 +48,9 @@ pub const JsonOutput = struct {
     memory_mb: u64,
     disk_path: ?[]const u8,
     seed_iso_path: ?[]const u8 = null,
+    kernel_path: ?[]const u8 = null,
+    initrd_path: ?[]const u8 = null,
+    boot_mode: ?[]const u8 = null,
     distro: ?[]const u8 = null,
     mode: ?[]const u8 = null,
     username: ?[]const u8 = null,
@@ -120,6 +126,8 @@ pub fn parseArgs(alloc: Allocator, args: anytype) !?ParsedArgs {
             };
         } else if (std.mem.eql(u8, arg, "--start")) {
             parsed.start_after_create = true;
+        } else if (std.mem.eql(u8, arg, "--uefi")) {
+            parsed.uefi = true;
         } else if (std.mem.eql(u8, arg, "--disk") or std.mem.eql(u8, arg, "-d")) {
             const val = args.next() orelse {
                 log.warn("{s} requires a value", .{arg});
@@ -138,6 +146,8 @@ pub fn parseArgs(alloc: Allocator, args: anytype) !?ParsedArgs {
                 parsed.explicit_cpus = true;
             } else if (std.mem.eql(u8, arg, "--network")) {
                 parsed.explicit_network = true;
+            } else if (std.mem.eql(u8, arg, "--cmdline")) {
+                parsed.explicit_cmdline = true;
             }
             try cfg_args.append(alloc, arg);
             const val = args.next() orelse {
@@ -211,6 +221,7 @@ pub fn execute(
     var provisioned_user: ?[]const u8 = null;
     var generated_password: ?[]const u8 = null;
     var seed_iso_path: ?[]const u8 = null;
+    var boot_mode: ?[]const u8 = null;
 
     if (parsed.distro_name) |dname| {
         const d = distro.find(dname) orelse return error.UnknownDistro;
@@ -221,6 +232,7 @@ pub fn execute(
         provisioned_user = result.username;
         generated_password = result.generated_password;
         seed_iso_path = result.seed_iso_path;
+        boot_mode = result.boot_mode;
     }
 
     try config.save(alloc);
@@ -254,6 +266,9 @@ pub fn execute(
             .memory_mb = config.memory_mb,
             .disk_path = config.disk_path,
             .seed_iso_path = seed_iso_path,
+            .kernel_path = config.kernel_path,
+            .initrd_path = config.initrd_path,
+            .boot_mode = boot_mode,
             .distro = provisioned_distro_id,
             .mode = if (provisioned_mode) |m| @tagName(m) else null,
             .username = provisioned_user,
@@ -272,6 +287,15 @@ pub fn execute(
         );
         defer alloc.free(msg);
         write(msg);
+        if (boot_mode) |bm| {
+            const label = if (std.mem.eql(u8, bm, "direct"))
+                "direct-kernel (fast boot)"
+            else
+                "uefi";
+            const line = try std.fmt.allocPrint(alloc, "  Boot: {s}\n", .{label});
+            defer alloc.free(line);
+            write(line);
+        }
         if (seed_iso_path) |seed| {
             const line = try std.fmt.allocPrint(alloc, "  Seed ISO: {s}\n", .{seed});
             defer alloc.free(line);
@@ -311,6 +335,7 @@ const ProvisionResult = struct {
     username: ?[]const u8 = null,
     generated_password: ?[]const u8 = null,
     seed_iso_path: ?[]const u8 = null,
+    boot_mode: ?[]const u8 = null,
 };
 
 fn provisionDistro(
@@ -329,15 +354,6 @@ fn provisionDistro(
     if (!parsed.explicit_network) {
         config.enable_net = true;
         config.network_shared = false;
-    }
-
-    if (config.firmware_path == null and config.kernel_path == null) {
-        if (try distro.discoverUefiFirmware(arena)) |fw| {
-            config.firmware_path = fw;
-        }
-    }
-    if (config.vars_path == null and config.firmware_path != null) {
-        config.vars_path = try Config.getVarsPath(arena, vm_name);
     }
 
     const disks_dir = try distro.cliImagesDir(arena);
@@ -403,6 +419,16 @@ fn provisionDistro(
             config.ssh_user = username;
             result.username = username;
             result.seed_iso_path = seed_path;
+
+            result.boot_mode = try configureCloudBootMode(
+                arena,
+                vm_name,
+                d.id,
+                cached_image,
+                disk_path,
+                parsed,
+                config,
+            );
         },
         .iso => {
             try disk.createSparse(disk_path, disk_size_bytes);
@@ -411,11 +437,85 @@ fn provisionDistro(
             config.disk2_path = cached_image;
             config.disk2_read_only = true;
             if (!d.terminal_only_default) config.enable_gpu = true;
+            try assignDefaultUefiFirmware(arena, vm_name, config);
+            result.boot_mode = "uefi";
         },
     }
 
     try config.validate();
     return result;
+}
+
+fn canUseDirectKernelBoot(parsed: ParsedArgs, config: *const Config) bool {
+    return !parsed.uefi and
+        config.firmware_path == null and
+        config.kernel_path == null and
+        !config.enable_usb and
+        !config.enable_ramfb and
+        !config.enable_nvme;
+}
+
+fn configureCloudBootMode(
+    arena: Allocator,
+    vm_name: []const u8,
+    distro_id: []const u8,
+    cached_image_path: []const u8,
+    vm_disk_path: []const u8,
+    parsed: ParsedArgs,
+    config: *Config,
+) ![]const u8 {
+    if (canUseDirectKernelBoot(parsed, config)) {
+        if (distro.prepareDirectBootForVm(arena, vm_name, cached_image_path, vm_disk_path)) |boot| {
+            applyExtractedBootToConfig(boot, parsed.explicit_cmdline, config);
+            log.info(
+                "configured direct-kernel fast boot for '{s}' ({s}, {d} KiB Image)",
+                .{ vm_name, @tagName(boot.kernel_format), boot.kernel_size_bytes / 1024 },
+            );
+            return "direct";
+        } else |err| switch (err) {
+            error.UnsupportedLayout,
+            error.InvalidKernelImage,
+            error.DecompressionFailed,
+            => {
+                log.info(
+                    "direct-kernel extraction not supported for '{s}' ({s}); falling back to UEFI",
+                    .{ distro_id, @errorName(err) },
+                );
+            },
+            else => return err,
+        }
+    }
+
+    if (config.kernel_path != null) return "direct";
+    try assignDefaultUefiFirmware(arena, vm_name, config);
+    return "uefi";
+}
+
+/// Apply an extracted direct-kernel boot bundle to `config`, preserving an
+/// explicit user `--cmdline` override when set.
+pub fn applyExtractedBootToConfig(
+    boot: boot_extract.ExtractedBoot,
+    explicit_cmdline: bool,
+    config: *Config,
+) void {
+    config.firmware_path = null;
+    config.vars_path = null;
+    config.kernel_path = boot.kernel_path;
+    config.initrd_path = boot.initrd_path;
+    if (!explicit_cmdline) {
+        config.cmdline = boot.cmdline;
+    }
+}
+
+fn assignDefaultUefiFirmware(arena: Allocator, vm_name: []const u8, config: *Config) !void {
+    if (config.firmware_path == null and config.kernel_path == null) {
+        if (try distro.discoverUefiFirmware(arena)) |fw| {
+            config.firmware_path = fw;
+        }
+    }
+    if (config.vars_path == null and config.firmware_path != null) {
+        config.vars_path = try Config.getVarsPath(arena, vm_name);
+    }
 }
 
 fn copyAndGrowRawImage(src_path: []const u8, dst_path: []const u8, min_size_bytes: u64) !void {
@@ -635,6 +735,7 @@ fn printHelpTo(fd: std.posix.fd_t) void {
         \\  --password <pass>    Guest account password for cloud-init
         \\  --ssh-key <path>     SSH public key file to inject (default: ~/.ssh/id_*.pub)
         \\  --disk-size <GB>     Disk capacity in GB (also accepts --disk 32G)
+        \\  --uefi               Force UEFI firmware boot instead of direct-kernel fast boot
         \\  --start              Boot the VM immediately after creation
         \\
         \\Output Options:
@@ -885,7 +986,67 @@ test "create: max-length confirmation, strict name validation, and empty socket 
     try std.testing.expectEqualStrings("/tmp/c.sock", from_custom);
 }
 
+test "create: --uefi flag, explicit cmdline tracking, and direct-boot config projection" {
+    const alloc = std.testing.allocator;
+    const SliceIter = struct {
+        items: []const []const u8,
+        idx: usize = 0,
+        fn next(self: *@This()) ?[]const u8 {
+            if (self.idx >= self.items.len) return null;
+            defer self.idx += 1;
+            return self.items[self.idx];
+        }
+    };
+
+    var it_uefi = SliceIter{ .items = &.{
+        "deb-uefi",
+        "--distro",
+        "debian",
+        "--cloud",
+        "--uefi",
+        "--cmdline",
+        "console=ttyAMA0 debug",
+    } };
+    const p_uefi = (try parseArgs(alloc, &it_uefi)).?;
+    try std.testing.expect(p_uefi.uefi);
+    try std.testing.expect(p_uefi.explicit_cmdline);
+    try std.testing.expect(!canUseDirectKernelBoot(p_uefi, &p_uefi.config));
+
+    var it_fast = SliceIter{ .items = &.{ "deb-fast", "--distro", "debian", "--cloud" } };
+    const p_fast = (try parseArgs(alloc, &it_fast)).?;
+    try std.testing.expect(!p_fast.uefi);
+    try std.testing.expect(!p_fast.explicit_cmdline);
+    try std.testing.expect(canUseDirectKernelBoot(p_fast, &p_fast.config));
+
+    // Direct-boot projection populates kernel/initrd/cmdline and clears UEFI firmware.
+    var cfg = Config{
+        .firmware_path = "/opt/QEMU_EFI.fd",
+        .vars_path = "/tmp/vars.fd",
+        .cmdline = "custom=1",
+    };
+    const boot = boot_extract.ExtractedBoot{
+        .kernel_path = @constCast("/tmp/vm.boot/Image"),
+        .initrd_path = @constCast("/tmp/vm.boot/initrd"),
+        .cmdline = @constCast("root=UUID=1234 rw console=ttyAMA0 quiet ds=nocloud"),
+        .kernel_format = .gzip,
+        .kernel_size_bytes = 1024,
+        .initrd_size_bytes = 512,
+        .boot_partition_index = 1,
+        .root_spec_kind = .ext4_uuid,
+    };
+    applyExtractedBootToConfig(boot, true, &cfg);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.firmware_path);
+    try std.testing.expectEqual(@as(?[]const u8, null), cfg.vars_path);
+    try std.testing.expectEqualStrings("/tmp/vm.boot/Image", cfg.kernel_path.?);
+    try std.testing.expectEqualStrings("/tmp/vm.boot/initrd", cfg.initrd_path.?);
+    try std.testing.expectEqualStrings("custom=1", cfg.cmdline);
+
+    applyExtractedBootToConfig(boot, false, &cfg);
+    try std.testing.expectEqualStrings(boot.cmdline, cfg.cmdline);
+}
+
 test {
+    _ = boot_extract;
     _ = qcow2;
     _ = cloud_init;
     _ = distro;
