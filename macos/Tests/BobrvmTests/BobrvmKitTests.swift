@@ -1112,6 +1112,8 @@ final class BobrvmKitTests: XCTestCase {
 
         let alpineNet = LinuxCloudInitBuilder.generateNetworkConfig(useEth0Only: true)
         XCTAssertTrue(alpineNet.contains("  eth0:\n    dhcp4: true\n"))
+        XCTAssertTrue(alpineNet.contains("    dhcp6: false\n"))
+        XCTAssertTrue(alpineNet.contains("    accept-ra: false\n"))
         XCTAssertFalse(alpineNet.contains("id0"))
         XCTAssertFalse(alpineNet.contains("id1"))
         XCTAssertFalse(alpineNet.contains("match:"))
@@ -1119,6 +1121,66 @@ final class BobrvmKitTests: XCTestCase {
         let standardNet = LinuxCloudInitBuilder.generateNetworkConfig(useEth0Only: false)
         XCTAssertTrue(standardNet.contains("name: \"en*\""))
         XCTAssertTrue(standardNet.contains("name: \"eth*\""))
+        XCTAssertTrue(standardNet.contains("dhcp6: false"))
+        XCTAssertTrue(standardNet.contains("accept-ra: false"))
+    }
+
+    func testLinuxCloudInitFastBootDirectivesAndDetachedGuestTools() {
+        let headlessUserData = LinuxCloudInitBuilder.generateUserData(
+            config: LinuxCloudInitConfig(
+                instanceID: "fast-1",
+                hostname: "fast-debian",
+                username: "dev",
+                installGuestTools: true,
+                headless: true
+            )
+        )
+        XCTAssertTrue(headlessUserData.contains("ssh_genkeytypes: [ed25519]\n"))
+        XCTAssertTrue(headlessUserData.contains("/etc/cloud/cloud.cfg.d/99-bobrvm-fastboot.cfg"))
+        XCTAssertTrue(headlessUserData.contains("datasource_list: [NoCloud, None]"))
+        XCTAssertTrue(headlessUserData.contains("GRUB_TIMEOUT=0"))
+        XCTAssertTrue(headlessUserData.contains("GRUB_TIMEOUT_STYLE=hidden"))
+        XCTAssertTrue(headlessUserData.contains("GRUB_RECORDFAIL_TIMEOUT=0"))
+        XCTAssertTrue(headlessUserData.contains("/boot/grub/grub.cfg"))
+        XCTAssertTrue(headlessUserData.contains("/boot/grub2/grub.cfg"))
+        XCTAssertTrue(headlessUserData.contains("/boot/extlinux.conf"))
+        XCTAssertTrue(headlessUserData.contains("systemd-networkd-wait-online.service"))
+        XCTAssertTrue(headlessUserData.contains("NetworkManager-wait-online.service"))
+        XCTAssertTrue(
+            headlessUserData.contains(
+                "[sh, /usr/local/bin/bobrvm-setup-guest-tools.sh, --background, --headless"
+            )
+        )
+        XCTAssertTrue(headlessUserData.contains("/etc/cloud/cloud-init.disabled"))
+
+        let desktopUserData = LinuxCloudInitBuilder.generateUserData(
+            config: LinuxCloudInitConfig(
+                instanceID: "fast-2",
+                hostname: "fast-desktop",
+                username: "dev",
+                installGuestTools: true,
+                headless: false
+            )
+        )
+        XCTAssertTrue(desktopUserData.contains("bobrvm-setup-guest-tools.sh, --background"))
+        XCTAssertFalse(desktopUserData.contains("--headless"))
+
+        let noToolsUserData = LinuxCloudInitBuilder.generateUserData(
+            config: LinuxCloudInitConfig(
+                instanceID: "fast-3",
+                hostname: "fast-min",
+                username: "dev",
+                installGuestTools: false
+            )
+        )
+        XCTAssertTrue(noToolsUserData.contains("/usr/local/bin/bobrvm-fastboot.sh"))
+        XCTAssertTrue(noToolsUserData.contains("/etc/cloud/cloud-init.disabled"))
+
+        let script = LinuxCloudInitBuilder.guestToolsInstallScript
+        XCTAssertFalse(script.contains("enable --now"))
+        XCTAssertTrue(script.contains("start --no-block"))
+        XCTAssertTrue(script.contains("systemd-run --no-block"))
+        XCTAssertTrue(script.contains("is_desktop_guest"))
     }
 
     func testSmartNetworkingDefaultAndTerminalWindowRouting() {

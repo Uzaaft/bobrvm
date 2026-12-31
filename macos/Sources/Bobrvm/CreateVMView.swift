@@ -1385,6 +1385,7 @@ struct CreateVMView: View {
                         enableSharedFolder: backend == .hypervisor && !sharedFolderPath.isEmpty,
                         installGuestTools: autoInstallGuestTools,
                         enableVenusShim: enableVenusShim && selectedPreset.mesaOpenGL43Ready,
+                        headless: isTerminalOnlyConfig,
                         useEth0NetworkConfig: selectedPreset.usesEth0NetworkConfig
                     )
                     let seedISOURL = try LinuxCloudInitBuilder.writeSeedISO(

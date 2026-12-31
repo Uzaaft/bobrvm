@@ -2515,6 +2515,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
     public var sharedMountPoint: String
     public var installGuestTools: Bool
     public var enableVenusShim: Bool
+    public var headless: Bool
     public var useEth0NetworkConfig: Bool
 
     public init(
@@ -2528,6 +2529,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
         sharedMountPoint: String = "/mnt/shared",
         installGuestTools: Bool = true,
         enableVenusShim: Bool = false,
+        headless: Bool = true,
         useEth0NetworkConfig: Bool = false
     ) {
         self.instanceID = instanceID
@@ -2540,6 +2542,7 @@ public struct LinuxCloudInitConfig: Equatable, Sendable {
         self.sharedMountPoint = sharedMountPoint
         self.installGuestTools = installGuestTools
         self.enableVenusShim = enableVenusShim
+        self.headless = headless
         self.useEth0NetworkConfig = useEth0NetworkConfig
     }
 }
@@ -2553,81 +2556,181 @@ public enum LinuxCloudInitBuilder {
         DiskManager.appSupportDir.appendingPathComponent("guest-tools", isDirectory: true)
     }
 
-    public static let guestToolsInstallScript: String = """
+    public static let fastBootScript: String = #"""
+    #!/bin/sh
+    set -eu
+    if [ -f /etc/default/grub ]; then
+      for kv in GRUB_TIMEOUT=0 GRUB_TIMEOUT_STYLE=hidden GRUB_RECORDFAIL_TIMEOUT=0; do
+        k="${kv%%=*}"
+        if grep -q "^[[:space:]]*#*${k}=" /etc/default/grub 2>/dev/null; then
+          sed -i "s/^[[:space:]]*#*${k}=.*/${kv}/" /etc/default/grub 2>/dev/null || true
+        else
+          printf '%s\n' "$kv" >>/etc/default/grub
+        fi
+      done
+    fi
+    if [ -d /etc/default/grub.d ]; then
+      printf 'GRUB_TIMEOUT=0\nGRUB_TIMEOUT_STYLE=hidden\nGRUB_RECORDFAIL_TIMEOUT=0\n' \
+        >/etc/default/grub.d/99-bobrvm-fastboot.cfg
+    fi
+    for cfg in /boot/grub/grub.cfg /boot/grub2/grub.cfg /boot/efi/EFI/*/grub.cfg; do
+      if [ -f "$cfg" ]; then
+        sed -i \
+          -e 's/^\([[:space:]]*set[[:space:]][[:space:]]*timeout=\).*/\10/' \
+          -e 's/^\([[:space:]]*timeout=\).*/\10/' \
+          -e 's/^\([[:space:]]*set[[:space:]][[:space:]]*timeout_style=\).*/\1hidden/' \
+          -e 's/^\([[:space:]]*timeout_style=\).*/\1hidden/' \
+          "$cfg" 2>/dev/null || true
+      fi
+    done
+    for cfg in /boot/extlinux.conf /boot/syslinux/syslinux.cfg /boot/syslinux.cfg; do
+      if [ -f "$cfg" ]; then
+        sed -i \
+          -e 's/^[[:space:]]*[Tt][Ii][Mm][Ee][Oo][Uu][Tt][[:space:]].*/TIMEOUT 1/' \
+          -e 's/^[[:space:]]*[Pp][Rr][Oo][Mm][Pp][Tt][[:space:]].*/PROMPT 0/' \
+          "$cfg" 2>/dev/null || true
+      fi
+    done
+    for cfg in /boot/efi/loader/loader.conf /boot/loader/loader.conf; do
+      if [ -f "$cfg" ]; then
+        sed -i 's/^[[:space:]]*timeout[[:space:]].*/timeout 0/' "$cfg" 2>/dev/null || true
+      fi
+    done
+    if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      for u in systemd-networkd-wait-online.service NetworkManager-wait-online.service; do
+        if [ -e "/usr/lib/systemd/system/$u" ] || [ -e "/lib/systemd/system/$u" ] ||
+          [ -e "/etc/systemd/system/$u" ]; then
+          systemctl mask "$u" >/dev/null 2>&1 || systemctl disable "$u" >/dev/null 2>&1 || true
+        fi
+      done
+    fi
+    if command -v doas >/dev/null 2>&1 || [ -d /etc/doas.d ]; then
+      mkdir -p /etc/doas.d
+      printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
+      chmod 0640 /etc/doas.d/bobrvm.conf || true
+    fi
+    """#
+
+    public static let guestToolsInstallScript: String = #"""
     #!/bin/sh
     set -eu
     SHARED_MOUNT="${BOBRVM_SHARED_MOUNT:-/mnt/shared}"
     INSTALL_VENUS_SHIM="${BOBRVM_VENUS_SHIM:-0}"
+    INSTALL_DESKTOP="${BOBRVM_DESKTOP:-auto}"
+    RUN_BACKGROUND="${BOBRVM_BACKGROUND:-0}"
+    PACKAGES_ONLY=0
+    LOG_FILE="${BOBRVM_GUEST_TOOLS_LOG:-/var/log/bobrvm-guest-tools.log}"
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --venus-shim) INSTALL_VENUS_SHIM=1 ;;
+            --desktop) INSTALL_DESKTOP=1 ;;
+            --headless) INSTALL_DESKTOP=0 ;;
+            --background) RUN_BACKGROUND=1 ;;
+            --packages-only) PACKAGES_ONLY=1 ;;
+            --log-file) shift; [ "$#" -gt 0 ] && LOG_FILE="$1" ;;
             --shared-mount) shift; [ "$#" -gt 0 ] && SHARED_MOUNT="$1" ;;
         esac
         shift
     done
     has_cmd() { command -v "$1" >/dev/null 2>&1; }
+    is_desktop_guest() {
+        [ "$INSTALL_DESKTOP" = "1" ] && return 0
+        [ "$INSTALL_DESKTOP" = "0" ] && return 1
+        [ -n "${WAYLAND_DISPLAY:-}" ] || [ -n "${DISPLAY:-}" ] ||
+            [ -d /usr/share/wayland-sessions ] || [ -d /usr/share/xsessions ]
+    }
     enable_svc() {
+        svc="$1"
         if has_cmd systemctl && [ -d /run/systemd/system ]; then
-            systemctl enable --now "$1" >/dev/null 2>&1 || true
+            if [ ! -e "/usr/lib/systemd/system/${svc}.service" ] &&
+                [ ! -e "/lib/systemd/system/${svc}.service" ] &&
+                [ ! -e "/etc/systemd/system/${svc}.service" ]; then
+                return 1
+            fi
+            systemctl enable "$svc" >/dev/null 2>&1 || true
+            systemctl start --no-block "$svc" >/dev/null 2>&1 || true
+            return 0
         elif has_cmd rc-update; then
-            rc-update add "$1" default >/dev/null 2>&1 || true
-            rc-service "$1" start >/dev/null 2>&1 || true
+            [ -x "/etc/init.d/${svc}" ] || return 1
+            rc-update add "$svc" default >/dev/null 2>&1 || true
+            rc-service "$svc" start >/dev/null 2>&1 || true
+            return 0
+        fi
+        return 0
+    }
+    configure_alpine_doas() {
+        if has_cmd doas || [ -d /etc/doas.d ]; then
+            mkdir -p /etc/doas.d
+            printf 'permit nopass :wheel\n' >/etc/doas.d/bobrvm.conf
+            chmod 0640 /etc/doas.d/bobrvm.conf || true
         fi
     }
-    if [ ! -f /etc/NIXOS ]; then
+    configure_shared_folder() {
+        mkdir -p "$SHARED_MOUNT"
+        FS_TYPE="9p"
+        FS_OPTS="trans=virtio,version=9p2000.L,msize=1048576,nofail"
+        if grep -q virtiofs /proc/filesystems 2>/dev/null || modprobe virtiofs 2>/dev/null; then
+            if mount -t virtiofs host "$SHARED_MOUNT" 2>/dev/null; then
+                FS_TYPE="virtiofs"
+                FS_OPTS="defaults,nofail"
+            fi
+        fi
+        if [ "$FS_TYPE" = "9p" ]; then
+            modprobe 9p 2>/dev/null || true
+            modprobe 9pnet_virtio 2>/dev/null || true
+            mount -t 9p -o "$FS_OPTS" host "$SHARED_MOUNT" 2>/dev/null || true
+        fi
+        if [ -w /etc/fstab ] && ! grep -q "[[:space:]]${SHARED_MOUNT}[[:space:]]" /etc/fstab; then
+            FSTAB_OPTS="$FS_OPTS"
+            [ -d /run/systemd/system ] && FSTAB_OPTS="${FSTAB_OPTS},x-systemd.automount"
+            printf 'host %s %s %s 0 0\n' "$SHARED_MOUNT" "$FS_TYPE" "$FSTAB_OPTS" >> /etc/fstab
+        fi
+    }
+    install_packages() {
+        [ -f /etc/NIXOS ] && return 0
+        desktop_wanted=0
+        if is_desktop_guest; then desktop_wanted=1; fi
         if has_cmd apt-get; then
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq || true
-            apt-get install -y -qq qemu-guest-agent spice-vdagent || apt-get install -y -qq qemu-guest-agent || true
-            enable_svc qemu-guest-agent
-            enable_svc spice-vdagentd || enable_svc spice-vdagent
-        elif has_cmd dnf; then
-            dnf install -y -q qemu-guest-agent spice-vdagent || dnf install -y -q qemu-guest-agent || true
-            enable_svc qemu-guest-agent
-            enable_svc spice-vdagentd
-        elif has_cmd zypper; then
-            zypper --non-interactive install -y qemu-guest-agent spice-vdagent || zypper --non-interactive install -y qemu-guest-agent || true
-            enable_svc qemu-guest-agent
-            enable_svc spice-vdagentd
-        elif has_cmd pacman; then
-            pacman -Sy --noconfirm --needed qemu-guest-agent spice-vdagent || true
-            enable_svc qemu-guest-agent
-            enable_svc spice-vdagentd
-        elif has_cmd apk; then
-            if has_cmd doas || [ -d /etc/doas.d ]; then
-                mkdir -p /etc/doas.d
-                printf 'permit nopass :wheel\\n' >/etc/doas.d/bobrvm.conf
-                chmod 0640 /etc/doas.d/bobrvm.conf || true
+            pkgs="qemu-guest-agent"
+            [ "$desktop_wanted" = "1" ] && pkgs="$pkgs spice-vdagent"
+            apt-get install -y -qq $pkgs || apt-get install -y -qq qemu-guest-agent || true
+            enable_svc qemu-guest-agent || true
+            if [ "$desktop_wanted" = "1" ]; then
+                enable_svc spice-vdagentd || enable_svc spice-vdagent || true
             fi
+        elif has_cmd dnf; then
+            pkgs="qemu-guest-agent"
+            [ "$desktop_wanted" = "1" ] && pkgs="$pkgs spice-vdagent"
+            dnf install -y -q $pkgs || dnf install -y -q qemu-guest-agent || true
+            enable_svc qemu-guest-agent || true
+            [ "$desktop_wanted" = "1" ] && enable_svc spice-vdagentd || true
+        elif has_cmd zypper; then
+            pkgs="qemu-guest-agent"
+            [ "$desktop_wanted" = "1" ] && pkgs="$pkgs spice-vdagent"
+            zypper --non-interactive install -y $pkgs ||
+                zypper --non-interactive install -y qemu-guest-agent || true
+            enable_svc qemu-guest-agent || true
+            [ "$desktop_wanted" = "1" ] && enable_svc spice-vdagentd || true
+        elif has_cmd pacman; then
+            pkgs="qemu-guest-agent"
+            [ "$desktop_wanted" = "1" ] && pkgs="$pkgs spice-vdagent"
+            pacman -Sy --noconfirm --needed $pkgs || true
+            enable_svc qemu-guest-agent || true
+            [ "$desktop_wanted" = "1" ] && enable_svc spice-vdagentd || true
+        elif has_cmd apk; then
             apk add --no-cache qemu-guest-agent sudo || apk add --no-cache qemu-guest-agent || true
-            enable_svc qemu-guest-agent
+            enable_svc qemu-guest-agent || true
         fi
-    fi
-    mkdir -p "$SHARED_MOUNT"
-    FS_TYPE="9p"
-    FS_OPTS="trans=virtio,version=9p2000.L,msize=1048576,nofail"
-    if grep -q virtiofs /proc/filesystems 2>/dev/null || modprobe virtiofs 2>/dev/null; then
-        if mount -t virtiofs host "$SHARED_MOUNT" 2>/dev/null; then
-            FS_TYPE="virtiofs"
-            FS_OPTS="defaults,nofail"
-        fi
-    fi
-    if [ "$FS_TYPE" = "9p" ]; then
-        modprobe 9p 2>/dev/null || true
-        modprobe 9pnet_virtio 2>/dev/null || true
-        mount -t 9p -o "$FS_OPTS" host "$SHARED_MOUNT" 2>/dev/null || true
-    fi
-    if [ -w /etc/fstab ] && ! grep -q "[[:space:]]${SHARED_MOUNT}[[:space:]]" /etc/fstab; then
-        FSTAB_OPTS="$FS_OPTS"
-        [ -d /run/systemd/system ] && FSTAB_OPTS="${FSTAB_OPTS},x-systemd.automount"
-        printf 'host %s %s %s 0 0\\n' "$SHARED_MOUNT" "$FS_TYPE" "$FSTAB_OPTS" >> /etc/fstab
-    fi
-    if [ "$INSTALL_VENUS_SHIM" = "1" ] && [ "$(getconf PAGESIZE 2>/dev/null || echo 4096)" = "4096" ]; then
-        for cc_bin in cc gcc clang; do
-            if has_cmd "$cc_bin"; then
-                mkdir -p /usr/local/lib/bobrvm /usr/local/bin
-                src="$(mktemp /tmp/bobrvm-venus.XXXXXX.c)"
-                cat >"$src" <<'CEOF'
+    }
+    install_venus_shim() {
+        if [ "$INSTALL_VENUS_SHIM" = "1" ] && [ "$(getconf PAGESIZE 2>/dev/null || echo 4096)" = "4096" ]; then
+            for cc_bin in cc gcc clang; do
+                if has_cmd "$cc_bin"; then
+                    mkdir -p /usr/local/lib/bobrvm /usr/local/bin
+                    src="$(mktemp /tmp/bobrvm-venus.XXXXXX.c)"
+                    cat >"$src" <<'CEOF'
     #define _GNU_SOURCE
     #include <stdarg.h>
     #include <stdint.h>
@@ -2657,16 +2760,63 @@ public enum LinuxCloudInitBuilder {
     }
     void *mmap64(void *a, size_t len, int p, int fl, int fd, off_t off) __attribute__((alias("mmap")));
     CEOF
-                if "$cc_bin" -shared -fPIC -O2 -o /usr/local/lib/bobrvm/venus_align_shim.so "$src" 2>/dev/null; then
-                    printf '#!/bin/sh\\nexport MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"\\nexport GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"\\nexport LD_PRELOAD="/usr/local/lib/bobrvm/venus_align_shim.so${LD_PRELOAD:+:$LD_PRELOAD}"\\nexec "$@"\\n' >/usr/local/bin/bobrvm-venus-run
-                    chmod 0755 /usr/local/bin/bobrvm-venus-run
+                    if "$cc_bin" -shared -fPIC -O2 -o /usr/local/lib/bobrvm/venus_align_shim.so "$src" 2>/dev/null; then
+                        printf '#!/bin/sh\nexport MESA_LOADER_DRIVER_OVERRIDE="${MESA_LOADER_DRIVER_OVERRIDE:-zink}"\nexport GALLIUM_DRIVER="${GALLIUM_DRIVER:-zink}"\nexport LD_PRELOAD="/usr/local/lib/bobrvm/venus_align_shim.so${LD_PRELOAD:+:$LD_PRELOAD}"\nexec "$@"\n' >/usr/local/bin/bobrvm-venus-run
+                        chmod 0755 /usr/local/bin/bobrvm-venus-run
+                    fi
+                    rm -f "$src"
+                    break
                 fi
-                rm -f "$src"
-                break
+            done
+        fi
+    }
+    launch_background_setup() {
+        case "$0" in
+            /*) script_path="$0" ;;
+            *) script_path="$(pwd)/$0" ;;
+        esac
+        if [ ! -r "$script_path" ] && [ -r /usr/local/bin/bobrvm-setup-guest-tools.sh ]; then
+            script_path="/usr/local/bin/bobrvm-setup-guest-tools.sh"
+        fi
+        set -- /bin/sh "$script_path" --packages-only --log-file "$LOG_FILE"
+        [ "$INSTALL_VENUS_SHIM" = "1" ] && set -- "$@" --venus-shim
+        if [ "$INSTALL_DESKTOP" = "1" ]; then
+            set -- "$@" --desktop
+        elif [ "$INSTALL_DESKTOP" = "0" ]; then
+            set -- "$@" --headless
+        fi
+        if has_cmd systemd-run && [ -d /run/systemd/system ]; then
+            if has_cmd systemctl &&
+                systemctl is-active --quiet bobrvm-guest-tools-setup.service 2>/dev/null; then
+                return 0
             fi
-        done
+            if systemd-run --no-block --collect --unit=bobrvm-guest-tools-setup "$@" >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        (
+            trap '' HUP
+            exec "$@"
+        ) </dev/null >/dev/null 2>&1 &
+    }
+    if [ "$PACKAGES_ONLY" = "1" ]; then
+        if [ -n "$LOG_FILE" ]; then
+            mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+            exec >>"$LOG_FILE" 2>&1 </dev/null
+        fi
+        install_packages
+        install_venus_shim
+    elif [ "$RUN_BACKGROUND" = "1" ]; then
+        configure_alpine_doas
+        configure_shared_folder
+        launch_background_setup
+    else
+        configure_alpine_doas
+        configure_shared_folder
+        install_packages
+        install_venus_shim
     fi
-    """
+    """#
 
     public static func yamlSingleQuoted(_ value: String) -> String {
         let cleaned = value.unicodeScalars.filter { $0.value != 0 && $0.value != 0x0A && $0.value != 0x0D }
@@ -2730,6 +2880,8 @@ public enum LinuxCloudInitBuilder {
             ethernets:
               eth0:
                 dhcp4: true
+                dhcp6: false
+                accept-ra: false
 
             """
         }
@@ -2740,11 +2892,15 @@ public enum LinuxCloudInitBuilder {
             match:
               name: "en*"
             dhcp4: true
+            dhcp6: false
+            accept-ra: false
             optional: true
           eth0:
             match:
               name: "eth*"
             dhcp4: true
+            dhcp6: false
+            accept-ra: false
             optional: true
 
         """
@@ -2763,6 +2919,7 @@ public enum LinuxCloudInitBuilder {
             "  mode: auto",
             "  devices: ['/']",
             "resize_rootfs: true",
+            "ssh_genkeytypes: [ed25519]",
             "ssh_pwauth: \(hasPassword ? "true" : "false")",
             "users:",
             "  - default",
@@ -2802,9 +2959,20 @@ public enum LinuxCloudInitBuilder {
             lines.append("    - \(yamlSingleQuoted("\(user):\(password)"))")
         }
 
+        lines.append("write_files:")
+        lines.append("  - path: /etc/cloud/cloud.cfg.d/99-bobrvm-fastboot.cfg")
+        lines.append("    permissions: '0644'")
+        lines.append("    content: |")
+        lines.append("      datasource_list: [NoCloud, None]")
+        lines.append("  - path: /usr/local/bin/bobrvm-fastboot.sh")
+        lines.append("    permissions: '0755'")
+        lines.append("    content: |")
+        for scriptLine in fastBootScript.split(separator: "\n", omittingEmptySubsequences: false) {
+            lines.append("      \(scriptLine)")
+        }
+
         if config.installGuestTools {
             let b64 = Data(guestToolsInstallScript.utf8).base64EncodedString()
-            lines.append("write_files:")
             lines.append("  - path: /usr/local/bin/bobrvm-setup-guest-tools.sh")
             lines.append("    permissions: '0755'")
             lines.append("    encoding: b64")
@@ -2818,9 +2986,11 @@ public enum LinuxCloudInitBuilder {
         }
 
         lines.append("runcmd:")
+        lines.append("  - [sh, /usr/local/bin/bobrvm-fastboot.sh]")
         let safeMountPoint = sanitizeMountPoint(config.sharedMountPoint)
         if config.installGuestTools {
-            var cmd = "[sh, /usr/local/bin/bobrvm-setup-guest-tools.sh"
+            var cmd = "[sh, /usr/local/bin/bobrvm-setup-guest-tools.sh, --background"
+            if config.headless { cmd += ", --headless" }
             if config.enableVenusShim { cmd += ", --venus-shim" }
             if config.enableSharedFolder && !config.sharedMountPoint.isEmpty {
                 cmd += ", --shared-mount, \(yamlSingleQuoted(safeMountPoint))"
@@ -2831,9 +3001,18 @@ public enum LinuxCloudInitBuilder {
             let mp = yamlSingleQuoted(safeMountPoint)
             lines.append("  - [mkdir, -p, \(mp)]")
             lines.append(
-                "  - [sh, -c, 'mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \"$1\" || true', _, \(mp)]"
+                "  - [sh, -c, 'mount -t virtiofs host \"$1\" 2>/dev/null || "
+                    + "mount -t 9p -o trans=virtio,version=9p2000.L,msize=1048576 host \"$1\" || true', _, \(mp)]"
             )
         }
+        lines.append(
+            "  - [sh, -c, 'mkdir -p /etc/cloud && touch /etc/cloud/cloud-init.disabled; "
+                + "if command -v rc-update >/dev/null 2>&1; then "
+                + "for s in cloud-init-local cloud-init cloud-config cloud-final; do "
+                + "rc-update del \"$s\" boot >/dev/null 2>&1 || true; "
+                + "rc-update del \"$s\" default >/dev/null 2>&1 || true; "
+                + "done; fi']"
+        )
 
         return lines.joined(separator: "\n") + "\n"
     }
