@@ -236,6 +236,133 @@ fn SlotTable(comptime Key: type, comptime cap: usize) type {
     };
 }
 
+/// Fixed-capacity indexed binary min-heap for active TCP retransmit / delayed-ACK
+/// deadlines. Enables O(1) earliest-deadline queries in `computeWaitTimeoutMs()`
+/// and O(log T) timer arm/update/cancel with zero heap allocations.
+fn TcpTimerHeap(comptime cap: usize) type {
+    comptime assert(cap <= 256);
+    return struct {
+        const Self = @This();
+
+        deadlines: [cap]i64 = @splat(0),
+        keys: [cap]TcpKey = undefined,
+        heap: [cap]u8 = undefined,
+        pos: [cap]u8 = @splat(0),
+        free_stack: [cap]u8 = initFree(),
+        len: u16 = 0,
+        free_count: u16 = cap,
+
+        fn initFree() [cap]u8 {
+            var stack: [cap]u8 = undefined;
+            for (&stack, 0..) |*slot, i| slot.* = @intCast(cap - 1 - i);
+            return stack;
+        }
+
+        fn reset(self: *Self) void {
+            self.* = .{};
+        }
+
+        fn peekMinNs(self: *const Self) i64 {
+            if (self.len == 0) return 0;
+            return self.deadlines[self.heap[0]];
+        }
+
+        fn peekMinKey(self: *const Self) ?TcpKey {
+            if (self.len == 0) return null;
+            return self.keys[self.heap[0]];
+        }
+
+        fn upsert(self: *Self, timer_id: *u16, key: TcpKey, deadline_ns: i64) void {
+            if (deadline_ns <= 0) {
+                self.remove(timer_id);
+                return;
+            }
+            if (timer_id.* == slot_none) {
+                if (self.free_count == 0 or self.len >= cap) return;
+                self.free_count -= 1;
+                const id: u8 = self.free_stack[self.free_count];
+                timer_id.* = id;
+                self.keys[id] = key;
+                self.deadlines[id] = deadline_ns;
+                const idx = self.len;
+                self.len += 1;
+                self.heap[idx] = id;
+                self.pos[id] = @intCast(idx);
+                self.siftUp(idx);
+                return;
+            }
+            const id: u8 = @intCast(timer_id.*);
+            if (id >= cap) return;
+            const idx: u16 = self.pos[id];
+            if (idx >= self.len or self.heap[idx] != id) return;
+            self.keys[id] = key;
+            const old = self.deadlines[id];
+            self.deadlines[id] = deadline_ns;
+            if (deadline_ns < old) {
+                self.siftUp(idx);
+            } else if (deadline_ns > old) {
+                self.siftDown(idx);
+            }
+        }
+
+        fn remove(self: *Self, timer_id: *u16) void {
+            const raw_id = timer_id.*;
+            if (raw_id == slot_none or raw_id >= cap) return;
+            const id: u8 = @intCast(raw_id);
+            timer_id.* = slot_none;
+            const idx: u16 = self.pos[id];
+            if (idx >= self.len or self.heap[idx] != id) return;
+            self.deadlines[id] = 0;
+            self.free_stack[self.free_count] = id;
+            self.free_count += 1;
+
+            self.len -= 1;
+            if (idx == self.len) return;
+            const moved_id = self.heap[self.len];
+            self.heap[idx] = moved_id;
+            self.pos[moved_id] = @intCast(idx);
+            self.siftUp(idx);
+            self.siftDown(self.pos[moved_id]);
+        }
+
+        fn siftUp(self: *Self, start: u16) void {
+            var idx = start;
+            while (idx > 0) {
+                const parent = (idx - 1) / 2;
+                if (self.deadlines[self.heap[idx]] >= self.deadlines[self.heap[parent]]) break;
+                self.swap(idx, parent);
+                idx = parent;
+            }
+        }
+
+        fn siftDown(self: *Self, start: u16) void {
+            var idx = start;
+            while (true) {
+                const left = idx * 2 + 1;
+                if (left >= self.len) break;
+                const right = left + 1;
+                var smallest = left;
+                if (right < self.len and
+                    self.deadlines[self.heap[right]] < self.deadlines[self.heap[left]])
+                {
+                    smallest = right;
+                }
+                if (self.deadlines[self.heap[idx]] <= self.deadlines[self.heap[smallest]]) break;
+                self.swap(idx, smallest);
+                idx = smallest;
+            }
+        }
+
+        fn swap(self: *Self, a: u16, b: u16) void {
+            const tmp = self.heap[a];
+            self.heap[a] = self.heap[b];
+            self.heap[b] = tmp;
+            self.pos[self.heap[a]] = @intCast(a);
+            self.pos[self.heap[b]] = @intCast(b);
+        }
+    };
+}
+
 /// O(ready) socket reactor backed by kqueue (Darwin) or epoll (Linux).
 const EventPoller = struct {
     fd: std.posix.fd_t = -1,
@@ -471,6 +598,8 @@ const TcpFlow = struct {
     snd_wscale: u4 = 0,
     /// Reactor slot index (slot_none until registered).
     slot: u16 = slot_none,
+    /// Timer heap slot index (slot_none when neither rt nor ack timer is armed).
+    timer_id: u16 = slot_none,
     /// Our (gateway-side) next sequence to send to the guest.
     snd_nxt: u32,
     /// Oldest unacknowledged byte we've sent to the guest. Bytes in
@@ -539,6 +668,12 @@ pub const MiniNat = struct {
     poll_deadline_ns: std.atomic.Value(i64) = std.atomic.Value(i64).init(0),
     /// Earliest known TCP retransmit or delayed-ACK timer (0 = none).
     earliest_tcp_timer_ns: i64 = 0,
+    /// Conservative earliest idle expiry across active UDP, ICMP, and non-exempt
+    /// TCP flows (epoch seconds, 0 = none). Maintained in O(1) on flow insert
+    /// and tightened on idle sweeps so `computeWaitTimeoutMs()` never scans maps.
+    next_idle_deadline_s: i64 = 0,
+    /// Indexed min-heap of active TCP retransmit / delayed-ACK deadlines.
+    tcp_timers: TcpTimerHeap(TCP_FLOW_MAX) = .{},
     /// Emit multi-MSS TCP GSO super-segments (up to 64 KiB) when enabled and
     /// permitted by `gso_ready` (when wired).
     gso_enabled: bool = false,
@@ -617,7 +752,7 @@ pub const MiniNat = struct {
 
     /// Wake the poll thread when guest RX headroom opens after backpressure.
     pub fn wakeRxReady(self: *MiniNat) void {
-        if (self.rx_paused.load(.acquire)) self.wakePoll();
+        if (self.rx_paused.load(.seq_cst)) self.wakePoll();
     }
 
     pub fn setInboundActivity(self: *MiniNat, activity: callback_binding.Binding0(void)) void {
@@ -904,6 +1039,51 @@ pub const MiniNat = struct {
         self.rx_paused.store(false, .release);
         self.poll_deadline_ns.store(0, .release);
         self.earliest_tcp_timer_ns = 0;
+        self.next_idle_deadline_s = 0;
+        self.tcp_timers.reset();
+    }
+
+    fn flowTimerDeadlineNs(flow: *const TcpFlow) i64 {
+        if (flow.rt_deadline_ns != 0 and flow.ack_deadline_ns != 0) {
+            return @min(flow.rt_deadline_ns, flow.ack_deadline_ns);
+        }
+        return if (flow.rt_deadline_ns != 0) flow.rt_deadline_ns else flow.ack_deadline_ns;
+    }
+
+    fn syncTcpTimer(self: *MiniNat, key: TcpKey, flow: *TcpFlow) void {
+        self.tcp_timers.upsert(&flow.timer_id, key, flowTimerDeadlineNs(flow));
+    }
+
+    fn noteIdleDeadline(self: *MiniNat, deadline_s: i64) void {
+        if (deadline_s <= 0) return;
+        if (self.next_idle_deadline_s == 0 or deadline_s < self.next_idle_deadline_s) {
+            self.next_idle_deadline_s = deadline_s;
+        }
+    }
+
+    fn recomputeIdleDeadline(self: *MiniNat) void {
+        var earliest: i64 = 0;
+        var udp = self.udp_flows.valueIterator();
+        while (udp.next()) |flow| {
+            const d = flow.last_used + UDP_IDLE_TIMEOUT_S + 1;
+            if (earliest == 0 or d < earliest) earliest = d;
+        }
+        var icmp = self.icmp_flows.valueIterator();
+        while (icmp.next()) |flow| {
+            const d = flow.last_used + ICMP_IDLE_TIMEOUT_S + 1;
+            if (earliest == 0 or d < earliest) earliest = d;
+        }
+        var tcp = self.tcp_flows.iterator();
+        while (tcp.next()) |entry| {
+            const key = entry.key_ptr.*;
+            const flow = entry.value_ptr;
+            const idle_exempt = flow.state == .established and isInbound(key);
+            if (!idle_exempt) {
+                const d = flow.last_used + TCP_IDLE_TIMEOUT_S + 1;
+                if (earliest == 0 or d < earliest) earliest = d;
+            }
+        }
+        self.next_idle_deadline_s = earliest;
     }
 
     fn registerStaticReactorFds(self: *MiniNat) void {
@@ -939,15 +1119,26 @@ pub const MiniNat = struct {
     }
 
     fn registerExistingFlows(self: *MiniNat) void {
-        if (!self.reactor.isOpen()) return;
         var uiter = self.udp_flows.iterator();
-        while (uiter.next()) |entry| self.registerUdpFlow(entry.key_ptr.*, entry.value_ptr);
+        while (uiter.next()) |entry| {
+            self.registerUdpFlow(entry.key_ptr.*, entry.value_ptr);
+            self.noteIdleDeadline(entry.value_ptr.last_used + UDP_IDLE_TIMEOUT_S + 1);
+        }
         var iiter = self.icmp_flows.iterator();
-        while (iiter.next()) |entry| self.registerIcmpFlow(entry.key_ptr.*, entry.value_ptr);
+        while (iiter.next()) |entry| {
+            self.registerIcmpFlow(entry.key_ptr.*, entry.value_ptr);
+            self.noteIdleDeadline(entry.value_ptr.last_used + ICMP_IDLE_TIMEOUT_S + 1);
+        }
         const rx_ok = !self.rx_paused.load(.acquire);
         var titer = self.tcp_flows.iterator();
         while (titer.next()) |entry| {
-            self.registerTcpFlow(entry.key_ptr.*, entry.value_ptr, rx_ok);
+            const key = entry.key_ptr.*;
+            const flow = entry.value_ptr;
+            self.registerTcpFlow(key, flow, rx_ok);
+            self.syncTcpTimer(key, flow);
+            if (!(flow.state == .established and isInbound(key))) {
+                self.noteIdleDeadline(flow.last_used + TCP_IDLE_TIMEOUT_S + 1);
+            }
         }
     }
 
@@ -1048,6 +1239,7 @@ pub const MiniNat = struct {
     fn removeTcpFlow(self: *MiniNat, key: TcpKey) bool {
         const entry = self.tcp_flows.fetchRemove(key) orelse return false;
         var v = entry.value;
+        self.tcp_timers.remove(&v.timer_id);
         if (v.slot != slot_none) {
             self.reactor.set(
                 v.socket,
@@ -1202,8 +1394,10 @@ pub const MiniNat = struct {
                 _ = self.udp_flows.remove(key);
                 return;
             };
-            gop.value_ptr.* = .{ .socket = sock, .last_used = nowSeconds() };
+            const now_s = nowSeconds();
+            gop.value_ptr.* = .{ .socket = sock, .last_used = now_s };
             self.registerUdpFlow(key, gop.value_ptr);
+            self.noteIdleDeadline(now_s + UDP_IDLE_TIMEOUT_S + 1);
         }
         gop.value_ptr.last_used = nowSeconds();
 
@@ -1250,8 +1444,10 @@ pub const MiniNat = struct {
                 _ = self.icmp_flows.remove(key);
                 return;
             };
-            gop.value_ptr.* = .{ .socket = sock, .last_used = nowSeconds() };
+            const now_s = nowSeconds();
+            gop.value_ptr.* = .{ .socket = sock, .last_used = now_s };
             self.registerIcmpFlow(key, gop.value_ptr);
+            self.noteIdleDeadline(now_s + ICMP_IDLE_TIMEOUT_S + 1);
         }
         gop.value_ptr.last_used = nowSeconds();
         gop.value_ptr.last_seq = seq;
@@ -1358,54 +1554,36 @@ pub const MiniNat = struct {
         return .{ .fd_count = count, .timeout_ms = timeout_ms };
     }
 
-    fn computeWaitTimeoutMs(self: *MiniNat, rx_ok: bool) i32 {
+    /// Compute the next reactor sleep timeout in O(1) without scanning flow maps.
+    /// Uses `tcp_timers` (indexed min-heap) for active TCP retransmit/delayed-ACK
+    /// timers and `next_idle_deadline_s` for idle flow reaping. Backpressure
+    /// (`!rx_ok`) wakes event-driven via `wakeRxReady()` with no 1ms polling.
+    pub fn computeWaitTimeoutMs(self: *MiniNat, rx_ok: bool) i32 {
+        _ = rx_ok;
+        if (self.udp_flows.count() == 0 and
+            self.icmp_flows.count() == 0 and
+            self.tcp_flows.count() == 0)
+        {
+            self.earliest_tcp_timer_ns = 0;
+            self.next_idle_deadline_s = 0;
+            self.poll_deadline_ns.store(0, .release);
+            return -1;
+        }
+
         var timeout_ms: i32 = -1;
-        var earliest_tcp_ns: i64 = 0;
         const now_s = nowSeconds();
         const now_ns = nowNanos();
 
-        var udp = self.udp_flows.valueIterator();
-        while (udp.next()) |flow| {
-            timeout_ms = timeoutUntilSeconds(
-                timeout_ms,
-                flow.last_used + UDP_IDLE_TIMEOUT_S + 1,
-                now_s,
-            );
+        if (self.next_idle_deadline_s != 0) {
+            timeout_ms = timeoutUntilSeconds(timeout_ms, self.next_idle_deadline_s, now_s);
         }
-        var icmp = self.icmp_flows.valueIterator();
-        while (icmp.next()) |flow| {
-            timeout_ms = timeoutUntilSeconds(
-                timeout_ms,
-                flow.last_used + ICMP_IDLE_TIMEOUT_S + 1,
-                now_s,
-            );
-        }
-        var tcp = self.tcp_flows.iterator();
-        while (tcp.next()) |entry| {
-            const key = entry.key_ptr.*;
-            const flow = entry.value_ptr;
-            if (flow.state == .closed) timeout_ms = 0;
-            const idle_exempt = flow.state == .established and isInbound(key);
-            if (!idle_exempt) timeout_ms = timeoutUntilSeconds(
-                timeout_ms,
-                flow.last_used + TCP_IDLE_TIMEOUT_S + 1,
-                now_s,
-            );
-            if (flow.rt_deadline_ns != 0) {
-                timeout_ms = timeoutUntilNs(timeout_ms, flow.rt_deadline_ns, now_ns);
-                if (earliest_tcp_ns == 0 or flow.rt_deadline_ns < earliest_tcp_ns) {
-                    earliest_tcp_ns = flow.rt_deadline_ns;
-                }
-            }
-            if (flow.ack_deadline_ns != 0) {
-                timeout_ms = timeoutUntilNs(timeout_ms, flow.ack_deadline_ns, now_ns);
-                if (earliest_tcp_ns == 0 or flow.ack_deadline_ns < earliest_tcp_ns) {
-                    earliest_tcp_ns = flow.ack_deadline_ns;
-                }
-            }
+
+        const earliest_tcp_ns = self.tcp_timers.peekMinNs();
+        if (earliest_tcp_ns != 0) {
+            timeout_ms = timeoutUntilNs(timeout_ms, earliest_tcp_ns, now_ns);
         }
         self.earliest_tcp_timer_ns = earliest_tcp_ns;
-        if (!rx_ok) timeout_ms = earlierTimeout(timeout_ms, 1);
+
         const deadline_ns: i64 = if (timeout_ms < 0)
             0
         else
@@ -1450,16 +1628,25 @@ pub const MiniNat = struct {
     fn pollLoop(self: *MiniNat) void {
         var recv_buf: [TCP_RECV_BATCH_MAX]u8 = undefined;
         var ready_events: [64]ReadyEvent = undefined;
-        var last_idle_sweep_s = nowSeconds();
         while (self.running.load(.acquire)) {
             self.flows_mutex.lockUncancelable(global.io());
-            const rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
+            var rx_ok = if (self.rx_ready) |rx_ready| rx_ready.call() else true;
             if (rx_ok and self.rx_paused.load(.acquire)) {
                 self.rx_paused.store(false, .release);
                 self.rearmPausedTcpFlows();
             } else if (!rx_ok and !self.rx_paused.load(.acquire)) {
-                self.rx_paused.store(true, .release);
+                self.rx_paused.store(true, .seq_cst);
                 self.disarmAllTcpRead();
+                // Re-check after publishing rx_paused (Dekker ordering with
+                // virtio.Net's rx_drain_notify -> wakeRxReady) so a drain
+                // racing with pause never misses a wakeup.
+                if (self.rx_ready) |rx_ready| {
+                    if (rx_ready.call()) {
+                        rx_ok = true;
+                        self.rx_paused.store(false, .release);
+                        self.rearmPausedTcpFlows();
+                    }
+                }
             }
             const timeout_ms = self.computeWaitTimeoutMs(rx_ok);
             self.flows_mutex.unlock(global.io());
@@ -1492,15 +1679,16 @@ pub const MiniNat = struct {
             )) {
                 emitted = true;
             }
-            const timers_due = (self.earliest_tcp_timer_ns != 0 and
-                now_ns >= self.earliest_tcp_timer_ns) or
-                ready_count == 0 or
-                now_s > last_idle_sweep_s;
-            if (timers_due) {
-                if (self.serviceTimersAndIdle(now_s, now_ns, now_s > last_idle_sweep_s)) {
-                    emitted = true;
-                }
-                if (now_s > last_idle_sweep_s) last_idle_sweep_s = now_s;
+            const tcp_timer_due = self.earliest_tcp_timer_ns != 0 and
+                now_ns >= self.earliest_tcp_timer_ns;
+            if (tcp_timer_due) {
+                if (self.serviceDueTcpTimers(now_s, now_ns)) emitted = true;
+            }
+            const idle_due = self.next_idle_deadline_s != 0 and
+                now_s >= self.next_idle_deadline_s;
+            if (idle_due) {
+                if (self.serviceTimersAndIdle(now_s, now_ns, true)) emitted = true;
+                self.recomputeIdleDeadline();
             }
             self.flows_mutex.unlock(global.io());
 
@@ -1508,6 +1696,35 @@ pub const MiniNat = struct {
                 if (self.batch_notify) |notify| notify.call();
             }
         }
+    }
+
+    fn serviceDueTcpTimers(self: *MiniNat, now_s: i64, now_ns: i64) bool {
+        var emitted = false;
+        var steps: usize = 0;
+        while (steps < TCP_FLOW_MAX) : (steps += 1) {
+            const min_ns = self.tcp_timers.peekMinNs();
+            if (min_ns == 0 or min_ns > now_ns) break;
+            const key = self.tcp_timers.peekMinKey() orelse break;
+            const flow = self.tcp_flows.getPtr(key) orelse break;
+            const before = min_ns;
+            if (self.serviceTcpTimers(key, flow, now_s, now_ns)) emitted = true;
+            if (self.advanceTcpClose(key, flow, now_s)) |res| {
+                if (res.emitted) emitted = true;
+                if (res.remove) {
+                    _ = self.removeTcpFlow(key);
+                    continue;
+                }
+            }
+            // Guarantee progress if a flow's timer was not advanced/cleared.
+            if (self.tcp_timers.peekMinNs() == before and
+                self.tcp_timers.peekMinKey() != null and
+                std.meta.eql(self.tcp_timers.peekMinKey().?, key))
+            {
+                self.syncTcpTimer(key, flow);
+                break;
+            }
+        }
+        return emitted;
     }
 
     fn serviceReadyEvents(
@@ -1765,6 +1982,7 @@ pub const MiniNat = struct {
         }
         clearPendingAck(flow);
         if (flow.rt_deadline_ns == 0) flow.rt_deadline_ns = now_ns + flow.rto_ns;
+        self.syncTcpTimer(key, flow);
         flow.last_used = now_s;
         result.emitted = true;
         if (self.rx_ready) |check| rx_ok.* = check.call();
@@ -1784,6 +2002,7 @@ pub const MiniNat = struct {
                 if (self.tcpSendSynWithWscale(key, flow.snd_una, 0, TCP_SYN)) emitted = true;
                 flow.rto_ns = @min(flow.rto_ns * 2, MAX_RTO_NS);
                 flow.rt_deadline_ns = now_ns + flow.rto_ns;
+                self.syncTcpTimer(key, flow);
             }
             return emitted;
         }
@@ -1801,10 +2020,12 @@ pub const MiniNat = struct {
             flow.rto_ns = @min(flow.rto_ns * 2, MAX_RTO_NS);
             flow.rt_deadline_ns = now_ns + flow.rto_ns;
             flow.last_used = now_s;
+            self.syncTcpTimer(key, flow);
         }
         if (flow.flags.ack_pending and now_ns >= flow.ack_deadline_ns) {
             if (self.tcpSendAck(key, flow)) emitted = true;
             clearPendingAck(flow);
+            self.syncTcpTimer(key, flow);
         }
         return emitted;
     }
@@ -1822,6 +2043,7 @@ pub const MiniNat = struct {
         {
             const emitted = self.tcpSend(key, flow.snd_nxt, flow.rcv_nxt, TCP_FIN | TCP_ACK, &.{});
             clearPendingAck(flow);
+            self.syncTcpTimer(key, flow);
             flow.snd_nxt +%= 1;
             flow.flags.fin_sent = true;
             flow.last_used = now_s;
@@ -2004,6 +2226,8 @@ pub const MiniNat = struct {
             };
             const stored = self.tcp_flows.getPtr(key).?;
             self.registerTcpFlow(key, stored, false);
+            self.syncTcpTimer(key, stored);
+            self.noteIdleDeadline(stored.last_used + TCP_IDLE_TIMEOUT_S + 1);
             _ = self.tcpSendSynWithWscale(key, 0x2000, 0, TCP_SYN);
             stored.snd_nxt +%= 1; // SYN consumes a seq
             work = true;
@@ -2258,6 +2482,7 @@ pub const MiniNat = struct {
                 flow.rt_deadline_ns = 0;
                 flow.rto_ns = INITIAL_RTO_NS;
                 flow.state = .established;
+                self.syncTcpTimer(key, flow);
                 const emitted = self.tcpSendAck(key, flow);
                 self.updateTcpReactor(flow, !self.rx_paused.load(.acquire));
                 poll_set_changed = true;
@@ -2318,10 +2543,12 @@ pub const MiniNat = struct {
                 if (ack_was_pending) {
                     if (self.tcpSendAck(key, flow)) emitted = true;
                     clearPendingAck(flow);
+                    self.syncTcpTimer(key, flow);
                 } else {
                     const deadline = nowNanos() + DELAYED_ACK_NS;
                     flow.flags.ack_pending = true;
                     flow.ack_deadline_ns = deadline;
+                    self.syncTcpTimer(key, flow);
                     const current_poll = self.poll_deadline_ns.load(.acquire);
                     if (current_poll == 0 or deadline < current_poll) {
                         poll_set_changed = true;
@@ -2342,8 +2569,10 @@ pub const MiniNat = struct {
             net_compat.shutdown(flow.socket, .send) catch {};
             if (self.tcpSendAck(key, flow)) emitted = true;
             clearPendingAck(flow);
+            self.syncTcpTimer(key, flow);
             flow.flags.guest_eof = true;
             flow.state = .fin_wait;
+            self.noteIdleDeadline(flow.last_used + TCP_IDLE_TIMEOUT_S + 1);
             poll_set_changed = true;
         }
 
@@ -2386,6 +2615,7 @@ pub const MiniNat = struct {
                     );
                     clearPendingAck(flow);
                     flow.rt_deadline_ns = nowNanos() + flow.rto_ns;
+                    self.syncTcpTimer(key, flow);
                     flow.dup_acks = 0;
                     return emitted;
                 }
@@ -2402,6 +2632,7 @@ pub const MiniNat = struct {
         flow.dup_acks = 0;
         flow.rto_ns = INITIAL_RTO_NS; // forward progress resets the backoff
         flow.rt_deadline_ns = if (flow.snd_una == flow.snd_nxt) 0 else nowNanos() + flow.rto_ns;
+        self.syncTcpTimer(key, flow);
         return false;
     }
 
@@ -2504,6 +2735,7 @@ pub const MiniNat = struct {
         };
         const stored = self.tcp_flows.getPtr(key).?;
         self.registerTcpFlow(key, stored, !self.rx_paused.load(.acquire));
+        self.noteIdleDeadline(stored.last_used + TCP_IDLE_TIMEOUT_S + 1);
         // SYN-ACK is sent once the host connect completes (pollLoop).
         return .{ .poll_set_changed = true };
     }
@@ -5621,4 +5853,69 @@ test "mininat: partial guest ACK shrinking backed-off RTO wakes sleeping pollLoo
     var pfd = [_]std.c.pollfd{.{ .fd = nat.wake_pipe.read_fd, .events = std.c.POLL.IN, .revents = 0 }};
     try testing.expectEqual(@as(c_int, 1), std.c.poll(&pfd, 1, 0));
     try testing.expect((pfd[0].revents & std.c.POLL.IN) != 0);
+}
+
+test "mininat: O(1) computeWaitTimeoutMs tracks earliest TCP timer and avoids 1ms poll on !rx_ok" {
+    var nat = MiniNat.init(testing.allocator, Reply.initRaw(testReply, null));
+    defer {
+        nat.udp_flows.deinit();
+        nat.tcp_flows.deinit();
+        nat.icmp_flows.deinit();
+        nat.listeners.deinit(testing.allocator);
+    }
+    try nat.initPoll();
+    defer nat.deinitPoll();
+
+    // No flows and !rx_ok: must wait indefinitely (-1), no 1ms polling fallback.
+    try testing.expectEqual(@as(i32, -1), nat.computeWaitTimeoutMs(false));
+
+    // Populate 256 UDP + 256 established inbound TCP flows (idle-exempt) with a single
+    // armed TCP timer; O(1) computeWaitTimeoutMs must find that exact deadline.
+    const now_s = nowSeconds();
+    const now_ns = nowNanos();
+    for (0..MiniNat.UDP_FLOW_MAX) |i| {
+        const key = UdpKey{
+            .guest_port = @intCast(20000 + i),
+            .remote_ip = .{ 8, 8, 8, 8 },
+            .remote_port = 53,
+        };
+        try nat.udp_flows.put(key, .{ .socket = -1, .last_used = now_s });
+        nat.noteIdleDeadline(now_s + MiniNat.UDP_IDLE_TIMEOUT_S + 1);
+    }
+    for (0..MiniNat.TCP_FLOW_MAX) |i| {
+        const key = TcpKey{
+            .guest_port = 8080,
+            .remote_ip = MiniNat.intToIp(INBOUND_IP_FIRST + @as(u32, @intCast(i))),
+            .remote_port = @intCast(30000 + i),
+        };
+        const rt_ns: i64 = if (i == 137) now_ns + 50 * std.time.ns_per_ms else 0;
+        try nat.tcp_flows.put(key, .{
+            .socket = -1,
+            .state = .established,
+            .snd_nxt = 1,
+            .snd_una = 1,
+            .rcv_nxt = 1,
+            .rt_deadline_ns = rt_ns,
+            .last_used = now_s,
+        });
+        if (rt_ns != 0) nat.syncTcpTimer(key, nat.tcp_flows.getPtr(key).?);
+    }
+
+    const timeout_ms = nat.computeWaitTimeoutMs(false);
+    try testing.expect(timeout_ms >= 1 and timeout_ms <= 60);
+    try testing.expectEqual(nat.tcp_timers.peekMinNs(), nat.earliest_tcp_timer_ns);
+
+    // Clear that timer: next deadline must fall back to the ~61s UDP idle timeout, NOT 1ms.
+    const armed_key = TcpKey{
+        .guest_port = 8080,
+        .remote_ip = MiniNat.intToIp(INBOUND_IP_FIRST + 137),
+        .remote_port = 30000 + 137,
+    };
+    const armed_flow = nat.tcp_flows.getPtr(armed_key).?;
+    armed_flow.rt_deadline_ns = 0;
+    nat.syncTcpTimer(armed_key, armed_flow);
+
+    const idle_ms = nat.computeWaitTimeoutMs(false);
+    try testing.expect(idle_ms > 1000);
+    try testing.expectEqual(@as(i64, 0), nat.earliest_tcp_timer_ns);
 }

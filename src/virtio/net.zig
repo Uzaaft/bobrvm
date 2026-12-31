@@ -131,6 +131,8 @@ pub const Net = struct {
     rx_large_free_head: u16 = rx_index_none,
     /// Fast-path atomic indicator so idle vCPU polls skip rx_mutex completely.
     rx_has_pending: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Atomic mirror of `rx_count + rx_reserved_count` so `rxReady()` is lock-free.
+    rx_occupancy: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     rx_mutex: std.Io.Mutex,
     /// Optional wakeup fired when RX occupancy drops below RX_BACKPRESSURE.
     rx_drain_notify: ?callback_binding.Binding0(void) = null,
@@ -322,6 +324,7 @@ pub const Net = struct {
         assert(storage.capacity >= frame_len);
         storage.reserved = true;
         self.rx_reserved_count += 1;
+        self.syncRxOccupancyLocked();
         return .{
             .bytes = storage.bytes()[0..frame_len],
             .storage_index = storage_index,
@@ -352,6 +355,7 @@ pub const Net = struct {
         storage.reserved = false;
         self.rx_reserved_count -= 1;
         self.pushFreeStorage(reservation.storage_index);
+        self.syncRxOccupancyLocked();
     }
 
     /// Publish a directly-filled RX reservation to the guest queue.
@@ -408,15 +412,17 @@ pub const Net = struct {
         };
         self.rx_count += 1;
         self.rx_has_pending.store(true, .release);
+        self.syncRxOccupancyLocked();
     }
 
-    /// True while the RX queue has headroom. Frame producers should stop
-    /// (leaving data in their own buffers) when this is false, so the
-    /// queue never overflows. Thread-safe.
-    pub fn rxReady(self: *Net) bool {
-        self.rx_mutex.lockUncancelable(global.io());
-        defer self.rx_mutex.unlock(global.io());
-        return self.rx_count + self.rx_reserved_count < RX_BACKPRESSURE;
+    inline fn syncRxOccupancyLocked(self: *Net) void {
+        self.rx_occupancy.store(self.rx_count + self.rx_reserved_count, .seq_cst);
+    }
+
+    /// True while the RX queue has headroom. Lock-free atomic check so frame
+    /// producers (e.g. the NAT TCP relay) never contend on `rx_mutex`.
+    pub fn rxReady(self: *const Net) bool {
+        return self.rx_occupancy.load(.seq_cst) < RX_BACKPRESSURE;
     }
 
     pub fn read(self: *Net, offset: u12) u32 {
@@ -987,6 +993,7 @@ pub const Net = struct {
         }
         frames_left.* = self.rx_count > 0;
         self.rx_has_pending.store(frames_left.*, .release);
+        self.syncRxOccupancyLocked();
         return was_backpressured and self.rx_count + self.rx_reserved_count < RX_BACKPRESSURE;
     }
 
@@ -1275,6 +1282,7 @@ pub const Net = struct {
         self.rx_head = (self.rx_head + 1) % self.rx_frames.len;
         self.rx_count -= 1;
         if (self.rx_count == 0) self.rx_has_pending.store(false, .release);
+        self.syncRxOccupancyLocked();
     }
 
     fn releaseQueuedFrames(self: *Net) void {
@@ -1328,20 +1336,23 @@ pub const Net = struct {
     ) ?u32 {
         const header_bytes = std.mem.asBytes(&header);
         const total = header_bytes.len + frame.len;
+        var slices: [ring.Chain.MAX_CHAIN][]u8 = undefined;
+        var slice_count: usize = 0;
         var writable: usize = 0;
         for (descs) |desc| {
             if (!desc.isWrite()) continue;
-            _ = memory.get(desc.addr, desc.len) orelse return null;
-            writable += desc.len;
+            const mem = memory.get(desc.addr, desc.len) orelse return null;
+            if (slice_count >= slices.len) return null;
+            slices[slice_count] = mem;
+            slice_count += 1;
+            writable += mem.len;
             if (writable >= total) break;
         }
         if (writable < total) return null;
 
         var written: u32 = 0;
         var src_stage: usize = 0;
-        for (descs) |desc| {
-            if (!desc.isWrite()) continue;
-            const mem = memory.get(desc.addr, desc.len) orelse return null;
+        for (slices[0..slice_count]) |mem| {
             var dst = mem;
             while (dst.len > 0 and src_stage < total) {
                 if (src_stage < header_bytes.len) {

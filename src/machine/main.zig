@@ -4123,6 +4123,16 @@ pub const Machine = struct {
             self.nat.setRxReady(
                 callback_binding.Handler0(Machine, bool, natRxReadyCallback).bind(self),
             );
+            self.nat.setBatchNotify(
+                callback_binding.Handler0(Machine, void, natBatchNotifyCallback).bind(self),
+            );
+            self.nat.setGsoEnabled(true);
+            self.nat.setGsoReady(
+                callback_binding.Handler0(Machine, bool, natGsoReadyCallback).bind(self),
+            );
+            self.net.?.setRxDrainNotify(
+                callback_binding.Handler0(Machine, void, netRxDrainCallback).bind(self),
+            );
             if (self.config.network_shared) self.net.?.config.mac = self.config.network_mac;
             if (!self.config.isolate_host and self.config.network_shared) {
                 if (self.config.forwards.len != 0 or self.config.docker_socket_path != null)
@@ -4148,6 +4158,25 @@ pub const Machine = struct {
                             SharedNetwork.ReceiveLease,
                             void,
                             sharedCancelCallback,
+                        ).bind(self),
+                        .reserve_batch = callback_binding.Handler2(
+                            Machine,
+                            usize,
+                            []SharedNetwork.ReceiveLease,
+                            usize,
+                            sharedReserveBatchCallback,
+                        ).bind(self),
+                        .commit_batch = callback_binding.Handler1(
+                            Machine,
+                            []const SharedNetwork.ReceiveLease,
+                            void,
+                            sharedCommitBatchCallback,
+                        ).bind(self),
+                        .cancel_batch = callback_binding.Handler1(
+                            Machine,
+                            []const SharedNetwork.ReceiveLease,
+                            void,
+                            sharedCancelBatchCallback,
                         ).bind(self),
                     },
                 ) catch |err| {
@@ -5302,6 +5331,50 @@ pub const Machine = struct {
         self.net.?.cancelRxFrame(.{ .bytes = lease.frame, .storage_index = @intCast(lease.token) });
     }
 
+    fn sharedReserveBatchCallback(
+        self: *Machine,
+        length: usize,
+        out: []SharedNetwork.ReceiveLease,
+    ) usize {
+        const net = self.net orelse return 0;
+        var raw: [SharedNetwork.rx_batch_max]virtio.net.RxReservation = undefined;
+        const limit = @min(out.len, raw.len);
+        const count = net.reserveRxBatch(length, raw[0..limit]);
+        for (raw[0..count], out[0..count]) |res, *dst| {
+            dst.* = .{ .frame = res.bytes, .token = res.storage_index };
+        }
+        return count;
+    }
+
+    fn sharedCommitBatchCallback(self: *Machine, leases: []const SharedNetwork.ReceiveLease) void {
+        const net = self.net orelse return;
+        var raw: [SharedNetwork.rx_batch_max]virtio.net.RxReservation = undefined;
+        var offset: usize = 0;
+        while (offset < leases.len) {
+            const chunk = @min(leases.len - offset, raw.len);
+            for (leases[offset..][0..chunk], raw[0..chunk]) |lease, *dst| {
+                dst.* = .{ .bytes = lease.frame, .storage_index = @intCast(lease.token) };
+            }
+            _ = net.commitRxBatch(raw[0..chunk]);
+            offset += chunk;
+        }
+        if (leases.len > 0) self.signalHostPoll(HostPoll.net);
+    }
+
+    fn sharedCancelBatchCallback(self: *Machine, leases: []const SharedNetwork.ReceiveLease) void {
+        const net = self.net orelse return;
+        var raw: [SharedNetwork.rx_batch_max]virtio.net.RxReservation = undefined;
+        var offset: usize = 0;
+        while (offset < leases.len) {
+            const chunk = @min(leases.len - offset, raw.len);
+            for (leases[offset..][0..chunk], raw[0..chunk]) |lease, *dst| {
+                dst.* = .{ .bytes = lease.frame, .storage_index = @intCast(lease.token) };
+            }
+            net.cancelRxBatch(raw[0..chunk]);
+            offset += chunk;
+        }
+    }
+
     fn natReplyReserveCallback(self: *Machine, frame_len: usize) ?mininat.ReplyLease {
         assert(frame_len > 0);
         assert(frame_len <= virtio.Net.MAX_FRAME);
@@ -5321,7 +5394,20 @@ pub const Machine = struct {
             .bytes = lease.frame,
             .storage_index = @intCast(lease.token),
         });
+        // Guest wakeup is coalesced once per poll batch via natBatchNotifyCallback.
+    }
+
+    fn natBatchNotifyCallback(self: *Machine) void {
         self.signalHostPoll(HostPoll.net);
+    }
+
+    fn natGsoReadyCallback(self: *Machine) bool {
+        if (self.net) |net| return net.rxGsoReady();
+        return false;
+    }
+
+    fn netRxDrainCallback(self: *Machine) void {
+        self.nat.wakeRxReady();
     }
 
     /// NAT back-pressure: true while the guest RX queue has headroom.
