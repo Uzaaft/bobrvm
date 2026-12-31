@@ -16,7 +16,11 @@ const mmio = bobrvm.virtio.mmio;
 const Uart = bobrvm.virtio.uart.Uart;
 const UartReg = bobrvm.virtio.uart.Reg;
 const UartOutput = bobrvm.virtio.uart.Output;
+const Console = bobrvm.virtio.Console;
+const Block = bobrvm.virtio.Block;
+const Net = bobrvm.virtio.Net;
 const p9 = bobrvm.fs.p9;
+const virtio_fs = bobrvm.fs.virtio_fs;
 const gpu_mod = bobrvm.gpu;
 const virtio_gpu = bobrvm.virtio.gpu;
 
@@ -681,6 +685,114 @@ fn benchP9(alloc: Allocator, results: *ResultList) !void {
         }
         const dt = nowNs() - t0;
         try recordResult(results, alloc, "p9_twalk_deep6_tgetattr", "io", iters, dt, "op", "");
+
+        // 4b2. Repeated Tgetattr on a cached deep-6 fid (no root-to-leaf re-walk).
+        sink +%= srv.handle(walk_req, resp_buf);
+        const stat_iters: u64 = 10_000;
+        const t_stat = nowNs();
+        for (0..stat_iters) |_| {
+            sink +%= srv.handle(getattr_req, resp_buf);
+        }
+        const dt_stat = nowNs() - t_stat;
+        sink +%= srv.handle(clunk_req, resp_buf);
+        try recordResult(results, alloc, "p9_cached_dirfd_tgetattr_deep6", "io", stat_iters, dt_stat, "stat", "cached-parent-fd");
+    }
+
+    // 4e. virtio-fs (FUSE 7.x) deep lookup/getattr + 1 MiB read on the same tree.
+    {
+        var fs_srv = try virtio_fs.VirtioFsServer.init(alloc, root);
+        defer fs_srv.deinit();
+
+        const buildFuse = struct {
+            fn call(buf: []u8, opcode: u32, unique: u64, nodeid: u64, body: []const u8) []const u8 {
+                const total = @sizeOf(virtio_fs.FuseInHeader) + body.len;
+                const hdr = virtio_fs.FuseInHeader{
+                    .len = @intCast(total),
+                    .opcode = opcode,
+                    .unique = unique,
+                    .nodeid = nodeid,
+                    .uid = 0,
+                    .gid = 0,
+                    .pid = 1,
+                    .padding = 0,
+                };
+                @memcpy(buf[0..40], std.mem.asBytes(&hdr));
+                @memcpy(buf[40..total], body);
+                return buf[0..total];
+            }
+        }.call;
+
+        const init_in = virtio_fs.FuseInitIn{
+            .major = 7,
+            .minor = 31,
+            .max_readahead = 128 * 1024,
+            .flags = virtio_fs.FUSE_BIG_WRITES | virtio_fs.FUSE_MAX_PAGES,
+        };
+        _ = fs_srv.handle(buildFuse(req_buf, virtio_fs.FUSE_INIT, 1, 0, std.mem.asBytes(&init_in)), resp_buf);
+
+        // Walk a/b/c/d/e/leaf.txt once to get parent dir nodeid and leaf nodeid.
+        var cur_id: u64 = virtio_fs.FUSE_ROOT_ID;
+        for ([_][]const u8{ "a\x00", "b\x00", "c\x00", "d\x00", "e\x00", "leaf.txt\x00" }) |comp| {
+            const n = fs_srv.handle(buildFuse(req_buf, virtio_fs.FUSE_LOOKUP, 2, cur_id, comp), resp_buf);
+            if (n >= 16 + @sizeOf(virtio_fs.FuseEntryOut)) {
+                cur_id = std.mem.bytesToValue(virtio_fs.FuseEntryOut, resp_buf[16 .. 16 + 128]).nodeid;
+            }
+        }
+        const leaf_id = cur_id;
+
+        var getattr_msg: [64]u8 = undefined;
+        const gin = virtio_fs.FuseGetattrIn{ .getattr_flags = 0, .dummy = 0, .fh = 0 };
+        const getattr_req = buildFuse(&getattr_msg, virtio_fs.FUSE_GETATTR, 3, leaf_id, std.mem.asBytes(&gin));
+
+        const stat_iters: u64 = 10_000;
+        const t_fs_stat = nowNs();
+        for (0..stat_iters) |_| {
+            sink +%= fs_srv.handle(getattr_req, resp_buf);
+        }
+        const dt_fs_stat = nowNs() - t_fs_stat;
+        try recordResult(results, alloc, "virtiofs_getattr_deep6", "io", stat_iters, dt_fs_stat, "stat", "fuse7-dirfd");
+
+        // Open blob.bin and benchmark 1 MiB read.
+        const blob_n = fs_srv.handle(
+            buildFuse(req_buf, virtio_fs.FUSE_LOOKUP, 4, virtio_fs.FUSE_ROOT_ID, "blob.bin\x00"),
+            resp_buf,
+        );
+        const blob_id = if (blob_n >= 16 + 128)
+            std.mem.bytesToValue(virtio_fs.FuseEntryOut, resp_buf[16 .. 16 + 128]).nodeid
+        else
+            0;
+        const oin = virtio_fs.FuseOpenIn{ .flags = 0, .open_flags = 0 };
+        _ = fs_srv.handle(buildFuse(req_buf, virtio_fs.FUSE_OPEN, 5, blob_id, std.mem.asBytes(&oin)), resp_buf);
+        const blob_fh = std.mem.bytesToValue(virtio_fs.FuseOpenOut, resp_buf[16..32]).fh;
+
+        const read_iters: u64 = 100;
+        const t_fs_read = nowNs();
+        for (0..read_iters) |_| {
+            const rin = virtio_fs.FuseReadIn{
+                .fh = blob_fh,
+                .offset = 0,
+                .size = 1024 * 1024,
+                .read_flags = 0,
+                .lock_owner = 0,
+                .flags = 0,
+                .padding = 0,
+            };
+            var rhdr: [16]u8 = undefined;
+            var iov = [_]std.posix.iovec{.{ .base = one_mb.ptr, .len = one_mb.len }};
+            const hdr = virtio_fs.FuseInHeader{
+                .len = 80,
+                .opcode = virtio_fs.FUSE_READ,
+                .unique = 6,
+                .nodeid = blob_id,
+                .uid = 0,
+                .gid = 0,
+                .pid = 1,
+                .padding = 0,
+            };
+            sink +%= fs_srv.handleReadVectored(hdr, rin, &rhdr, &iov);
+        }
+        const dt_fs_read = nowNs() - t_fs_read;
+        try recordResult(results, alloc, "virtiofs_read_1mb_zerocopy", "io", read_iters, dt_fs_read, "MiB", "preadv");
     }
 
     // Walk fid 3 -> blob.bin and open read-write (O_RDWR = 2).
@@ -738,6 +850,188 @@ fn benchP9(alloc: Allocator, results: *ResultList) !void {
         }
         const dt = nowNs() - t0;
         try recordResult(results, alloc, "p9_twrite_1mb", "io", iters, dt, "MiB", "");
+    }
+
+    std.mem.doNotOptimizeAway(&sink);
+}
+
+// =============================================================================
+// 4b. Virtio-blk sync vs async throughput & MMIO kick latency
+// =============================================================================
+
+fn benchBlock(alloc: Allocator, results: *ResultList) !void {
+    const io = global.io();
+    var path_buf: [128]u8 = undefined;
+    const disk_path = try std.fmt.bufPrint(&path_buf, "/tmp/bobrvm-bench-blk-{d}.img", .{std.c.getpid()});
+    std.Io.Dir.cwd().deleteFile(io, disk_path) catch {};
+    defer std.Io.Dir.cwd().deleteFile(io, disk_path) catch {};
+
+    const disk_size: usize = 4 * 1024 * 1024;
+    {
+        const f = try std.Io.Dir.cwd().createFile(io, disk_path, .{ .truncate = true });
+        defer f.close(io);
+        const page = try alloc.alloc(u8, 64 * 1024);
+        defer alloc.free(page);
+        @memset(page, 0xAB);
+        var off: usize = 0;
+        while (off < disk_size) : (off += page.len) {
+            try f.writePositionalAll(io, page, off);
+        }
+    }
+
+    const batch_ops: usize = 64;
+    const block_bytes: usize = 4096;
+    const qnum: u16 = 256;
+    const ram_size: usize = 1024 * 1024;
+    const ram = try alloc.alloc(u8, ram_size);
+    defer alloc.free(ram);
+    @memset(ram, 0);
+
+    const desc_addr: u64 = 0x1000;
+    const avail_addr: u64 = 0x4000;
+    const used_addr: u64 = 0x5000;
+    const reqs_addr: u64 = 0x8000;
+    const status_addr: u64 = 0x9000;
+    const data_addr: u64 = 0x10000;
+
+    const setupBatch = struct {
+        fn build(buf: []u8, n_ops: usize) void {
+            for (0..n_ops) |i| {
+                const req_off = reqs_addr + i * 16;
+                std.mem.writeInt(u32, buf[@intCast(req_off)..][0..4], 0, .little); // IN (read)
+                std.mem.writeInt(u32, buf[@intCast(req_off + 4)..][0..4], 0, .little);
+                std.mem.writeInt(u64, buf[@intCast(req_off + 8)..][0..8], @intCast((i * 8) % 4096), .little);
+
+                const d_base = i * 3;
+                const d0 = buf[@intCast(desc_addr + d_base * 16)..][0..16];
+                std.mem.writeInt(u64, d0[0..8], req_off, .little);
+                std.mem.writeInt(u32, d0[8..12], 16, .little);
+                std.mem.writeInt(u16, d0[12..14], ring.Desc.F_NEXT, .little);
+                std.mem.writeInt(u16, d0[14..16], @intCast(d_base + 1), .little);
+
+                const d1 = buf[@intCast(desc_addr + (d_base + 1) * 16)..][0..16];
+                std.mem.writeInt(u64, d1[0..8], data_addr + i * block_bytes, .little);
+                std.mem.writeInt(u32, d1[8..12], block_bytes, .little);
+                std.mem.writeInt(u16, d1[12..14], ring.Desc.F_WRITE | ring.Desc.F_NEXT, .little);
+                std.mem.writeInt(u16, d1[14..16], @intCast(d_base + 2), .little);
+
+                const d2 = buf[@intCast(desc_addr + (d_base + 2) * 16)..][0..16];
+                std.mem.writeInt(u64, d2[0..8], status_addr + i, .little);
+                std.mem.writeInt(u32, d2[8..12], 1, .little);
+                std.mem.writeInt(u16, d2[12..14], ring.Desc.F_WRITE, .little);
+                std.mem.writeInt(u16, d2[14..16], 0, .little);
+            }
+        }
+    }.build;
+    setupBatch(ram, batch_ops);
+
+    const iters: u64 = 100;
+    var sink: u64 = 0;
+
+    // 4b1. Synchronous blocking kick (64x 4 KiB reads per kick).
+    {
+        const blk = try Block.init(alloc);
+        defer blk.deinit();
+        try blk.attachDisk(disk_path, false);
+        blk.setGuestMemory(GuestMemory.bindSlice(0, ram));
+        blk.transport.queues[0] = .{
+            .num = qnum,
+            .ready = true,
+            .desc_addr = desc_addr,
+            .driver_addr = avail_addr,
+            .device_addr = used_addr,
+        };
+        blk.write(@backingInt(mmio.Reg.status), 0x0C);
+
+        var avail_idx: u16 = 0;
+        std.mem.writeInt(u16, ram[@intCast(avail_addr + 2)..][0..2], 0, .little);
+        std.mem.writeInt(u16, ram[@intCast(used_addr + 2)..][0..2], 0, .little);
+
+        const t0 = nowNs();
+        for (0..iters) |_| {
+            for (0..batch_ops) |i| {
+                const slot = avail_idx % qnum;
+                std.mem.writeInt(
+                    u16,
+                    ram[@intCast(avail_addr + 4 + @as(usize, slot) * 2)..][0..2],
+                    @intCast(i * 3),
+                    .little,
+                );
+                avail_idx +%= 1;
+            }
+            std.mem.writeInt(u16, ram[@intCast(avail_addr + 2)..][0..2], avail_idx, .little);
+            blk.write(@backingInt(mmio.Reg.queue_notify), 0);
+            sink +%= std.mem.readInt(u16, ram[@intCast(used_addr + 2)..][0..2], .little);
+        }
+        const dt = nowNs() - t0;
+        try recordResult(results, alloc, "virtio_blk_sync_64x4k_batch", "io", iters, dt, "batch(256KiB)", "sync-kick");
+    }
+
+    // 4b2. Async worker-pool mode: measure non-blocking MMIO kick return latency & e2e throughput.
+    {
+        const AsyncState = struct {
+            ready: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+            fn onReady(self: *@This()) void {
+                self.ready.store(true, .release);
+            }
+        };
+        var astate = AsyncState{};
+        const blk = try Block.init(alloc);
+        defer blk.deinit();
+        try blk.attachDisk(disk_path, false);
+        blk.setGuestMemory(GuestMemory.bindSlice(0, ram));
+        blk.setAsyncCompletion(bobrvm.virtio.blk.CompletionNotify.initRaw(
+            struct {
+                fn cb(ud: ?*anyopaque) void {
+                    const s: *AsyncState = @ptrCast(@alignCast(ud));
+                    s.onReady();
+                }
+            }.cb,
+            &astate,
+        ));
+        blk.transport.queues[0] = .{
+            .num = qnum,
+            .ready = true,
+            .desc_addr = desc_addr,
+            .driver_addr = avail_addr,
+            .device_addr = used_addr,
+        };
+        blk.write(@backingInt(mmio.Reg.status), 0x0C);
+
+        var avail_idx: u16 = 0;
+        std.mem.writeInt(u16, ram[@intCast(avail_addr + 2)..][0..2], 0, .little);
+        std.mem.writeInt(u16, ram[@intCast(used_addr + 2)..][0..2], 0, .little);
+
+        var total_kick_ns: u64 = 0;
+        const t_e2e = nowNs();
+        for (0..iters) |_| {
+            for (0..batch_ops) |i| {
+                const slot = avail_idx % qnum;
+                std.mem.writeInt(
+                    u16,
+                    ram[@intCast(avail_addr + 4 + @as(usize, slot) * 2)..][0..2],
+                    @intCast(i * 3),
+                    .little,
+                );
+                avail_idx +%= 1;
+            }
+            std.mem.writeInt(u16, ram[@intCast(avail_addr + 2)..][0..2], avail_idx, .little);
+            astate.ready.store(false, .release);
+            const tk0 = nowNs();
+            blk.write(@backingInt(mmio.Reg.queue_notify), 0);
+            total_kick_ns += nowNs() - tk0;
+
+            while (std.mem.readInt(u16, ram[@intCast(used_addr + 2)..][0..2], .little) != avail_idx) {
+                blk.pollCompletions();
+                if (std.mem.readInt(u16, ram[@intCast(used_addr + 2)..][0..2], .little) != avail_idx) {
+                    std.atomic.spinLoopHint();
+                }
+            }
+            sink +%= avail_idx;
+        }
+        const dt_e2e = nowNs() - t_e2e;
+        try recordResult(results, alloc, "virtio_blk_async_kick_latency", "io", iters, total_kick_ns, "kick(64ops)", "non-blocking");
+        try recordResult(results, alloc, "virtio_blk_async_64x4k_e2e", "io", iters, dt_e2e, "batch(256KiB)", "async-pool");
     }
 
     std.mem.doNotOptimizeAway(&sink);
@@ -812,6 +1106,97 @@ fn benchNetAndUart(alloc: Allocator, results: *ResultList) !void {
         }
 
         std.mem.doNotOptimizeAway(&Sink.committed_bytes);
+    }
+
+    // 5b. MiniNat high-flow (512 active flows) O(1) computeWaitTimeoutMs scaling.
+    {
+        const DropSink = struct {
+            fn reply(_: []const u8, _: ?*anyopaque) void {}
+        };
+        var nat = MiniNat.init(alloc, .initRaw(DropSink.reply, null));
+        defer nat.stop();
+
+        // Seed 256 UDP + 256 TCP flows through handleFrame (512 active flows).
+        var udp_frame: [14 + 20 + 8 + 4]u8 = @splat(0);
+        @memcpy(udp_frame[0..6], &[_]u8{ 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 });
+        @memcpy(udp_frame[6..12], &[_]u8{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 });
+        std.mem.writeInt(u16, udp_frame[12..14], 0x0800, .big);
+        udp_frame[14] = 0x45;
+        std.mem.writeInt(u16, udp_frame[16..18], 20 + 12, .big);
+        udp_frame[23] = 17;
+        @memcpy(udp_frame[26..30], &[_]u8{ 10, 0, 2, 15 });
+        @memcpy(udp_frame[30..34], &[_]u8{ 127, 0, 0, 1 });
+        std.mem.writeInt(u16, udp_frame[36..38], 9, .big);
+        std.mem.writeInt(u16, udp_frame[38..40], 12, .big);
+        for (0..MiniNat.UDP_FLOW_MAX) |i| {
+            std.mem.writeInt(u16, udp_frame[34..36], @intCast(20000 + i), .big);
+            nat.handleFrame(&udp_frame);
+        }
+
+        var syn_frame: [14 + 20 + 20]u8 = @splat(0);
+        @memcpy(syn_frame[0..6], &[_]u8{ 0x52, 0x55, 0x0a, 0x00, 0x02, 0x02 });
+        @memcpy(syn_frame[6..12], &[_]u8{ 0x52, 0x54, 0x00, 0x12, 0x34, 0x56 });
+        std.mem.writeInt(u16, syn_frame[12..14], 0x0800, .big);
+        syn_frame[14] = 0x45;
+        std.mem.writeInt(u16, syn_frame[16..18], 40, .big);
+        syn_frame[23] = 6;
+        @memcpy(syn_frame[26..30], &[_]u8{ 10, 0, 2, 15 });
+        @memcpy(syn_frame[30..34], &[_]u8{ 127, 0, 0, 1 });
+        std.mem.writeInt(u16, syn_frame[36..38], 9, .big);
+        syn_frame[46] = 5 << 4;
+        syn_frame[47] = 0x02; // SYN
+        std.mem.writeInt(u16, syn_frame[48..50], 65535, .big);
+        for (0..MiniNat.TCP_FLOW_MAX) |i| {
+            std.mem.writeInt(u16, syn_frame[34..36], @intCast(30000 + i), .big);
+            nat.handleFrame(&syn_frame);
+        }
+
+        const iters: u64 = 200_000;
+        var sink: i64 = 0;
+        const t0 = nowNs();
+        for (0..iters) |_| {
+            sink +%= nat.computeWaitTimeoutMs(false);
+        }
+        const dt = nowNs() - t0;
+        std.mem.doNotOptimizeAway(&sink);
+        const extra = try results.fmtExtra(
+            "flows={d}",
+            .{nat.udp_flows.count() + nat.tcp_flows.count()},
+        );
+        try recordResult(results, alloc, "mininat_timeout_512_flows", "net", iters, dt, "call", extra);
+    }
+
+    // 5b2. virtio-net lock-free atomic rxReady() check.
+    {
+        const net_dev = try Net.init(alloc);
+        defer net_dev.deinit();
+        const iters: u64 = 2_000_000;
+        var sink: u64 = 0;
+        const t0 = nowNs();
+        for (0..iters) |_| {
+            sink +%= @intFromBool(net_dev.rxReady());
+        }
+        const dt = nowNs() - t0;
+        std.mem.doNotOptimizeAway(&sink);
+        try recordResult(results, alloc, "virtio_net_rx_ready_atomic", "net", iters, dt, "call", "lock-free");
+    }
+
+    // 5d. WFI fast path: lockless atomic empty-TX check (UART + Console) vs locked check.
+    {
+        var uart = Uart.init();
+        const console = try Console.init(alloc, &.{});
+        defer console.deinit();
+        const iters: u64 = 2_000_000;
+        var sink: u64 = 0;
+        const t0 = nowNs();
+        for (0..iters) |_| {
+            if (uart.hasPendingTx() or console.hasBufferedTx()) {
+                sink +%= 1;
+            }
+        }
+        const dt = nowNs() - t0;
+        std.mem.doNotOptimizeAway(&sink);
+        try recordResult(results, alloc, "wfi_empty_flush_atomic_check", "vm", iters, dt, "wfi", "lockless");
     }
 
     // 5c. PL011 UART 100 KiB byte-at-a-time TX storm (writes to /dev/null like runner.zig).
@@ -1423,6 +1808,7 @@ pub fn main(minimal: std.process.Init.Minimal) !void {
     if (runGroup(filter, "pci")) try benchPciEcam(alloc, &results);
     if (runGroup(filter, "virtqueue")) try benchVirtqueueRing(alloc, &results);
     if (runGroup(filter, "p9")) try benchP9(alloc, &results);
+    if (runGroup(filter, "blk")) try benchBlock(alloc, &results);
     if (runGroup(filter, "net_uart")) try benchNetAndUart(alloc, &results);
     if (runGroup(filter, "gpu")) try benchGpuAndVirgl(alloc, &results);
 
