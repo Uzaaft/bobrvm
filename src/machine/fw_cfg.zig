@@ -34,7 +34,7 @@ dir: [4 + FILES_MAX * 64]u8 = @splat(0),
 dir_len: u32 = 4,
 id_bytes: [4]u8 = .{ ID_TRADITIONAL | ID_DMA, 0, 0, 0 },
 
-pub const FILES_MAX: u16 = 16;
+pub const FILES_MAX: u16 = 24;
 pub const NAME_MAX: u8 = 55;
 
 pub const REG_SIZE: u64 = 0x18;
@@ -110,6 +110,12 @@ pub fn addFile(
     std.mem.writeInt(u32, self.dir[0..4], self.files_len, .big);
     self.dir_len = 4 + @as(u32, self.files_len) * 64;
     return selector;
+}
+
+/// Publish a read-only blob under `name`. Writes from the guest fail with
+/// `DMA_ERROR` because no write callback is attached.
+pub fn addConstFile(self: *FwCfg, name: []const u8, data: []const u8) AddError!u16 {
+    return self.addFile(name, @constCast(data), null, null);
 }
 
 /// Look a published file up by name.
@@ -413,4 +419,21 @@ test "unknown selectors read as zero and the file table is bounded" {
     try testing.expectError(error.TooManyFiles, cfg.addFile("opt/x", &payload, null, null));
     try testing.expect(cfg.findFile("opt/3") != null);
     try testing.expect(cfg.findFile("opt/none") == null);
+}
+
+test "addConstFile serves read-only blobs and rejects guest DMA writes" {
+    var ram = @as([128]u8, @splat(0));
+    var context = TestMemory{ .base = 0x1000, .bytes = &ram };
+    const memory = GuestMemory.bind(TestMemory, &context, TestMemory.get);
+    var cfg = FwCfg.init();
+    const sel = try cfg.addConstFile("opt/org.tianocore/IPv4PXESupport", "no");
+
+    dmaDescriptor(&ram, 0, (@as(u32, sel) << 16) | DMA_SELECT | DMA_READ, 2, 0x1040);
+    cfg.write(REG_DMA_HIGH, 8, @byteSwap(@as(u64, 0x1000)), memory);
+    try testing.expectEqualStrings("no", ram[0x40..0x42]);
+    try testing.expectEqual(@as(u32, 0), std.mem.readInt(u32, ram[0..4], .big));
+
+    dmaDescriptor(&ram, 0, (@as(u32, sel) << 16) | DMA_SELECT | DMA_WRITE, 2, 0x1040);
+    cfg.write(REG_DMA_HIGH, 8, @byteSwap(@as(u64, 0x1000)), memory);
+    try testing.expectEqual(DMA_ERROR, std.mem.readInt(u32, ram[0..4], .big));
 }

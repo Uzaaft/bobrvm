@@ -259,6 +259,10 @@ pub const MachineConfig = struct {
     /// the UEFI GOP framebuffer directly, which virtio-gpu cannot offer.
     enable_ramfb: bool = false,
 
+    /// Allow EDK2 network/PXE/shell drivers during UEFI boot. Local disk boots
+    /// disable them via fw_cfg to skip DXE network binding and PXE timeouts.
+    firmware_netboot: bool = false,
+
     /// Path to secondary disk image (virtio slot 2, typically ISO).
     disk2_path: ?[]const u8 = null,
 
@@ -2415,8 +2419,7 @@ pub const Machine = struct {
         if (self.config.isFirmwareBoot()) {
             try self.publishAcpiTables();
             if (self.config.enable_ramfb) self.publishRamfb();
-            if (self.config.disk2_optical and self.config.disk2_path != null)
-                self.publishOpticalBootOrder();
+            self.publishFirmwareBootConfig();
         }
         if (std.c.getenv("BOBRVM_DUMP_RAM_AFTER")) |seconds_z| {
             const seconds = std.fmt.parseInt(u64, std.mem.span(seconds_z), 10) catch 0;
@@ -3738,17 +3741,69 @@ pub const Machine = struct {
     const RAMFB_CONFIG_SIZE = 28;
     const RAMFB_TICK_NS: u64 = std.time.ns_per_s / 30;
 
-    /// EDK2 otherwise appends a newly introduced USB DVD behind saved PXE
-    /// entries. Prefer attached installation media, then the system disk.
+    /// Publish EDK2 fast-boot knobs and OpenFirmware boot order over fw_cfg.
+    ///
+    /// - `etc/boot-menu-wait` = 0 (u16 LE) removes the front-page countdown.
+    /// - For local UEFI boots (`!firmware_netboot`), disable DXE network, PXE,
+    ///   and EFI shell drivers so firmware boots straight to local media
+    ///   without binding network stacks or stalling on PXE fallback.
+    /// - `bootorder` prefers attached optical installer media when present,
+    ///   otherwise the primary disk first, followed by `HALT` so EDK2 never
+    ///   appends slow fallback entries.
+    ///
     /// QemuBootOrderLib translates these OpenFirmware paths to UEFI prefixes:
     /// https://github.com/tianocore/edk2/blob/master/OvmfPkg/Library/QemuBootOrderLib/QemuBootOrderLib.c
-    fn publishOpticalBootOrder(self: *Machine) void {
-        const order = std.fmt.comptimePrint(
-            "/pci@i0cf8/usb@{x}/storage@3/channel@0/disk@0,0\n" ++
-                "/pci@i0cf8/storage@0\n\x00",
-            .{PCI_SLOT_USB},
-        );
-        _ = self.fw_cfg.addFile("bootorder", @constCast(order), null, null) catch unreachable;
+    const BOOT_MENU_WAIT_ZERO: [2]u8 = .{ 0, 0 };
+
+    fn publishFirmwareBootConfig(self: *Machine) void {
+        _ = self.fw_cfg.addConstFile("etc/boot-menu-wait", &BOOT_MENU_WAIT_ZERO) catch unreachable;
+
+        const has_optical_installer = self.config.disk2_optical and self.config.disk2_path != null;
+        if (!self.config.firmware_netboot) {
+            const disable_opts = [_][]const u8{
+                "opt/org.tianocore/VirtioNetSupport",
+                "opt/org.tianocore/IPv4PXESupport",
+                "opt/org.tianocore/IPv6PXESupport",
+                "opt/org.tianocore/IPv4Support",
+                "opt/org.tianocore/IPv6Support",
+                "opt/org.tianocore/EFIShellSupport",
+            };
+            for (disable_opts) |opt| {
+                _ = self.fw_cfg.addConstFile(opt, "no") catch unreachable;
+            }
+        }
+
+        if (has_optical_installer) {
+            const optical_order = if (self.config.firmware_netboot)
+                std.fmt.comptimePrint(
+                    "/pci@i0cf8/usb@{x}/storage@3/channel@0/disk@0,0\n" ++
+                        "/pci@i0cf8/storage@0\n",
+                    .{PCI_SLOT_USB},
+                )
+            else
+                std.fmt.comptimePrint(
+                    "/pci@i0cf8/usb@{x}/storage@3/channel@0/disk@0,0\n" ++
+                        "/pci@i0cf8/storage@0\nHALT\n",
+                    .{PCI_SLOT_USB},
+                );
+            _ = self.fw_cfg.addConstFile("bootorder", optical_order) catch unreachable;
+            return;
+        }
+
+        if (self.config.firmware_netboot) return;
+
+        const local_order: ?[]const u8 = if (self.config.disk_path != null and
+            self.config.disk2_path != null)
+            "/pci@i0cf8/storage@0\n/pci@i0cf8/storage@1\nHALT\n"
+        else if (self.config.disk_path != null)
+            "/pci@i0cf8/storage@0\nHALT\n"
+        else if (self.config.disk2_path != null)
+            "/pci@i0cf8/storage@1\nHALT\n"
+        else
+            null;
+        if (local_order) |order| {
+            _ = self.fw_cfg.addConstFile("bootorder", order) catch unreachable;
+        }
     }
 
     /// Offer "etc/ramfb": EDK2's QemuRamfbDxe allocates a framebuffer in
@@ -6695,4 +6750,73 @@ test "Machine.consoleRxAvailableForSession persists stall state across sessions"
     try testing.expect(hw.consoleRxAvailableForSession(true) > 0);
     try testing.expect(hw.consoleRxAvailableForSession(false) > 0);
     try testing.expect(hw.consoleRxAvailable() > 0);
+}
+
+test "publishFirmwareBootConfig publishes zero boot wait, disables net/shell, and orders disks" {
+    const testing = std.testing;
+
+    // Local disk boot (with secondary cloud-init/data disk): disk0 first, disk1 fallback, HALT.
+    {
+        const hw = try Machine.init(testing.allocator, .{
+            .firmware_path = "/path/to/QEMU_EFI.fd",
+            .disk_path = "/tmp/root.raw",
+            .disk2_path = "/tmp/seed.iso",
+        });
+        defer hw.deinit();
+
+        hw.publishFirmwareBootConfig();
+
+        const wait = hw.fw_cfg.findFile("etc/boot-menu-wait").?;
+        try testing.expectEqualSlices(u8, &.{ 0, 0 }, wait.data);
+        for ([_][]const u8{
+            "opt/org.tianocore/VirtioNetSupport",
+            "opt/org.tianocore/IPv4PXESupport",
+            "opt/org.tianocore/IPv6PXESupport",
+            "opt/org.tianocore/IPv4Support",
+            "opt/org.tianocore/IPv6Support",
+            "opt/org.tianocore/EFIShellSupport",
+        }) |name| {
+            try testing.expectEqualStrings("no", hw.fw_cfg.findFile(name).?.data);
+        }
+        try testing.expectEqualStrings(
+            "/pci@i0cf8/storage@0\n/pci@i0cf8/storage@1\nHALT\n",
+            hw.fw_cfg.findFile("bootorder").?.data,
+        );
+    }
+
+    // Optical installer boot preserves USB optical media ahead of primary disk.
+    {
+        const hw = try Machine.init(testing.allocator, .{
+            .firmware_path = "/path/to/QEMU_EFI.fd",
+            .disk_path = "/tmp/root.raw",
+            .disk2_path = "/tmp/install.iso",
+            .disk2_optical = true,
+            .enable_usb = true,
+        });
+        defer hw.deinit();
+
+        hw.publishFirmwareBootConfig();
+
+        try testing.expectEqualSlices(u8, &.{ 0, 0 }, hw.fw_cfg.findFile("etc/boot-menu-wait").?.data);
+        try testing.expectEqualStrings(
+            "/pci@i0cf8/usb@6/storage@3/channel@0/disk@0,0\n/pci@i0cf8/storage@0\nHALT\n",
+            hw.fw_cfg.findFile("bootorder").?.data,
+        );
+    }
+
+    // Explicit firmware_netboot keeps network/PXE enabled while keeping zero boot-menu wait.
+    {
+        const hw = try Machine.init(testing.allocator, .{
+            .firmware_path = "/path/to/QEMU_EFI.fd",
+            .disk_path = "/tmp/root.raw",
+            .firmware_netboot = true,
+        });
+        defer hw.deinit();
+
+        hw.publishFirmwareBootConfig();
+
+        try testing.expectEqualSlices(u8, &.{ 0, 0 }, hw.fw_cfg.findFile("etc/boot-menu-wait").?.data);
+        try testing.expect(hw.fw_cfg.findFile("opt/org.tianocore/IPv4PXESupport") == null);
+        try testing.expect(hw.fw_cfg.findFile("bootorder") == null);
+    }
 }
