@@ -350,10 +350,12 @@ pub const DtbBuilder = struct {
         const bus_range = [_]u32{ 0, bus_max };
         try self.prop_u32_array("bus-range", &bus_range);
 
-        // Ranges: PCI I/O ports, 32-bit MMIO, and optional 64-bit prefetchable MMIO.
+        // Ranges: PCI I/O ports, 32-bit MMIO, and optional 64-bit MMIO.
         // Format: phys.hi phys.mid phys.lo cpu_addr.hi cpu_addr.lo size.hi size.lo
-        // phys.hi bits: ss=00 (config), 01 (I/O), 10 (32-bit MMIO), 11 (64-bit MMIO)
-        //              p=1 (0x40000000) for prefetchable
+        // phys.hi bits: ss=00 (config), 01 (I/O), 10 (32-bit MMIO), 11 (64-bit MMIO).
+        // Use 0x03000000 (non-prefetchable 64-bit MMIO, matching QEMU virt) so
+        // EDK2's FdtPciPcdProducerLib populates MemAbove4G and assigns large
+        // 64-bit BARs above 4 GiB instead of overflowing the 32-bit MMIO window.
         var ranges_buf: [21]u32 = .{
             0x01000000, // flags: I/O space
             0, // PCI addr high
@@ -369,7 +371,7 @@ pub const DtbBuilder = struct {
             @truncate(config.pcie_mmio_base), // CPU addr low
             @truncate(config.pcie_mmio_size >> 32), // size high
             @truncate(config.pcie_mmio_size), // size low
-            0x43000000, // flags: 64-bit MMIO, prefetchable
+            0x03000000, // flags: 64-bit MMIO, non-prefetchable (EDK2 MemAbove4G)
             @truncate(config.pcie_mmio64_base >> 32), // PCI addr high
             @truncate(config.pcie_mmio64_base), // PCI addr low
             @truncate(config.pcie_mmio64_base >> 32), // CPU addr high
@@ -615,4 +617,81 @@ test "DtbBuilder stack scratch falls back for large configurations" {
 
     try std.testing.expect(blob.len > cmdline.len);
     try std.testing.expect(counted.allocations > 0);
+}
+
+test "DtbBuilder encodes 64-bit PCI MMIO range with non-prefetchable flag for EDK2" {
+    var stack_allocator_buffer: [DtbBuilder.scratch_bytes]u8 = undefined;
+    var stack_allocator: std.heap.BufferFirstAllocator = .init(
+        &stack_allocator_buffer,
+        std.testing.allocator,
+    );
+    var builder = DtbBuilder.init(stack_allocator.allocator());
+    defer builder.deinit();
+
+    const mmio64_base: u64 = 0x1_8000_0000;
+    const mmio64_size: u64 = 4 * 1024 * 1024 * 1024;
+    const config = DtbConfig{
+        .ram_base = 0x4000_0000,
+        .ram_size = 2 * 1024 * 1024 * 1024,
+        .vcpu_count = 2,
+        .cmdline = "",
+        .pcie_enabled = true,
+        .pcie_mmio64_base = mmio64_base,
+        .pcie_mmio64_size = mmio64_size,
+    };
+    var output: [4096]u8 align(@alignOf(FdtHeader)) = undefined;
+    const blob = try builder.generateInto(config, &output);
+
+    const header: *const FdtHeader = @ptrCast(@alignCast(blob.ptr));
+    const struct_off = std.mem.bigToNative(u32, header.off_dt_struct);
+    const struct_size = std.mem.bigToNative(u32, header.size_dt_struct);
+    const strings_off = std.mem.bigToNative(u32, header.off_dt_strings);
+    const struct_bytes = blob[struct_off .. struct_off + struct_size];
+    const strings_bytes = blob[strings_off..];
+
+    var pos: usize = 0;
+    var in_pcie = false;
+    var found_ranges: ?[]const u8 = null;
+    while (pos + 4 <= struct_bytes.len) {
+        const token = std.mem.readInt(u32, struct_bytes[pos..][0..4], .big);
+        pos += 4;
+        switch (token) {
+            FDT_BEGIN_NODE => {
+                const nul = std.mem.indexOfScalarPos(u8, struct_bytes, pos, 0).?;
+                in_pcie = std.mem.startsWith(u8, struct_bytes[pos..nul], "pcie@");
+                pos = std.mem.alignForward(usize, nul + 1, 4);
+            },
+            FDT_END_NODE => in_pcie = false,
+            FDT_NOP => {},
+            FDT_PROP => {
+                const len = std.mem.readInt(u32, struct_bytes[pos..][0..4], .big);
+                const nameoff = std.mem.readInt(u32, struct_bytes[pos + 4 ..][0..4], .big);
+                pos += 8;
+                const name = std.mem.sliceTo(strings_bytes[nameoff..], 0);
+                if (in_pcie and std.mem.eql(u8, name, "ranges")) {
+                    found_ranges = struct_bytes[pos .. pos + len];
+                    break;
+                }
+                pos = std.mem.alignForward(usize, pos + len, 4);
+            },
+            FDT_END => break,
+            else => return error.UnexpectedToken,
+        }
+    }
+
+    const ranges = found_ranges orelse return error.RangesPropertyMissing;
+    try std.testing.expectEqual(@as(usize, 21 * 4), ranges.len);
+    const mmio64_entry = ranges[14 * 4 .. 21 * 4];
+    const flags = std.mem.readInt(u32, mmio64_entry[0..4], .big);
+    const pci_addr = (@as(u64, std.mem.readInt(u32, mmio64_entry[4..8], .big)) << 32) |
+        std.mem.readInt(u32, mmio64_entry[8..12], .big);
+    const cpu_addr = (@as(u64, std.mem.readInt(u32, mmio64_entry[12..16], .big)) << 32) |
+        std.mem.readInt(u32, mmio64_entry[16..20], .big);
+    const size = (@as(u64, std.mem.readInt(u32, mmio64_entry[20..24], .big)) << 32) |
+        std.mem.readInt(u32, mmio64_entry[24..28], .big);
+
+    try std.testing.expectEqual(@as(u32, 0x0300_0000), flags);
+    try std.testing.expectEqual(mmio64_base, pci_addr);
+    try std.testing.expectEqual(mmio64_base, cpu_addr);
+    try std.testing.expectEqual(mmio64_size, size);
 }
