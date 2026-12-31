@@ -2075,13 +2075,21 @@ pub const Machine = struct {
         // registers and then waits for the machine to start. CPUs the
         // image doesn't carry stay offline, matching the captured
         // guest. An image with MORE CPUs than this machine cannot
-        // restore faithfully.
+        // restore faithfully. Spawn all secondaries first so HVF vCPU
+        // creation and register restoration overlap across cores.
+        var restored_secondaries: [config_policy.vcpu_count_max]bool = @splat(false);
         for (1..self.cpu_states.len) |i| {
             var name_buf: [8]u8 = undefined;
             const name = std.fmt.bufPrint(&name_buf, "vcpu{d}", .{i}) catch unreachable;
             const data = reader.section(name) orelse continue;
             if (data.len != @sizeOf(snapshot.VcpuState)) return error.BadImage;
-            try self.spawnRestoredSecondary(@intCast(i), data);
+            try self.spawnRestoredSecondaryAsync(@intCast(i), data);
+            restored_secondaries[i] = true;
+        }
+        const restore_deadline_ns = monotonicNs() + 2 * std.time.ns_per_s;
+        for (1..self.cpu_states.len) |i| {
+            if (!restored_secondaries[i]) continue;
+            try self.waitRestoredSecondary(@intCast(i), restore_deadline_ns);
         }
         {
             var name_buf: [8]u8 = undefined;
@@ -2112,9 +2120,9 @@ pub const Machine = struct {
         vstate: snapshot.VcpuState,
     };
 
-    /// Spawn one restored secondary vCPU and wait until its vCPU
-    /// exists with registers applied before the restore path proceeds.
-    fn spawnRestoredSecondary(self: *Machine, cpu_id: u8, data: []const u8) !void {
+    /// Spawn one restored secondary vCPU without blocking so multiple CPUs
+    /// initialize their HVF handles and registers in parallel.
+    fn spawnRestoredSecondaryAsync(self: *Machine, cpu_id: u8, data: []const u8) !void {
         const state = &self.cpu_states[cpu_id];
         assert(!state.started.load(.acquire));
         assert(data.len == @sizeOf(snapshot.VcpuState));
@@ -2133,8 +2141,12 @@ pub const Machine = struct {
             self.alloc.destroy(boot);
             return error.RestoreFailed;
         };
+    }
 
-        const deadline_ns = monotonicNs() + 2 * std.time.ns_per_s;
+    /// Wait until a spawned restored secondary vCPU has created its HVF vCPU
+    /// and applied its captured registers.
+    fn waitRestoredSecondary(self: *Machine, cpu_id: u8, deadline_ns: u64) !void {
+        const state = &self.cpu_states[cpu_id];
         state.wake_mutex.lockUncancelable(global.io());
         defer state.wake_mutex.unlock(global.io());
         while (!state.restore_ready.load(.acquire)) {
@@ -2314,6 +2326,17 @@ pub const Machine = struct {
         var step_started_ns = startup_started_ns;
         try self.checkStartupCancelled();
         log.info("starting machine (sync)", .{});
+
+        // Verify requested vCPU count fits host hypervisor capability.
+        if (hypervisor.VM.maxVcpuCount()) |host_max| {
+            if (self.config.vcpu_count > host_max) {
+                log.err("requested {} vCPUs exceeds host hypervisor limit {}", .{
+                    self.config.vcpu_count,
+                    host_max,
+                });
+                return error.InvalidVcpuCount;
+            }
+        } else |_| {}
 
         // Create hypervisor VM
         self.hv_vm = try hypervisor.VM.create(self.alloc);
@@ -2598,14 +2621,19 @@ pub const Machine = struct {
                         },
                         .wf_trapped => {
                             // Poll flagged host queues and flush any buffered UART/console
-                            // output before parking in WFI.
+                            // output before parking in WFI. Skip machine_lock when both TX
+                            // buffers are empty (the common idle case).
                             if (cpu_id == 0) {
                                 self.pollHostDevices();
                             }
-                            self.machine_lock.lockUncancelable(global.io());
-                            self.uart.flushTx();
-                            if (self.console) |console| console.flushTx();
-                            self.machine_lock.unlock(global.io());
+                            const need_tx_flush = self.uart.hasPendingTx() or
+                                (if (self.console) |console| console.hasBufferedTx() else false);
+                            if (need_tx_flush) {
+                                self.machine_lock.lockUncancelable(global.io());
+                                self.uart.flushTx();
+                                if (self.console) |console| console.flushTx();
+                                self.machine_lock.unlock(global.io());
+                            }
                             try vcpu.advancePC(exit_info);
                             // Publish WFI state with seq_cst, then re-check lock-free
                             // GIC/host flags before sleeping on wake_pipe.

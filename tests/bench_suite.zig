@@ -22,7 +22,7 @@ const virtio_gpu = bobrvm.virtio.gpu;
 
 const Gic = @typeInfo(@typeInfo(@FieldType(bobrvm.machine.Machine, "gic_device")).optional.child).pointer.child;
 const EcamHost = @typeInfo(@typeInfo(@FieldType(bobrvm.machine.Machine, "ecam_host")).optional.child).pointer.child;
-const PciDevice = @typeInfo(@TypeOf(EcamHost.addDevice)).@"fn".params[3].type.?;
+const PciDevice = @typeInfo(@TypeOf(EcamHost.addDevice)).@"fn".param_types[3].?;
 const MiniNat = @FieldType(bobrvm.machine.Machine, "nat");
 
 pub const std_options: std.Options = .{

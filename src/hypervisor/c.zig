@@ -207,6 +207,9 @@ pub const hv_vcpu_exit_t = extern struct {
 
 pub extern "Hypervisor" fn hv_vm_create(flags: ?*anyopaque) callconv(.c) hv_return_t;
 pub extern "Hypervisor" fn hv_vm_destroy() callconv(.c) hv_return_t;
+pub extern "Hypervisor" fn hv_vm_get_max_vcpu_count(
+    max_vcpu_count: *u32,
+) callconv(.c) hv_return_t;
 
 pub extern "Hypervisor" fn hv_vm_map(
     addr: *anyopaque,

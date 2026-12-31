@@ -177,6 +177,7 @@ pub const Console = struct {
     /// Coalesce buffer for byte-at-a-time EMERG_WRITE config writes.
     emerg_buf: [EMERG_BUF_SIZE]u8 = undefined,
     emerg_len: usize = 0,
+    emerg_pending: std.atomic.Value(bool) = .init(false),
 
     /// Input buffer (host → guest). Guarded by input_mutex: the host
     /// input thread appends, the vCPU thread drains.
@@ -317,11 +318,17 @@ pub const Console = struct {
         alloc.free(allocation_ptr[0..allocation_len]);
     }
 
+    /// Lock-free check for whether buffered `emerg_wr` bytes need flushing before WFI.
+    pub fn hasBufferedTx(self: *const Console) bool {
+        return self.emerg_pending.load(.acquire);
+    }
+
     /// Flush any buffered `emerg_wr` bytes to the host output callback.
     pub fn flushTx(self: *Console) void {
         if (self.emerg_len == 0) return;
         const len = self.emerg_len;
         self.emerg_len = 0;
+        self.emerg_pending.store(false, .release);
         if (self.output) |output| {
             output.call(self.emerg_buf[0..len]);
         }
@@ -465,6 +472,8 @@ pub const Console = struct {
             self.emerg_len += 1;
             if (char == '\n' or self.emerg_len == EMERG_BUF_SIZE) {
                 self.flushTx();
+            } else if (!self.emerg_pending.load(.monotonic)) {
+                self.emerg_pending.store(true, .release);
             }
         }
     }

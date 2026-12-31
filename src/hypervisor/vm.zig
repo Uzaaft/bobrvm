@@ -71,6 +71,15 @@ pub const VM = struct {
 
     pub const Error = c.Error || Allocator.Error || std.posix.MMapError;
 
+    /// Query the maximum number of vCPUs supported by Apple Hypervisor.framework
+    /// on this host.
+    pub fn maxVcpuCount() c.Error!u32 {
+        var count: u32 = 0;
+        const ret = c.hv_vm_get_max_vcpu_count(&count);
+        try c.check(ret);
+        return count;
+    }
+
     /// Create a new VM.
     ///
     /// Only one VM can exist per process. Creating a second VM will fail.
@@ -448,4 +457,12 @@ test "VM sorted regions lookup handles RAM fast path, 1000 blobs, and overflow" 
     try std.testing.expect(vm.guestToHost(0x1_0000_0000 + 500 * 0x4000 + 4096) == null);
     try std.testing.expect(vm.getHostMemory(0x1_0000_0000 + 999 * 0x4000, 4096) != null);
     try std.testing.expect(vm.getHostMemory(0x1_0000_0000 + 999 * 0x4000 + 4000, 200) == null);
+}
+
+test "VM.maxVcpuCount returns a positive limit or Denied without entitlement" {
+    if (VM.maxVcpuCount()) |count| {
+        try std.testing.expect(count >= 1);
+    } else |err| {
+        try std.testing.expect(err == error.Denied or err == error.Unsupported);
+    }
 }

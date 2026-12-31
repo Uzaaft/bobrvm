@@ -86,6 +86,7 @@ pub const Uart = struct {
     // writes into line/chunk callbacks instead of 1 syscall or UI dispatch per byte.
     tx_buf: [TX_BUF_SIZE]u8 = undefined,
     tx_len: usize = 0,
+    tx_pending: std.atomic.Value(bool) = .init(false),
 
     /// Last IRQ level we reported, to avoid redundant callbacks.
     irq_level: bool = false,
@@ -102,12 +103,18 @@ pub const Uart = struct {
         self.output = output;
     }
 
+    /// Lock-free check for whether buffered TX bytes need flushing before WFI.
+    pub fn hasPendingTx(self: *const Uart) bool {
+        return self.tx_pending.load(.acquire);
+    }
+
     /// Flush any buffered TX bytes to the host output callback.
     /// Call on vCPU WFI/idle/shutdown so prompts without trailing '\n' appear promptly.
     pub fn flushTx(self: *Uart) void {
         if (self.tx_len == 0) return;
         const len = self.tx_len;
         self.tx_len = 0;
+        self.tx_pending.store(false, .release);
         if (self.output) |output| {
             output.call(self.tx_buf[0..len]);
         }
@@ -231,6 +238,8 @@ pub const Uart = struct {
                 self.tx_len += 1;
                 if (char == '\n' or self.tx_len == TX_BUF_SIZE) {
                     self.flushTx();
+                } else if (!self.tx_pending.load(.monotonic)) {
+                    self.tx_pending.store(true, .release);
                 }
             },
             Reg.UARTRSR => {}, // Clear errors (ignore)
@@ -322,9 +331,12 @@ test "Uart TX buffers bytes and flushes on newline, full buffer, and flushTx" {
     try std.testing.expectEqualStrings("hello\n", cap.data[0..cap.len]);
 
     // Prompt without newline stays buffered until flushTx().
+    try std.testing.expect(!uart.hasPendingTx());
     for ("login: ") |ch| uart.write(Reg.UARTDR, ch);
+    try std.testing.expect(uart.hasPendingTx());
     try std.testing.expectEqual(@as(usize, 1), cap.callbacks);
     uart.flushTx();
+    try std.testing.expect(!uart.hasPendingTx());
     try std.testing.expectEqual(@as(usize, 2), cap.callbacks);
     try std.testing.expectEqualStrings("hello\nlogin: ", cap.data[0..cap.len]);
 
