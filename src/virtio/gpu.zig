@@ -280,51 +280,92 @@ const BackingEntries = union(enum) {
     ) Allocator.Error!void {
         assert(count > 0);
         assert(bytes.len >= @as(usize, count) * @sizeOf(MemEntry));
-        if (count == 1) {
-            const entry = std.mem.bytesToValue(MemEntry, bytes[0..@sizeOf(MemEntry)]);
-            self.deinit(alloc);
-            self.* = .{ .single = entry };
-            return;
-        }
-        if (count == 2) {
-            const entries = std.mem.bytesToValue(
-                [2]MemEntry,
-                bytes[0 .. 2 * @sizeOf(MemEntry)],
-            );
-            self.deinit(alloc);
-            self.* = .{ .pair = entries };
-            return;
-        }
-        switch (self.*) {
-            .multiple => |*list| try fillList(list, alloc, bytes, count),
-            else => {
-                var list: std.ArrayListUnmanaged(MemEntry) = .empty;
-                errdefer list.deinit(alloc);
-                try fillList(&list, alloc, bytes, count);
-                self.deinit(alloc);
-                self.* = .{ .multiple = list };
-            },
-        }
-    }
 
-    fn fillList(
-        list: *std.ArrayListUnmanaged(MemEntry),
-        alloc: Allocator,
-        bytes: []const u8,
-        count: u32,
-    ) Allocator.Error!void {
-        assert(count > 1);
-        assert(bytes.len >= @as(usize, count) * @sizeOf(MemEntry));
-        try list.ensureTotalCapacity(alloc, count);
-        list.clearRetainingCapacity();
+        // Coalesce physically contiguous runs of guest backing pages into large
+        // extents so 1080p/4K 2D transfers copy in bulk instead of per-4KiB page.
+        var inline_runs: [2]MemEntry = undefined;
+        var inline_len: usize = 0;
+        var spill: ?std.ArrayListUnmanaged(MemEntry) = null;
+        errdefer if (spill) |*list| list.deinit(alloc);
+
+        // Reuse existing heap buffer if already `.multiple`.
+        const had_multiple = self.* == .multiple;
+        if (had_multiple) {
+            self.multiple.clearRetainingCapacity();
+        }
+
         var i: u32 = 0;
         while (i < count) : (i += 1) {
             const offset = @as(usize, i) * @sizeOf(MemEntry);
-            list.appendAssumeCapacity(std.mem.bytesToValue(
+            const entry = std.mem.bytesToValue(
                 MemEntry,
                 bytes[offset..][0..@sizeOf(MemEntry)],
-            ));
+            );
+            if (entry.length == 0) continue;
+
+            if (had_multiple) {
+                if (self.multiple.items.len > 0) {
+                    const last = &self.multiple.items[self.multiple.items.len - 1];
+                    if (canMergeEntries(last.*, entry)) {
+                        last.length += entry.length;
+                        continue;
+                    }
+                }
+                try self.multiple.append(alloc, entry);
+            } else if (spill) |*list| {
+                if (list.items.len > 0) {
+                    const last = &list.items[list.items.len - 1];
+                    if (canMergeEntries(last.*, entry)) {
+                        last.length += entry.length;
+                        continue;
+                    }
+                }
+                try list.append(alloc, entry);
+            } else {
+                if (inline_len > 0 and canMergeEntries(inline_runs[inline_len - 1], entry)) {
+                    inline_runs[inline_len - 1].length += entry.length;
+                    continue;
+                }
+                if (inline_len < inline_runs.len) {
+                    inline_runs[inline_len] = entry;
+                    inline_len += 1;
+                } else {
+                    var list: std.ArrayListUnmanaged(MemEntry) = .empty;
+                    errdefer list.deinit(alloc);
+                    try list.ensureTotalCapacity(alloc, @min(count, 64));
+                    list.appendAssumeCapacity(inline_runs[0]);
+                    list.appendAssumeCapacity(inline_runs[1]);
+                    try list.append(alloc, entry);
+                    spill = list;
+                }
+            }
         }
+
+        if (had_multiple) {
+            if (self.multiple.items.len == 0) {
+                self.deinit(alloc);
+            }
+            return;
+        }
+        if (spill) |list| {
+            self.deinit(alloc);
+            self.* = .{ .multiple = list };
+            return;
+        }
+        self.deinit(alloc);
+        switch (inline_len) {
+            0 => self.* = .empty,
+            1 => self.* = .{ .single = inline_runs[0] },
+            2 => self.* = .{ .pair = inline_runs },
+            else => unreachable,
+        }
+    }
+
+    fn canMergeEntries(prev: MemEntry, next: MemEntry) bool {
+        const end = std.math.add(u64, prev.addr, prev.length) catch return false;
+        if (end != next.addr) return false;
+        _ = std.math.add(u32, prev.length, next.length) catch return false;
+        return true;
     }
 };
 
@@ -2535,6 +2576,7 @@ pub const Gpu = struct {
         }
 
         const stride = res.stride();
+        if (r.width == 0 or r.height == 0) return .resp_ok_nodata;
 
         // Fast path: a full-width rect is contiguous in both the guest
         // backing and host_data, so the whole region is one copy instead
@@ -2543,6 +2585,17 @@ pub const Gpu = struct {
             const block_off = @as(u64, r.y) * stride;
             const block_len = @as(usize, r.height) * stride;
             const dst = res.host_data[@intCast(block_off)..][0..block_len];
+            if (entries.len == 1) {
+                const entry = entries[0];
+                const end_off = std.math.add(u64, cmd.offset, block_len) catch
+                    return .resp_err_unspec;
+                if (end_off > entry.length) return .resp_err_unspec;
+                const addr = std.math.add(u64, entry.addr, cmd.offset) catch
+                    return .resp_err_unspec;
+                const src = ring.get(get_mem, addr, block_len) orelse return .resp_err_unspec;
+                @memcpy(dst, src);
+                return .resp_ok_nodata;
+            }
             if (!copyFromBacking(entries, cmd.offset, dst, get_mem)) {
                 return .resp_err_unspec;
             }
@@ -2551,6 +2604,27 @@ pub const Gpu = struct {
 
         // General case: partial-width rect, copy row by row.
         const row_bytes = @as(usize, r.width) * Resource2D.BYTES_PER_PIXEL;
+        // Single-extent fast path: resolve the guest RAM span once instead of
+        // per-row getHostMemory lookups.
+        if (entries.len == 1) {
+            const entry = entries[0];
+            const span_u64 = @as(u64, r.height - 1) * stride + row_bytes;
+            const end_off = std.math.add(u64, cmd.offset, span_u64) catch return .resp_err_unspec;
+            if (end_off <= entry.length and span_u64 <= std.math.maxInt(usize)) {
+                const addr = std.math.add(u64, entry.addr, cmd.offset) catch
+                    return .resp_err_unspec;
+                const src = ring.get(get_mem, addr, @intCast(span_u64)) orelse
+                    return .resp_err_unspec;
+                var row: u32 = 0;
+                while (row < r.height) : (row += 1) {
+                    const line_off = @as(usize, r.y + row) * stride +
+                        @as(usize, r.x) * Resource2D.BYTES_PER_PIXEL;
+                    const src_off = @as(usize, row) * stride;
+                    @memcpy(res.host_data[line_off..][0..row_bytes], src[src_off..][0..row_bytes]);
+                }
+                return .resp_ok_nodata;
+            }
+        }
         const row_advance = @as(u64, stride) - row_bytes;
         var backing = BackingReader.init(entries, cmd.offset) orelse
             return .resp_err_unspec;
@@ -4615,4 +4689,23 @@ test "async Venus fence retirement completes used ring entries and signals IRQ" 
     const id1 = std.mem.readInt(u32, Harness.mem[0x80C..0x810], .little);
     try testing.expectEqual(@as(u32, 0), id0);
     try testing.expectEqual(@as(u32, 1), id1);
+}
+
+test "BackingEntries coalesces physically contiguous pages inline without heap allocation" {
+    var backing: BackingEntries = .empty;
+    var counted = testing.FailingAllocator.init(testing.allocator, .{});
+    defer backing.deinit(counted.allocator());
+
+    // Four contiguous 4 KiB pages should collapse into a single inline extent.
+    const contiguous = [_]MemEntry{
+        .{ .addr = 0x10000, .length = 4096 },
+        .{ .addr = 0x11000, .length = 4096 },
+        .{ .addr = 0x12000, .length = 4096 },
+        .{ .addr = 0x13000, .length = 4096 },
+    };
+    try backing.replace(counted.allocator(), std.mem.asBytes(&contiguous), contiguous.len);
+    try testing.expectEqual(@as(usize, 0), counted.allocations);
+    try testing.expectEqual(@as(usize, 1), backing.items().len);
+    try testing.expectEqual(@as(u64, 0x10000), backing.items()[0].addr);
+    try testing.expectEqual(@as(u32, 16384), backing.items()[0].length);
 }

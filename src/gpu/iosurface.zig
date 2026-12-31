@@ -177,6 +177,18 @@ pub fn baseAddressOf(ref: Ref) ?[*]u8 {
     return IOSurfaceGetBaseAddress(ref);
 }
 
+/// Row stride in bytes of a surface identified by its ref.
+pub fn bytesPerRowOf(ref: Ref) usize {
+    if (builtin.os.tag != .macos) return 0;
+    return IOSurfaceGetBytesPerRow(ref);
+}
+
+/// Total allocated byte size of a surface identified by its ref.
+pub fn allocSizeOf(ref: Ref) usize {
+    if (builtin.os.tag != .macos) return 0;
+    return IOSurfaceGetAllocSize(ref);
+}
+
 /// Retain an `IOSurfaceRef` so it stays alive after releasing a shared lock.
 pub fn retainRef(ref: Ref) void {
     if (builtin.os.tag != .macos) return;

@@ -50,7 +50,8 @@ pub fn Reader(comptime Entry: type) type {
                 const src = ring.get(get_mem, address, copied) orelse return false;
                 @memcpy(remaining[0..copied], src[0..copied]);
                 remaining = remaining[copied..];
-                if (!self.skip(copied)) return false;
+                self.entry_offset += @intCast(copied);
+                if (self.entry_offset == entry.length) self.nextEntry();
             }
             return true;
         }

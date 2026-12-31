@@ -4,7 +4,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const assert = @import("../quirks.zig").inlineAssert;
 const metal = @import("../gpu/metal.zig");
-const iosurface = @import("../gpu/iosurface.zig");
 const global = @import("../global.zig");
 
 const log = std.log.scoped(.renderer);
@@ -551,23 +550,16 @@ pub const RenderThread = struct {
                     .full_height = if (scan.full_height != 0) scan.full_height else scan.height,
                 };
                 const generation = scan.generation;
-                const retained_surface = scan.surface;
+                const swap_slot = self.frame_renderer.prepareScanoutSnapshot(
+                    width,
+                    height,
+                    src_rect,
+                    scan.data,
+                    scan.surface,
+                    generation,
+                );
 
-                var fb_ready = true;
-                if (retained_surface) |surf| {
-                    // Retain the IOSurface so it stays alive after we release
-                    // scanout_mutex — even if the guest unrefs it concurrently.
-                    iosurface.retainRef(surf);
-                } else {
-                    fb_ready = self.frame_renderer.prepareFallbackFramebuffer(
-                        scan.data,
-                        src_rect.full_width,
-                        src_rect.full_height,
-                        generation,
-                    );
-                }
-
-                const cursor_placement: ?metal.CursorPlacement = if (fb_ready) blk: {
+                const cursor_placement: ?metal.CursorPlacement = if (swap_slot != null) blk: {
                     const cur = scan.cursor orelse break :blk null;
                     break :blk self.frame_renderer.prepareCursorTexture(.{
                         .data = cur.data,
@@ -584,16 +576,17 @@ pub const RenderThread = struct {
                 // Release scanout_mutex BEFORE nextDrawable() / cursor shader
                 // compilation / Metal encoding so CoreAnimation vsync waits
                 // never block guest virtio-gpu commands on the vCPU thread.
+                // Pixels were snapshotted into a private swapchain slot above,
+                // so subsequent guest writes cannot tear the in-flight blit.
                 if (self.scanout_unlock) |unlock_fn| unlock_fn(self.scanout_userdata);
-                defer if (retained_surface) |surf| iosurface.releaseRef(surf);
 
-                if (!fb_ready or width == 0 or height == 0) return;
+                const slot_idx = swap_slot orelse return;
+                if (width == 0 or height == 0) return;
 
-                const ok = self.frame_renderer.presentPrepared(
+                const ok = self.frame_renderer.presentSwapSlot(
+                    slot_idx,
                     width,
                     height,
-                    src_rect,
-                    retained_surface,
                     cursor_placement,
                 );
                 if (ok) {

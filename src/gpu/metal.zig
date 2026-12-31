@@ -1185,11 +1185,101 @@ const cursor_shader_source =
     \\}
 ;
 
+/// Double-buffered IOSurface / MTLTexture present slot owned by FrameRenderer.
+/// Snapshotting the visible scanout rect into the back slot while holding
+/// `scanout_mutex` decouples guest writes from the in-flight Metal blit so
+/// frames never tear, without calling waitUntilCompleted() on the current frame.
+const SwapSlot = struct {
+    surface: ?iosurface.IOSurface = null,
+    texture: ?Texture = null,
+    width: u32 = 0,
+    height: u32 = 0,
+    in_flight_cmd: ?CommandBuffer = null,
+
+    fn isComplete(self: *const SwapSlot) bool {
+        const cmd = self.in_flight_cmd orelse return true;
+        const st = cmd.status();
+        return st == .completed or st == .@"error";
+    }
+
+    fn waitReady(self: *SwapSlot) void {
+        if (self.in_flight_cmd) |cmd| {
+            const st = cmd.status();
+            if (st != .completed and st != .@"error") {
+                cmd.waitUntilCompleted();
+            }
+            cmd.release();
+            self.in_flight_cmd = null;
+        }
+    }
+
+    fn ensure(self: *SwapSlot, device: Device, width: u32, height: u32) bool {
+        if (width == 0 or height == 0 or width > MAX_TEXTURE_DIM or height > MAX_TEXTURE_DIM) {
+            return false;
+        }
+        if (self.texture != null and self.width == width and self.height == height) return true;
+        self.deinit();
+
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+
+        if (iosurface.IOSurface.createBGRA(width, height)) |surf| {
+            if (device.newTextureFromIOSurface(
+                .bgra8Unorm,
+                width,
+                height,
+                surf.ref,
+                MTLTextureUsage.shader_read,
+            )) |tex| {
+                self.surface = surf;
+                self.texture = tex;
+                self.width = width;
+                self.height = height;
+                return true;
+            }
+            surf.release();
+        }
+
+        const tex = createTexture2D(device, .bgra8Unorm, width, height) orelse return false;
+        self.texture = tex;
+        self.width = width;
+        self.height = height;
+        return true;
+    }
+
+    fn deinit(self: *SwapSlot) void {
+        self.waitReady();
+        if (self.texture) |tex| {
+            tex.release();
+            self.texture = null;
+        }
+        if (self.surface) |surf| {
+            surf.release();
+            self.surface = null;
+        }
+        self.width = 0;
+        self.height = 0;
+    }
+};
+
 /// Frame renderer for encoding Metal commands.
 pub const FrameRenderer = struct {
+    pub const SWAPCHAIN_LEN: usize = 2;
+
     device: Device,
     queue: CommandQueue,
     layer: MetalLayer,
+
+    /// Double-buffered present swapchain eliminating the single-buffered
+    /// IOSurface race between guest writes and in-flight Metal blits.
+    swap_slots: [SWAPCHAIN_LEN]SwapSlot = .{ .{}, .{} },
+    swap_index: usize = 0,
+    swap_valid: bool = false,
+    swap_last_gen: ?u64 = null,
+    swap_last_w: u32 = 0,
+    swap_last_h: u32 = 0,
+    swap_last_src_x: u32 = 0,
+    swap_last_src_y: u32 = 0,
 
     /// Cached staging texture for the fallback (copying) framebuffer path.
     fb_texture: ?Texture = null,
@@ -1232,6 +1322,9 @@ pub const FrameRenderer = struct {
     }
 
     pub fn deinit(self: *FrameRenderer) void {
+        for (&self.swap_slots) |*slot| slot.deinit();
+        self.swap_valid = false;
+        self.swap_last_gen = null;
         if (self.fb_texture) |tex| tex.release();
         self.fb_texture = null;
         self.fb_last_gen = null;
@@ -1432,6 +1525,166 @@ pub const FrameRenderer = struct {
             .x = cur.x,
             .y = cur.y,
         };
+    }
+
+    /// Snapshot the visible scanout rectangle into a free slot of the
+    /// double-buffered swapchain while the caller holds `scanout_mutex`.
+    /// Returns the slot index to pass to `presentSwapSlot()` outside the lock.
+    /// Reuses the current slot with zero copy on cursor-only redraws when
+    /// `fb_generation` and geometry are unchanged.
+    pub fn prepareScanoutSnapshot(
+        self: *FrameRenderer,
+        width: u32,
+        height: u32,
+        src_rect: SrcRect,
+        data: []const u8,
+        surface: ?*anyopaque,
+        fb_generation: u64,
+    ) ?usize {
+        if (width == 0 or height == 0) return null;
+        const right = std.math.add(u32, src_rect.x, width) catch return null;
+        const bottom = std.math.add(u32, src_rect.y, height) catch return null;
+        if (right > src_rect.full_width or bottom > src_rect.full_height) return null;
+
+        // Cursor-only redraw: reuse the already-snapshotted slot with zero copy.
+        if (self.swap_valid and
+            self.swap_last_gen == fb_generation and
+            self.swap_last_w == width and
+            self.swap_last_h == height and
+            self.swap_last_src_x == src_rect.x and
+            self.swap_last_src_y == src_rect.y and
+            self.swap_slots[self.swap_index].texture != null)
+        {
+            return self.swap_index;
+        }
+
+        // Resolve source memory slice + row stride.
+        var src_ptr: [*]const u8 = undefined;
+        var src_bpr: usize = 0;
+        var src_len: usize = 0;
+        if (surface) |surf| {
+            const base = iosurface.baseAddressOf(surf) orelse return null;
+            const bpr = iosurface.bytesPerRowOf(surf);
+            const alloc_sz = iosurface.allocSizeOf(surf);
+            if (bpr < @as(usize, src_rect.full_width) * 4 or alloc_sz == 0) return null;
+            src_ptr = base;
+            src_bpr = bpr;
+            src_len = alloc_sz;
+        } else {
+            const bpr = std.math.mul(usize, @as(usize, src_rect.full_width), 4) catch return null;
+            const needed = std.math.mul(usize, bpr, @as(usize, src_rect.full_height)) catch return null;
+            if (data.len < needed) return null;
+            src_ptr = data.ptr;
+            src_bpr = bpr;
+            src_len = data.len;
+        }
+
+        const dst_bpr = std.math.mul(usize, @as(usize, width), 4) catch return null;
+        const src_start_y = std.math.mul(usize, @as(usize, src_rect.y), src_bpr) catch return null;
+        const src_start_x = std.math.mul(usize, @as(usize, src_rect.x), 4) catch return null;
+        const src_origin_off = std.math.add(usize, src_start_y, src_start_x) catch return null;
+        const span_rows = std.math.mul(usize, @as(usize, height - 1), src_bpr) catch return null;
+        const src_end_off = std.math.add(
+            usize,
+            src_origin_off,
+            std.math.add(usize, span_rows, dst_bpr) catch return null,
+        ) catch return null;
+        if (src_end_off > src_len) return null;
+
+        // Pick the alternate slot; if it is still busy on GPU, prefer an idle
+        // slot or wait ONLY on the older slot (never on the just-submitted one).
+        var next_idx = (self.swap_index + 1) % SWAPCHAIN_LEN;
+        if (!self.swap_slots[next_idx].isComplete() and self.swap_slots[self.swap_index].isComplete()) {
+            next_idx = self.swap_index;
+        }
+        const slot = &self.swap_slots[next_idx];
+        slot.waitReady();
+
+        if (!slot.ensure(self.device, width, height)) return null;
+
+        if (slot.surface) |dst_surf| {
+            const dst_total = std.math.mul(usize, dst_bpr, @as(usize, height)) catch return null;
+            const dst = dst_surf.pixels(dst_total);
+            if (src_bpr == dst_bpr and src_rect.x == 0) {
+                @memcpy(dst, src_ptr[src_origin_off..][0..dst_total]);
+            } else {
+                var row: usize = 0;
+                while (row < height) : (row += 1) {
+                    const s_off = src_origin_off + row * src_bpr;
+                    const d_off = row * dst_bpr;
+                    @memcpy(dst[d_off..][0..dst_bpr], src_ptr[s_off..][0..dst_bpr]);
+                }
+            }
+        } else {
+            slot.texture.?.replaceRegion(
+                .{ .size = .{ .width = width, .height = height } },
+                0,
+                src_ptr + src_origin_off,
+                src_bpr,
+            );
+        }
+
+        self.swap_index = next_idx;
+        self.swap_valid = true;
+        self.swap_last_gen = fb_generation;
+        self.swap_last_w = width;
+        self.swap_last_h = height;
+        self.swap_last_src_x = src_rect.x;
+        self.swap_last_src_y = src_rect.y;
+        return next_idx;
+    }
+
+    /// Present a snapshotted double-buffered swapchain slot completely OUTSIDE
+    /// `scanout_mutex`. Retains the committed command buffer on the slot so
+    /// the slot cannot be overwritten until the GPU blit completes, without
+    /// blocking the current frame with waitUntilCompleted().
+    pub fn presentSwapSlot(
+        self: *FrameRenderer,
+        slot_idx: usize,
+        width: u32,
+        height: u32,
+        cursor: ?CursorPlacement,
+    ) bool {
+        assert(slot_idx < SWAPCHAIN_LEN);
+        assert(width > 0 and height > 0);
+
+        const slot = &self.swap_slots[slot_idx];
+        const src_texture = slot.texture orelse return false;
+        if (slot.width < width or slot.height < height) return false;
+
+        const pool = objc_autoreleasePoolPush();
+        defer objc_autoreleasePoolPop(pool);
+
+        const ds = self.layer.drawableSize();
+        if (ds.width != @as(f64, @floatFromInt(width)) or ds.height != @as(f64, @floatFromInt(height))) {
+            self.layer.setDrawableSize(@floatFromInt(width), @floatFromInt(height));
+        }
+
+        const drawable = self.layer.nextDrawable() orelse return false;
+        const dst_texture = drawable.texture() orelse return false;
+        const cmd_buffer = self.queue.commandBuffer() orelse return false;
+        const blit = cmd_buffer.blitCommandEncoder() orelse return false;
+
+        blit.copyTexture(
+            src_texture.ptr,
+            .{ .x = 0, .y = 0 },
+            .{ .width = width, .height = height },
+            dst_texture,
+            .{},
+        );
+        blit.endEncoding();
+
+        if (cursor) |cur| {
+            self.drawPreparedCursor(cmd_buffer, dst_texture, cur, width, height);
+        }
+
+        cmd_buffer.presentDrawable(drawable);
+        cmd_buffer.retain();
+        cmd_buffer.commit();
+
+        if (slot.in_flight_cmd) |prev| prev.release();
+        slot.in_flight_cmd = cmd_buffer;
+        return true;
     }
 
     /// Present a previously prepared framebuffer (either a caller-retained
@@ -1771,4 +2024,47 @@ test "FrameRenderer.prepareFallbackFramebuffer rejects overflowing dimensions" {
     try std.testing.expect(!fr.prepareFallbackFramebuffer(&dummy, 0x8000_0000, 0x8000_0000, 1));
     try std.testing.expect(!fr.prepareFallbackFramebuffer(&dummy, 0xFFFF_FFFF, 0xFFFF_FFFF, 2));
     try std.testing.expect(fr.fb_texture == null);
+}
+
+test "FrameRenderer double-buffered swapchain isolates consecutive frames and reuses cursor-only gen" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const device = Device.createSystemDefault() orelse return error.SkipZigTest;
+    defer releaseObj(device.ptr);
+    const queue = device.newCommandQueue() orelse return error.SkipZigTest;
+    defer releaseObj(queue.ptr);
+
+    var fr = FrameRenderer.init(device.ptr, device.ptr, queue.ptr);
+    defer fr.deinit();
+
+    const w: u32 = 8;
+    const h: u32 = 4;
+    const surf = iosurface.IOSurface.createBGRA(w, h) orelse return error.SkipZigTest;
+    defer surf.release();
+
+    const live = surf.pixels(w * h * 4);
+    @memset(live, 0x22);
+
+    const rect = FrameRenderer.SrcRect{ .x = 0, .y = 0, .full_width = w, .full_height = h };
+    const slot0 = fr.prepareScanoutSnapshot(w, h, rect, &.{}, surf.ref, 1) orelse
+        return error.TestUnexpectedResult;
+
+    // Guest immediately overwrites the live IOSurface for frame 2; slot0 must
+    // still contain frame 1 untouched (zero tearing).
+    @memset(live, 0x99);
+    var out0: [w * h * 4]u8 = @splat(0);
+    fr.swap_slots[slot0].texture.?.getBytes(&out0, w * 4, .{ .size = .{ .width = w, .height = h } }, 0);
+    try std.testing.expectEqual(@as(u8, 0x22), out0[0]);
+
+    // Cursor-only redraw (same generation 1) reuses slot0 without copying live (0x99).
+    const same_slot = fr.prepareScanoutSnapshot(w, h, rect, &.{}, surf.ref, 1) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expectEqual(slot0, same_slot);
+
+    // Next generation 2 snapshots into the alternate slot (slot1 != slot0).
+    const slot1 = fr.prepareScanoutSnapshot(w, h, rect, &.{}, surf.ref, 2) orelse
+        return error.TestUnexpectedResult;
+    try std.testing.expect(slot1 != slot0);
+    var out1: [w * h * 4]u8 = @splat(0);
+    fr.swap_slots[slot1].texture.?.getBytes(&out1, w * 4, .{ .size = .{ .width = w, .height = h } }, 0);
+    try std.testing.expectEqual(@as(u8, 0x99), out1[0]);
 }
