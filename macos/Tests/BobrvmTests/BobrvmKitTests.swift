@@ -1,4 +1,6 @@
 import Combine
+import Compression
+import CryptoKit
 import XCTest
 
 @testable import Bobrvm
@@ -867,6 +869,244 @@ final class BobrvmKitTests: XCTestCase {
 
         let filtered = VMSurfaceView.regularFileURLs(from: [dir, file, missing])
         XCTAssertEqual(filtered, [file])
+    }
+
+    func testMultiDistroCatalogCoversOfficialARM64ImagesAndHTTPS() {
+        let required: [OSProvisionPreset] = [
+            .ubuntuARM64,
+            .ubuntuLatestARM64,
+            .fedoraARM64,
+            .debianTrixieARM64,
+            .debianARM64,
+            .archARM64,
+            .nixosARM64,
+            .alpineAgentOS,
+            .openSUSETumbleweedARM64,
+        ]
+        for preset in required {
+            XCTAssertTrue(OSProvisionPreset.linuxPresets.contains(preset))
+            XCTAssertEqual(preset.guestSystem, .linux)
+            if let cloudURL = preset.cloudImageURL {
+                XCTAssertEqual(cloudURL.scheme, "https")
+            }
+            if let isoURL = preset.downloadURL(edition: .desktop) {
+                XCTAssertEqual(isoURL.scheme, "https")
+            }
+        }
+        XCTAssertTrue(OSProvisionPreset.ubuntuLatestARM64.mesaOpenGL43Ready)
+        XCTAssertTrue(OSProvisionPreset.fedoraARM64.mesaOpenGL43Ready)
+        XCTAssertTrue(OSProvisionPreset.openSUSETumbleweedARM64.mesaOpenGL43Ready)
+        XCTAssertTrue(OSProvisionPreset.ubuntuARM64.supportsExpressCloud)
+        XCTAssertTrue(OSProvisionPreset.alpineAgentOS.supportsExpressCloud)
+        XCTAssertEqual(OSProvisionPreset.ubuntuARM64.defaultProvisionMode, .expressCloud)
+        XCTAssertEqual(OSProvisionPreset.nixosARM64.defaultProvisionMode, .installerISO)
+    }
+
+    func testChecksumManifestParserAndSHA256Verification() throws {
+        let digestA = String(repeating: "a", count: 64)
+        let digestB = String(repeating: "b", count: 64)
+        let gnu = "\(digestA) *ubuntu-24.04-server-cloudimg-arm64.img\n\(digestB)  other.img\n"
+        XCTAssertEqual(
+            ChecksumManifestParser.parse(
+                manifest: gnu,
+                filename: "ubuntu-24.04-server-cloudimg-arm64.img",
+                algorithm: .sha256
+            ),
+            digestA
+        )
+
+        let fedora = "SHA256 (Fedora-Cloud-Base-Generic-42-1.1.aarch64.qcow2) = \(digestB)\n"
+        XCTAssertEqual(
+            ChecksumManifestParser.parse(
+                manifest: fedora,
+                filename: "Fedora-Cloud-Base-Generic-42-1.1.aarch64.qcow2",
+                algorithm: .sha256
+            ),
+            digestB
+        )
+
+        let tmpURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bobrvm-sha-test-\(UUID().uuidString).bin")
+        let payload = Data("bobrvm checksum test".utf8)
+        try payload.write(to: tmpURL)
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        let expected = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+        XCTAssertNoThrow(
+            try ChecksumManifestParser.verifyFile(at: tmpURL, expectedHex: expected, algorithm: .sha256)
+        )
+        XCTAssertThrowsError(
+            try ChecksumManifestParser.verifyFile(at: tmpURL, expectedHex: digestA, algorithm: .sha256)
+        )
+    }
+
+    func testQCOW2ConverterHandlesUncompressedSparseAndCompressedClusters() throws {
+        let clusterBits: UInt32 = 12 // 4096 bytes
+        let clusterSize = 4096
+        let virtualSize: UInt64 = UInt64(4 * clusterSize)
+
+        var patternA = [UInt8](repeating: 0, count: clusterSize)
+        var patternB = [UInt8](repeating: 0, count: clusterSize)
+        for i in 0..<clusterSize {
+            patternA[i] = UInt8((i * 7 + 13) & 0xFF)
+            patternB[i] = UInt8((i / 32) ^ 0x5A)
+        }
+
+        var compDest = [UInt8](repeating: 0, count: clusterSize * 2)
+        let compLen = compDest.withUnsafeMutableBufferPointer { dst in
+            patternB.withUnsafeBufferPointer { src in
+                compression_encode_buffer(
+                    dst.baseAddress!,
+                    dst.count,
+                    src.baseAddress!,
+                    clusterSize,
+                    nil,
+                    COMPRESSION_ZLIB
+                )
+            }
+        }
+        XCTAssertGreaterThan(compLen, 0)
+        let compressedB = Array(compDest.prefix(compLen))
+
+        let compOffset = 0x4000 + 111
+        let totalLen = ((compOffset + compressedB.count + 511) / 512) * 512
+        var img = [UInt8](repeating: 0, count: totalLen)
+
+        func putBE32(_ off: Int, _ v: UInt32) {
+            img[off] = UInt8((v >> 24) & 0xFF)
+            img[off + 1] = UInt8((v >> 16) & 0xFF)
+            img[off + 2] = UInt8((v >> 8) & 0xFF)
+            img[off + 3] = UInt8(v & 0xFF)
+        }
+        func putBE64(_ off: Int, _ v: UInt64) {
+            putBE32(off, UInt32(v >> 32))
+            putBE32(off + 4, UInt32(v & 0xFFFF_FFFF))
+        }
+
+        img[0] = 0x51; img[1] = 0x46; img[2] = 0x49; img[3] = 0xFB
+        putBE32(4, 3)
+        putBE32(20, clusterBits)
+        putBE64(24, virtualSize)
+        putBE32(36, 1)
+        putBE64(40, 0x1000)
+        putBE32(96, 4)
+        putBE32(100, 104)
+
+        putBE64(0x1000, 0x2000 | (UInt64(1) << 63))
+        putBE64(0x2000, 0x3000 | (UInt64(1) << 63))
+        putBE64(0x2008, 0)
+        putBE64(0x2010, 1) // explicit zero flag
+        let csizeShift = UInt64(62 - (Int(clusterBits) - 8))
+        let additionalSectors = UInt64(((compOffset + compressedB.count - 1) >> 9) - (compOffset >> 9))
+        putBE64(0x2018, (UInt64(1) << 62) | (additionalSectors << csizeShift) | UInt64(compOffset))
+
+        img.replaceSubrange(0x3000..<(0x3000 + clusterSize), with: patternA)
+        img.replaceSubrange(compOffset..<(compOffset + compressedB.count), with: compressedB)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bobrvm-qcow2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let qcowURL = tmpDir.appendingPathComponent("in.qcow2")
+        let rawURL = tmpDir.appendingPathComponent("out.raw")
+        try Data(img).write(to: qcowURL)
+
+        XCTAssertTrue(QCOW2Converter.isQCOW2File(at: qcowURL))
+        try QCOW2Converter.convertToRawSync(from: qcowURL, to: rawURL, minSizeBytes: 32768)
+        XCTAssertFalse(QCOW2Converter.isQCOW2File(at: rawURL))
+
+        let out = Array(try Data(contentsOf: rawURL))
+        XCTAssertEqual(out.count, 32768)
+        XCTAssertEqual(Array(out[0..<clusterSize]), patternA)
+        XCTAssertTrue(out[clusterSize..<(3 * clusterSize)].allSatisfy { $0 == 0 })
+        XCTAssertEqual(Array(out[(3 * clusterSize)..<(4 * clusterSize)]), patternB)
+        XCTAssertTrue(out[(4 * clusterSize)...].allSatisfy { $0 == 0 })
+    }
+
+    func testLinuxCloudInitBuilderGeneratesEscapedYAMLAndValidCidataISO() throws {
+        let cfg = LinuxCloudInitConfig(
+            instanceID: "bobrvm-test",
+            hostname: "Dev Ubuntu!",
+            username: "Alice",
+            password: "p'ass\nword",
+            sshAuthorizedKeys: ["ssh-ed25519 AAAATEST alice@mac"],
+            enableSharedFolder: true,
+            installGuestTools: true,
+            enableVenusShim: true
+        )
+        let userData = LinuxCloudInitBuilder.generateUserData(config: cfg)
+        XCTAssertTrue(userData.hasPrefix("#cloud-config\n"))
+        XCTAssertTrue(userData.contains("name: 'alice'"))
+        XCTAssertTrue(userData.contains("'alice:p''assword'"))
+        XCTAssertTrue(userData.contains("ssh-ed25519 AAAATEST alice@mac"))
+        XCTAssertTrue(userData.contains("--venus-shim"))
+
+        let iso = try LinuxCloudInitBuilder.buildCloudInitISOData(config: cfg)
+        XCTAssertEqual(iso.count % 2048, 0)
+        let pvdStart = 16 * 2048
+        XCTAssertEqual(iso[pvdStart], 0x01)
+        XCTAssertEqual(String(decoding: iso[(pvdStart + 1)..<(pvdStart + 6)], as: UTF8.self), "CD001")
+        let label = String(decoding: iso[(pvdStart + 40)..<(pvdStart + 72)], as: UTF8.self)
+            .trimmingCharacters(in: .whitespaces)
+        XCTAssertEqual(label, "cidata")
+    }
+
+    func testSmartNetworkingDefaultAndTerminalWindowRouting() {
+        XCTAssertFalse(CreateVMView.defaultSharedNetworking(helperCurrent: false))
+        XCTAssertTrue(CreateVMView.defaultSharedNetworking(helperCurrent: true))
+        XCTAssertEqual(CreateVMView.preferredWindowID(isTerminalOnly: true), "vm-console")
+        XCTAssertEqual(CreateVMView.preferredWindowID(isTerminalOnly: false), "vm-display")
+    }
+
+    @MainActor
+    func testDeleteVMRemovesManagedDiskAndVarsButPreservesExternalDisk() async throws {
+        let app = try App()
+        let manager = VMManager()
+        manager.app = app
+        let fm = FileManager.default
+        try fm.createDirectory(at: DiskManager.appSupportDir, withIntermediateDirectories: true)
+
+        let managedDisk = DiskManager.appSupportDir.appendingPathComponent(
+            "test-delete-\(UUID().uuidString).raw"
+        )
+        let managedVars = DiskManager.appSupportDir.appendingPathComponent(
+            "test-delete-\(UUID().uuidString)_vars.fd"
+        )
+        try Data([1, 2, 3, 4]).write(to: managedDisk)
+        try Data([5, 6, 7, 8]).write(to: managedVars)
+        defer {
+            try? fm.removeItem(at: managedDisk)
+            try? fm.removeItem(at: managedVars)
+        }
+
+        let managedConfig = VMConfig(
+            varsPath: managedVars.path,
+            diskPath: managedDisk.path
+        )
+        let managedVM = VMInstance(name: "ManagedDeleteTest", config: managedConfig, app: app)
+        manager.vms.append(managedVM)
+
+        await manager.deleteVM(managedVM, deleteDiskFiles: true)
+        XCTAssertFalse(fm.fileExists(atPath: managedDisk.path))
+        XCTAssertFalse(fm.fileExists(atPath: managedVars.path))
+
+        // External disk outside Bobrvm appSupportDir must NEVER be deleted.
+        let externalDisk = fm.temporaryDirectory.appendingPathComponent(
+            "external-disk-\(UUID().uuidString).raw"
+        )
+        try Data([9, 9]).write(to: externalDisk)
+        defer { try? fm.removeItem(at: externalDisk) }
+        XCTAssertFalse(VMManager.isManagedVMArtifactPath(externalDisk.path))
+
+        let externalVM = VMInstance(
+            name: "ExternalDeleteTest",
+            config: VMConfig(diskPath: externalDisk.path),
+            app: app
+        )
+        manager.vms.append(externalVM)
+        await manager.deleteVM(externalVM, deleteDiskFiles: true)
+        XCTAssertTrue(fm.fileExists(atPath: externalDisk.path))
     }
 }
 
