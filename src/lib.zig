@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 pub const agent = @import("agent/main.zig");
+pub const audio = @import("audio/coreaudio.zig");
 pub const auth = @import("auth/main.zig");
 pub const apprt = @import("apprt/main.zig");
 pub const config = @import("config.zig");

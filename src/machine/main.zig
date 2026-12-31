@@ -33,6 +33,7 @@ const SharedNetwork = @import("../net/shared.zig");
 const pci = @import("../pci/main.zig");
 const dtb = @import("dtb.zig");
 const agent = @import("../agent/main.zig");
+const CoreAudio = @import("../audio/coreaudio.zig");
 pub const snapshot = @import("snapshot.zig");
 pub const GuestToolsStatus = agent.native.Status;
 pub const KeyAction = virtio.input.KeyAction;
@@ -539,6 +540,7 @@ pub const Machine = struct {
     /// Virtio sound device (opt-in, in the slot after the balloon).
     snd: ?*virtio.Snd = null,
     snd_slot: u8 = 0,
+    audio: ?*CoreAudio = null,
 
     /// Virtio 9p shared folder (present with config.shared_dir).
     p9: ?*virtio.P9 = null,
@@ -784,6 +786,12 @@ pub const Machine = struct {
         if (self.balloon) |balloon_dev| {
             balloon_dev.deinit();
             self.balloon = null;
+        }
+
+        if (self.audio) |audio_dev| {
+            if (self.snd) |snd_dev| snd_dev.setSink(.{});
+            audio_dev.destroy();
+            self.audio = null;
         }
 
         if (self.snd) |snd_dev| {
@@ -4119,6 +4127,14 @@ pub const Machine = struct {
         if (self.config.enable_snd) {
             self.snd_slot = self.balloon_slot + 1;
             self.snd = try virtio.Snd.init(self.alloc);
+            if (comptime builtin.os.tag == .macos) {
+                if (CoreAudio.create(self.alloc)) |audio_dev| {
+                    self.audio = audio_dev;
+                    self.snd.?.setSink(audio_dev.playbackSink());
+                } else |err| {
+                    log.warn("CoreAudio playback unavailable, using silent sink: {}", .{err});
+                }
+            }
             self.registerVirtioMmioDevice(
                 self.snd_slot,
                 .{ .snd = self.snd.? },

@@ -288,6 +288,7 @@ pub fn build(b: *std.Build) !void {
         root_module.linkFramework("CoreFoundation", .{});
         root_module.linkFramework("Foundation", .{});
         root_module.linkFramework("AppKit", .{});
+        root_module.linkFramework("AudioToolbox", .{});
         root_module.linkFramework("Virtualization", .{});
         root_module.linkSystemLibrary("objc", .{});
 
@@ -342,6 +343,7 @@ pub fn build(b: *std.Build) !void {
         cli_module.linkFramework("CoreFoundation", .{});
         cli_module.linkFramework("Foundation", .{});
         cli_module.linkFramework("AppKit", .{});
+        cli_module.linkFramework("AudioToolbox", .{});
         cli_module.linkFramework("Virtualization", .{});
         cli_module.linkSystemLibrary("objc", .{});
         cli_module.linkSystemLibrary("proc", .{});
@@ -561,6 +563,7 @@ pub fn build(b: *std.Build) !void {
         test_module.linkFramework("CoreFoundation", .{});
         test_module.linkFramework("Foundation", .{});
         test_module.linkFramework("AppKit", .{});
+        test_module.linkFramework("AudioToolbox", .{});
         test_module.linkFramework("Virtualization", .{});
         test_module.linkSystemLibrary("objc", .{});
         test_module.linkSystemLibrary("proc", .{});
@@ -605,6 +608,7 @@ pub fn build(b: *std.Build) !void {
         bench_lib_module.linkFramework("CoreFoundation", .{});
         bench_lib_module.linkFramework("Foundation", .{});
         bench_lib_module.linkFramework("AppKit", .{});
+        bench_lib_module.linkFramework("AudioToolbox", .{});
         bench_lib_module.linkFramework("Virtualization", .{});
         bench_lib_module.linkSystemLibrary("objc", .{});
         bench_lib_module.linkSystemLibrary("proc", .{});

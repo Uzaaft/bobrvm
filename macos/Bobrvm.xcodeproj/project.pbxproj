@@ -405,6 +405,8 @@
 				OTHER_LDFLAGS = (
 					"$(inherited)",
 					"-framework",
+					AudioToolbox,
+					"-framework",
 					Carbon,
 					"-lc++",
 				);
@@ -446,6 +448,8 @@
 				);
 				OTHER_LDFLAGS = (
 					"$(inherited)",
+					"-framework",
+					AudioToolbox,
 					"-framework",
 					Carbon,
 					"-lc++",
