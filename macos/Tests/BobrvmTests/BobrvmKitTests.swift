@@ -1177,7 +1177,9 @@ final class BobrvmKitTests: XCTestCase {
         XCTAssertTrue(noToolsUserData.contains("/etc/cloud/cloud-init.disabled"))
 
         XCTAssertTrue(headlessUserData.contains("/etc/dhcpcd.conf"))
-        XCTAssertTrue(headlessUserData.contains("noarp ipv4only noipv6rs"))
+        XCTAssertTrue(
+            headlessUserData.contains("noarp ipv4only noipv6rs noipv4ll nodelay background")
+        )
         XCTAssertTrue(headlessUserData.contains("rc_parallel=\"YES\""))
         XCTAssertTrue(
             headlessUserData.contains("s/^$1:!!*:/$1:*:/\" /etc/shadow || true', _, 'dev'")
@@ -1199,6 +1201,104 @@ final class BobrvmKitTests: XCTestCase {
         XCTAssertTrue(script.contains("systemd-run --no-block"))
         XCTAssertTrue(script.contains("is_desktop_guest"))
         XCTAssertTrue(script.contains("has_cmd qemu-ga"))
+    }
+
+    func testBobrvmKitExtractLinuxBootBridgeAndUEFIFallback() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bobrvm-direct-boot-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let outDir = tmpDir.appendingPathComponent("boot", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+
+        // Missing disk returns an I/O error across the C bridge.
+        let missingDisk = tmpDir.appendingPathComponent("missing.raw")
+        XCTAssertThrowsError(
+            try BobrvmKit.extractLinuxBoot(
+                rawDiskPath: missingDisk.path,
+                outputDirectory: outDir.path,
+                filePrefix: "missing"
+            )
+        ) { error in
+            guard case BobrvmError.ioError = error else {
+                XCTFail("Expected BobrvmError.ioError, got \(error)")
+                return
+            }
+        }
+
+        // Unsupported disk layout returns unsupportedFormat and tryExtractDirectBoot falls back to nil.
+        let blankDisk = tmpDir.appendingPathComponent("blank.raw")
+        try Data(repeating: 0, count: 64 * 1024).write(to: blankDisk)
+        XCTAssertThrowsError(
+            try BobrvmKit.extractLinuxBoot(
+                rawDiskPath: blankDisk.path,
+                outputDirectory: outDir.path,
+                filePrefix: "blank"
+            )
+        ) { error in
+            guard case BobrvmError.unsupportedFormat = error else {
+                XCTFail("Expected BobrvmError.unsupportedFormat, got \(error)")
+                return
+            }
+        }
+        XCTAssertNil(
+            LinuxCloudInitBuilder.tryExtractDirectBoot(
+                rawDiskPath: blankDisk.path,
+                outputDirectory: outDir,
+                filePrefix: "blank"
+            )
+        )
+
+        // applyingDirectBoot switches Hypervisor Linux VMs to direct-kernel boot and preserves
+        // Fast-UEFI when extraction returns nil or when using Apple Virtualization.
+        let uefiConfig = VMConfig(
+            firmwarePath: "/tmp/QEMU_EFI.fd",
+            varsPath: "/tmp/vm_vars.fd",
+            diskPath: "/tmp/disk.raw"
+        )
+        let fallbackConfig = LinuxCloudInitBuilder.applyingDirectBoot(
+            nil,
+            to: uefiConfig,
+            backend: .hypervisor
+        )
+        XCTAssertEqual(fallbackConfig.firmwarePath, "/tmp/QEMU_EFI.fd")
+        XCTAssertEqual(fallbackConfig.varsPath, "/tmp/vm_vars.fd")
+        XCTAssertNil(fallbackConfig.kernelPath)
+
+        let extracted = LinuxDirectBootInfo(
+            kernelPath: "/tmp/boot/vm-Image",
+            initrdPath: "/tmp/boot/vm-initrd",
+            cmdline: "root=UUID=1234 rw console=ttyAMA0 quiet",
+            kernelSizeBytes: 32_000_000,
+            initrdSizeBytes: 12_000_000,
+            bootPartitionIndex: 1
+        )
+        let directConfig = LinuxCloudInitBuilder.applyingDirectBoot(
+            extracted,
+            to: uefiConfig,
+            backend: .hypervisor
+        )
+        XCTAssertNil(directConfig.firmwarePath)
+        XCTAssertNil(directConfig.varsPath)
+        XCTAssertEqual(directConfig.kernelPath, extracted.kernelPath)
+        XCTAssertEqual(directConfig.initrdPath, extracted.initrdPath)
+        XCTAssertEqual(directConfig.cmdline, extracted.cmdline)
+        try directConfig.withCConfig { pointer in
+            XCTAssertNil(pointer.pointee.firmware_path)
+            XCTAssertNil(pointer.pointee.vars_path)
+            XCTAssertEqual(String(cString: pointer.pointee.kernel_path), extracted.kernelPath)
+            XCTAssertEqual(String(cString: pointer.pointee.initrd_path), extracted.initrdPath)
+            XCTAssertEqual(String(cString: pointer.pointee.cmdline), extracted.cmdline)
+        }
+
+        let vzConfig = LinuxCloudInitBuilder.applyingDirectBoot(
+            extracted,
+            to: uefiConfig,
+            backend: .virtualization
+        )
+        XCTAssertEqual(vzConfig.firmwarePath, "/tmp/QEMU_EFI.fd")
+        XCTAssertNil(vzConfig.kernelPath)
     }
 
     func testSmartNetworkingDefaultAndTerminalWindowRouting() {

@@ -437,6 +437,75 @@ public enum VirtualDisk {
     }
 }
 
+public struct LinuxDirectBootInfo: Equatable, Sendable {
+    public let kernelPath: String
+    public let initrdPath: String?
+    public let cmdline: String
+    public let kernelSizeBytes: UInt64
+    public let initrdSizeBytes: UInt64
+    public let bootPartitionIndex: UInt32
+
+    public init(
+        kernelPath: String,
+        initrdPath: String?,
+        cmdline: String,
+        kernelSizeBytes: UInt64,
+        initrdSizeBytes: UInt64,
+        bootPartitionIndex: UInt32
+    ) {
+        self.kernelPath = kernelPath
+        self.initrdPath = initrdPath
+        self.cmdline = cmdline
+        self.kernelSizeBytes = kernelSizeBytes
+        self.initrdSizeBytes = initrdSizeBytes
+        self.bootPartitionIndex = bootPartitionIndex
+    }
+}
+
+public enum BobrvmKit {
+    /// Inspects a raw ARM64 Linux disk image (GPT + ext4/FAT + BLS), extracts and
+    /// decompresses its kernel Image and optional initrd into `outputDirectory`,
+    /// and returns direct-kernel boot metadata. Throws `BobrvmError.unsupportedFormat`
+    /// when the image layout is not supported so callers can fall back to UEFI.
+    public static func extractLinuxBoot(
+        rawDiskPath: String,
+        outputDirectory: String,
+        filePrefix: String
+    ) throws -> LinuxDirectBootInfo {
+        var info = bobrvm_linux_boot_info_s()
+        let code = rawDiskPath.withCString { diskPtr in
+            outputDirectory.withCString { dirPtr in
+                filePrefix.withCString { prefixPtr in
+                    bobrvm_extract_linux_boot(diskPtr, dirPtr, prefixPtr, &info)
+                }
+            }
+        }
+        guard code.rawValue == BOBRVM_OK.rawValue else {
+            throw BobrvmError(code: Int32(code.rawValue))
+        }
+
+        let kernelPath = cStringFromTuple(&info.kernel_path)
+        let initrdRaw = cStringFromTuple(&info.initrd_path)
+        let cmdline = cStringFromTuple(&info.cmdline)
+        return LinuxDirectBootInfo(
+            kernelPath: kernelPath,
+            initrdPath: info.has_initrd && !initrdRaw.isEmpty ? initrdRaw : nil,
+            cmdline: cmdline,
+            kernelSizeBytes: info.kernel_size_bytes,
+            initrdSizeBytes: info.initrd_size_bytes,
+            bootPartitionIndex: info.boot_partition_index
+        )
+    }
+
+    private static func cStringFromTuple<T>(_ tuple: inout T) -> String {
+        withUnsafeBytes(of: &tuple) { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            let length = bytes.firstIndex(of: 0) ?? bytes.count
+            return String(decoding: bytes.prefix(length), as: UTF8.self)
+        }
+    }
+}
+
 public enum VMFilename {
     public static func sanitize(_ name: String) -> String {
         name.withCString { input in

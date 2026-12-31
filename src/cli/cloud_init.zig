@@ -173,7 +173,7 @@ const FASTBOOT_SCRIPT_YAML =
     \\      fi
     \\      if [ -f /etc/dhcpcd.conf ] || [ -f /etc/alpine-release ]; then
     \\        touch /etc/dhcpcd.conf 2>/dev/null || true
-    \\        for opt in noarp ipv4only noipv6rs; do
+    \\        for opt in noarp ipv4only noipv6rs noipv4ll nodelay background; do
     \\          grep -q "^${opt}$" /etc/dhcpcd.conf 2>/dev/null || printf '%s\n' "$opt" >>/etc/dhcpcd.conf
     \\        done
     \\      fi
@@ -1002,10 +1002,13 @@ test "cloud_init: emits fast-boot directives, detached guest tools, and disables
         std.mem.indexOf(u8, no_tools_user, "/etc/cloud/cloud-init.disabled") != null,
     );
 
-    // Alpine fast-boot: dhcpcd noarp/ipv4only/noipv6rs, OpenRC parallel boot, and SSH-key-only
-    // shadow unlock (`!` -> `*`) when no password is set.
+    // Alpine fast-boot: dhcpcd zero-delay IPv4-only config, OpenRC parallel boot, and
+    // SSH-key-only shadow unlock (`!` -> `*`) when no password is set.
     try std.testing.expect(std.mem.indexOf(u8, headless_user, "/etc/dhcpcd.conf") != null);
-    try std.testing.expect(std.mem.indexOf(u8, headless_user, "noarp ipv4only noipv6rs") != null);
+    try std.testing.expect(
+        std.mem.indexOf(u8, headless_user, "noarp ipv4only noipv6rs noipv4ll nodelay background") !=
+            null,
+    );
     try std.testing.expect(std.mem.indexOf(u8, headless_user, "rc_parallel=\"YES\"") != null);
     try std.testing.expect(
         std.mem.indexOf(u8, headless_user, "s/^$1:!!*:/$1:*:/\" /etc/shadow || true', _, 'dev'") != null,

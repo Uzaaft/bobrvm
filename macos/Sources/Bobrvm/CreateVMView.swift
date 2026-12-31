@@ -1314,6 +1314,7 @@ struct CreateVMView: View {
             var createdDiskPath: String?
             var createdUnattendedISOPath: String?
             var createdCloudInitISOPath: String?
+            var createdDirectBootInfo: LinuxDirectBootInfo?
             do {
                 let instance: VMInstance
 
@@ -1396,11 +1397,29 @@ struct CreateVMView: View {
                     createdCloudInitISOPath = seedISOURL.path
                     try Task.checkCancellation()
 
+                    if backend == .hypervisor {
+                        creationStatus = "Preparing fast direct-kernel boot…"
+                        let bootPrefix = "\(safeName)-\(vmID.uuidString.prefix(8).lowercased())"
+                        let diskPathForExtract = diskURL.path
+                        createdDirectBootInfo = await Task.detached(priority: .userInitiated) {
+                            LinuxCloudInitBuilder.tryExtractDirectBoot(
+                                rawDiskPath: diskPathForExtract,
+                                filePrefix: bootPrefix
+                            )
+                        }.value
+                        try Task.checkCancellation()
+                    }
+
                     creationStatus = "Saving configuration…"
-                    let config = try makeConfig(
+                    let baseConfig = try makeConfig(
                         vmName: vmName,
                         diskPath: diskURL.path,
                         isoPath: seedISOURL.path
+                    )
+                    let config = LinuxCloudInitBuilder.applyingDirectBoot(
+                        createdDirectBootInfo,
+                        to: baseConfig,
+                        backend: backend
                     )
                     var sshSettings = SSHSettings()
                     sshSettings.username = sanitizedUser
@@ -1522,7 +1541,8 @@ struct CreateVMView: View {
                 cleanupPartialArtifacts(
                     diskPath: createdDiskPath,
                     unattendedISOPath: createdUnattendedISOPath,
-                    cloudInitISOPath: createdCloudInitISOPath
+                    cloudInitISOPath: createdCloudInitISOPath,
+                    directBootInfo: createdDirectBootInfo
                 )
                 isCreating = false
                 creationTask = nil
@@ -1530,7 +1550,8 @@ struct CreateVMView: View {
                 cleanupPartialArtifacts(
                     diskPath: createdDiskPath,
                     unattendedISOPath: createdUnattendedISOPath,
-                    cloudInitISOPath: createdCloudInitISOPath
+                    cloudInitISOPath: createdCloudInitISOPath,
+                    directBootInfo: createdDirectBootInfo
                 )
                 errorMessage = error.localizedDescription
                 isCreating = false
@@ -1642,7 +1663,8 @@ struct CreateVMView: View {
     private func cleanupPartialArtifacts(
         diskPath: String?,
         unattendedISOPath: String?,
-        cloudInitISOPath: String? = nil
+        cloudInitISOPath: String? = nil,
+        directBootInfo: LinuxDirectBootInfo? = nil
     ) {
         if let diskPath {
             try? FileManager.default.removeItem(atPath: diskPath)
@@ -1652,6 +1674,12 @@ struct CreateVMView: View {
         }
         if let cloudInitISOPath {
             try? FileManager.default.removeItem(atPath: cloudInitISOPath)
+        }
+        if let directBootInfo {
+            try? FileManager.default.removeItem(atPath: directBootInfo.kernelPath)
+            if let initrdPath = directBootInfo.initrdPath {
+                try? FileManager.default.removeItem(atPath: initrdPath)
+            }
         }
     }
 }

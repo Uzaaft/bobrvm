@@ -2556,6 +2556,49 @@ public enum LinuxCloudInitBuilder {
         DiskManager.appSupportDir.appendingPathComponent("guest-tools", isDirectory: true)
     }
 
+    public static var directBootDirectory: URL {
+        DiskManager.appSupportDir.appendingPathComponent("boot", isDirectory: true)
+    }
+
+    /// Applies extracted direct-kernel boot metadata to a Linux Hypervisor `VMConfig`
+    /// (clearing UEFI firmware and variable paths). When `bootInfo` is nil or `backend`
+    /// is not `.hypervisor`, preserves Fast-UEFI configuration unchanged.
+    public static func applyingDirectBoot(
+        _ bootInfo: LinuxDirectBootInfo?,
+        to config: VMConfig,
+        backend: VMBackend
+    ) -> VMConfig {
+        guard backend == .hypervisor, let bootInfo else { return config }
+        var updated = config
+        updated.firmwarePath = nil
+        updated.varsPath = nil
+        updated.kernelPath = bootInfo.kernelPath
+        updated.initrdPath = bootInfo.initrdPath
+        updated.cmdline = bootInfo.cmdline
+        return updated
+    }
+
+    /// Attempts direct-kernel extraction for an Express Linux Cloud disk image on
+    /// Bobrvm Hypervisor, returning `nil` so callers fall back cleanly to Fast-UEFI
+    /// when the image layout is unsupported or extraction fails.
+    public static func tryExtractDirectBoot(
+        rawDiskPath: String,
+        outputDirectory: URL? = nil,
+        filePrefix: String
+    ) -> LinuxDirectBootInfo? {
+        let directory = outputDirectory ?? directBootDirectory
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            return try BobrvmKit.extractLinuxBoot(
+                rawDiskPath: rawDiskPath,
+                outputDirectory: directory.path,
+                filePrefix: filePrefix
+            )
+        } catch {
+            return nil
+        }
+    }
+
     public static let fastBootScript: String = #"""
     #!/bin/sh
     set -eu
@@ -2611,7 +2654,7 @@ public enum LinuxCloudInitBuilder {
     fi
     if [ -f /etc/dhcpcd.conf ] || [ -f /etc/alpine-release ]; then
       touch /etc/dhcpcd.conf 2>/dev/null || true
-      for opt in noarp ipv4only noipv6rs; do
+      for opt in noarp ipv4only noipv6rs noipv4ll nodelay background; do
         grep -q "^${opt}$" /etc/dhcpcd.conf 2>/dev/null || printf '%s\n' "$opt" >>/etc/dhcpcd.conf
       done
     fi
